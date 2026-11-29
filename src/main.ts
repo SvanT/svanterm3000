@@ -26,6 +26,18 @@ const configPath = path.join(__dirname, "..", "..", "config.json");
 const configPromise = fs.readFile(configPath, "utf-8").then(JSON.parse);
 let config: { sshHost: string; forwardPorts?: number[]; reverseForwardPorts?: number[] };
 
+// Keep timers running at full speed in hidden windows (minimized, or merely
+// covered by another window: every window is maximized, so all but the top one
+// count as hidden). xterm.js parses output behind setTimeout, and Chromium
+// throttles those to ~1/s when hidden and ~1/min after 5 minutes. When ssh
+// reconnects in a background window, tmux attaches and sends its terminal
+// queries (DA1, DA2, XTVERSION, DECRQM 2026); if xterm.js answers them more than
+// 5s later, tmux (TTY_QUERY_TIMEOUT, hard-coded) has stopped waiting and parses
+// the replies as keystrokes, so "1;2c0;276;0c>|xterm.js(...)2026;2$y" lands
+// in the shared session's active pane. escape-time cannot fix this. Painting
+// (requestAnimationFrame) stays paused in hidden windows; only timers change.
+app.commandLine.appendSwitch("disable-background-timer-throttling");
+
 // Handle creating/removing shortcuts on Windows when installing/uninstalling.
 if (started) {
   app.quit();
