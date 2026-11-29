@@ -1,19 +1,24 @@
-import type { IpcRenderer } from "electron";
+import type { IpcRenderer, IpcRendererEvent } from "electron";
 
-const { contextBridge, ipcRenderer } = require("electron");
+const { contextBridge, ipcRenderer } = require("electron") as typeof import("electron");
 
-contextBridge.exposeInMainWorld("api", {
+const api = {
   startTerminal: (): void => ipcRenderer.send("start-terminal"),
   newTerminal: (): void => ipcRenderer.send("new-terminal"),
-  onTerminalOutput: (callback): IpcRenderer =>
-    ipcRenderer.on("terminal-output", (_, data): void => callback(data)),
-  sendInput: (input): void => ipcRenderer.send("terminal-input", input),
+  onTerminalOutput: (callback: (data: string) => void): IpcRenderer =>
+    ipcRenderer.on("terminal-output", (_: IpcRendererEvent, data: string): void => callback(data)),
+  sendInput: (input: string): void => ipcRenderer.send("terminal-input", input),
   ackOutput: (processed: number): void =>
     ipcRenderer.send("terminal-output-ack", processed),
-  resizeTerminal: (cols, rows): void =>
+  resizeTerminal: (cols: number, rows: number): void =>
     ipcRenderer.send("resize-terminal", cols, rows),
-  clipboardWrite: (text): void => ipcRenderer.send("clipboard-write", text),
-  openLink: (uri): void => ipcRenderer.send("open-link", uri),
+  clipboardWrite: (text: string): void => ipcRenderer.send("clipboard-write", text),
+  openLink: (uri: string): void => ipcRenderer.send("open-link", uri),
   uploadFile: (fileName: string, fileData: ArrayBuffer): Promise<string> =>
     ipcRenderer.invoke("upload-file", fileName, fileData),
-});
+};
+
+contextBridge.exposeInMainWorld("api", api);
+
+// The renderer's `window.api` is typed from this (see src/globals.d.ts).
+export type Api = typeof api;

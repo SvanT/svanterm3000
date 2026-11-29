@@ -122,7 +122,7 @@ function startTerminalSession(window: BrowserWindow): void {
   const contents = window.webContents;
 
   // Lazy load node-pty only when terminal is started
-  const pty = require("node-pty");
+  const pty: typeof import("node-pty") = require("node-pty");
 
   let ptyProcess: IPty | null = null;
   let isWindowClosing = false;
@@ -209,7 +209,7 @@ function startTerminalSession(window: BrowserWindow): void {
     // exception, which crashes the app. Reproduced 6/6 by writing every 5ms
     // into a session that ends. The socket is unusable afterwards, so kill
     // the pty if it is still the current one; onExit then reconnects as usual.
-    const proc = ptyProcess as IPty;
+    const proc: IPty = ptyProcess;
     const inSocket = (proc as unknown as { _agent?: { inSocket?: NodeJS.EventEmitter } })._agent?.inSocket;
     inSocket?.on("error", (error: NodeJS.ErrnoException) => {
       console.error(`pty input error (${error.code ?? error.message})`);
@@ -223,13 +223,13 @@ function startTerminalSession(window: BrowserWindow): void {
     });
 
     try {
-      ptyProcess.resize(currentCols, currentRows);
+      proc.resize(currentCols, currentRows);
     } catch {
       // pty may have already exited
     }
 
     // Listen to terminal output and send to renderer
-    ptyProcess.onData((data: string) => {
+    proc.onData((data: string) => {
       if (!window.isDestroyed()) {
         sendOutput(data);
         if (!outputPaused && outputSent - outputAcked > FLOW_HIGH_WATERMARK) {
@@ -239,7 +239,7 @@ function startTerminalSession(window: BrowserWindow): void {
       }
     });
 
-    ptyProcess.onExit(({ exitCode }) => {
+    proc.onExit(({ exitCode }) => {
       ptyProcess = null;
       if (!isWindowClosing && !window.isDestroyed()) {
         sendOutput(`\r\n\x1b[33m[ssh exited with code ${exitCode}, reconnecting in 1s...]\x1b[0m\r\n`);

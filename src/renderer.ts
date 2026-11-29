@@ -2,7 +2,6 @@ import "@xterm/xterm/css/xterm.css";
 import {
   BrowserClipboardProvider,
   ClipboardAddon,
-  type ClipboardSelectionType,
   type IBase64,
 } from "@xterm/addon-clipboard";
 import { FitAddon } from "@xterm/addon-fit";
@@ -41,7 +40,7 @@ class Utf8Base64 implements IBase64 {
 
 class MyCustomClipboardProvider extends BrowserClipboardProvider {
   public override writeText(
-    _selection: ClipboardSelectionType,
+    _selection: string,
     data: string,
   ): Promise<void> {
     window.api.clipboardWrite(data);
@@ -138,6 +137,9 @@ terminal.loadAddon(unicode11Addon);
 terminal.unicode.activeVersion = '11';
 
 const container = document.getElementById("xterm");
+if (!container) {
+  throw new Error("index.html has no #xterm element");
+}
 terminal.open(container);
 terminal.focus();
 

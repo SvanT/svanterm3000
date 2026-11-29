@@ -7,6 +7,7 @@
   "scripts": {
     "start": "electron-forge start",
     "test": "node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON --test test/xtermPerf.test.mts",
+    "typecheck": "tsrs --noEmit -p .",
     "package": "electron-forge package",
     "make": "electron-forge make",
     "publish": "electron-forge publish",
@@ -18,8 +19,7 @@
     "@electron-forge/plugin-vite": "8.0.1",
     "@types/electron-squirrel-startup": "1.0.2",
     "electron": "45.5.0",
-    "ts-node": "10.9.2",
-    "typescript": "7.0.2",
+    "tsrs": "7.1.0-beta.tsrs6",
     "vite": "8.4.0"
   },
   "keywords": [],

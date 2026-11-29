@@ -107,11 +107,19 @@ const config: ForgeConfig = {
     }),
   ],
   hooks: {
-    // Refuse to package (and so to make) unless the xterm.js performance
-    // overrides in src/xtermPerf.ts all apply to the installed xterm.js and
-    // behave exactly like stock. An xterm.js upgrade that changes its
-    // internals fails here instead of silently shipping without them.
+    // Refuse to package (and so to make) a broken build:
+    // - the project must type-check (tsrs, same as `yarn typecheck`);
+    // - the xterm.js performance overrides in src/xtermPerf.ts must all
+    //   apply to the installed xterm.js and behave exactly like stock, so an
+    //   xterm.js upgrade that changes its internals fails here instead of
+    //   silently shipping without them.
     prePackage: async () => {
+      execFileSync(
+        process.execPath,
+        // tsrs's package "exports" don't expose bin/, so use the path.
+        [path.join(__dirname, "node_modules", "tsrs", "bin", "tsrs"), "--noEmit", "-p", "."],
+        { cwd: __dirname, stdio: "inherit" },
+      );
       execFileSync(
         process.execPath,
         ["--disable-warning=MODULE_TYPELESS_PACKAGE_JSON", "--test", "test/xtermPerf.test.mts"],
