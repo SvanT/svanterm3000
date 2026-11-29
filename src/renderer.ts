@@ -233,9 +233,20 @@ terminal.onResize(({ cols, rows }) => {
 // Start the terminal
 window.api.startTerminal();
 
-// Listen to terminal output
+// Listen to terminal output. Ack parsed output so the main process can pause
+// the pty when we fall behind (flow control, see main.ts). Acking every 16K
+// units keeps IPC cheap; the remainder stays well under the low watermark.
+const ACK_STEP = 16 * 1024;
+let outputProcessed = 0;
+let outputAcked = 0;
 window.api.onTerminalOutput((data) => {
-  terminal.write(data);
+  terminal.write(data, () => {
+    outputProcessed += data.length;
+    if (outputProcessed - outputAcked >= ACK_STEP) {
+      outputAcked = outputProcessed;
+      window.api.ackOutput(outputProcessed);
+    }
+  });
 });
 
 // Send terminal input to main process

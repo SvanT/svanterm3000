@@ -8,6 +8,8 @@ contextBridge.exposeInMainWorld("api", {
   onTerminalOutput: (callback): IpcRenderer =>
     ipcRenderer.on("terminal-output", (_, data): void => callback(data)),
   sendInput: (input): void => ipcRenderer.send("terminal-input", input),
+  ackOutput: (processed: number): void =>
+    ipcRenderer.send("terminal-output-ack", processed),
   resizeTerminal: (cols, rows): void =>
     ipcRenderer.send("resize-terminal", cols, rows),
   clipboardWrite: (text): void => ipcRenderer.send("clipboard-write", text),

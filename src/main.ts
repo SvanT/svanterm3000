@@ -99,6 +99,25 @@ ipcMain.on("start-terminal", (event) => {
   let currentCols = 80;
   let currentRows = 24;
 
+  // Flow control. The renderer acks how much output xterm.js has parsed, and
+  // we stop reading the pty while too much is unparsed. Without this, a pane
+  // spamming output in a top/bottom tmux split (tmux forwards every scrolled
+  // line, xterm.js parses that at ~14 MB/s) queued up to ~720 MB in the
+  // renderer and typed keys took ~3.4s to appear. With it: ~110ms, ~0.3 MB.
+  // Backpressure reaches tmux, which then skips frames. Counts are UTF-16
+  // units of the strings sent, cumulative for the window's lifetime (so they
+  // need no reset on reconnect).
+  const FLOW_HIGH_WATERMARK = 256 * 1024;
+  const FLOW_LOW_WATERMARK = 64 * 1024;
+  let outputSent = 0;
+  let outputAcked = 0;
+  let outputPaused = false;
+
+  const sendOutput = (data: string): void => {
+    outputSent += data.length;
+    event.sender.send("terminal-output", data);
+  };
+
   const spawnSsh = (): void => {
     if (isWindowClosing || window.isDestroyed()) return;
 
@@ -114,6 +133,7 @@ ipcMain.on("start-terminal", (event) => {
     ], {
       useConptyDll: true,
     });
+    outputPaused = false;
     try {
       ptyProcess.resize(currentCols, currentRows);
     } catch {
@@ -123,14 +143,18 @@ ipcMain.on("start-terminal", (event) => {
     // Listen to terminal output and send to renderer
     ptyProcess.onData((data: string) => {
       if (!window.isDestroyed()) {
-        event.sender.send("terminal-output", data);
+        sendOutput(data);
+        if (!outputPaused && outputSent - outputAcked > FLOW_HIGH_WATERMARK) {
+          outputPaused = true;
+          ptyProcess?.pause();
+        }
       }
     });
 
     ptyProcess.onExit(({ exitCode }) => {
       ptyProcess = null;
       if (!isWindowClosing && !window.isDestroyed()) {
-        event.sender.send("terminal-output", `\r\n\x1b[33m[ssh exited with code ${exitCode}, reconnecting in 1s...]\x1b[0m\r\n`);
+        sendOutput(`\r\n\x1b[33m[ssh exited with code ${exitCode}, reconnecting in 1s...]\x1b[0m\r\n`);
         setTimeout(spawnSsh, 1000);
       }
     });
@@ -145,6 +169,17 @@ ipcMain.on("start-terminal", (event) => {
     }
   };
   ipcMain.on("terminal-input", inputHandler);
+
+  // xterm.js has parsed `processed` units of output in total
+  const ackHandler = (e: Electron.IpcMainEvent, processed: number): void => {
+    if (e.sender !== event.sender) return;
+    outputAcked = processed;
+    if (outputPaused && outputSent - outputAcked < FLOW_LOW_WATERMARK) {
+      outputPaused = false;
+      ptyProcess?.resume();
+    }
+  };
+  ipcMain.on("terminal-output-ack", ackHandler);
 
   // Resize terminal
   const resizeHandler = (
@@ -171,6 +206,7 @@ ipcMain.on("start-terminal", (event) => {
     isWindowClosing = true;
     ipcMain.removeListener("terminal-input", inputHandler);
     ipcMain.removeListener("resize-terminal", resizeHandler);
+    ipcMain.removeListener("terminal-output-ack", ackHandler);
     if (ptyProcess) {
       ptyProcess.kill();
     }
