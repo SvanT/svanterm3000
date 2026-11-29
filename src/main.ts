@@ -140,6 +140,27 @@ ipcMain.on("start-terminal", (event) => {
       useConptyDll: true,
     });
     outputPaused = false;
+
+    // node-pty writes input through a socket on the ConPTY input pipe and
+    // never listens for its errors. Input written while ssh exits (a
+    // keystroke, or xterm.js answering tmux's queries during a reconnect)
+    // fails with EAGAIN, and with no listener that became an uncaught
+    // exception, which crashes the app. Reproduced 6/6 by writing every 5ms
+    // into a session that ends. The socket is unusable afterwards, so kill
+    // the pty if it is still the current one; onExit then reconnects as usual.
+    const proc = ptyProcess as IPty;
+    const inSocket = (proc as unknown as { _agent?: { inSocket?: NodeJS.EventEmitter } })._agent?.inSocket;
+    inSocket?.on("error", (error: NodeJS.ErrnoException) => {
+      console.error(`pty input error (${error.code ?? error.message})`);
+      if (ptyProcess === proc) {
+        try {
+          proc.kill();
+        } catch {
+          // already exited
+        }
+      }
+    });
+
     try {
       ptyProcess.resize(currentCols, currentRows);
     } catch {
