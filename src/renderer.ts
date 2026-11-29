@@ -238,7 +238,11 @@ terminal.onResize(({ cols, rows }) => {
   window.api.resizeTerminal(cols, rows);
 });
 
-// Start the terminal
+// ssh is already connecting (main.ts starts it with the window). Fit now so
+// our real size reaches it before the output buffered so far, then ask for
+// that output. Always send the size: fit() only fires onResize if it changed.
+fitAddon.fit();
+window.api.resizeTerminal(terminal.cols, terminal.rows);
 window.api.startTerminal();
 
 // Listen to terminal output. Ack parsed output so the main process can pause

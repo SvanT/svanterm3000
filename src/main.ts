@@ -26,6 +26,25 @@ const configPath = path.join(__dirname, "..", "..", "config.json");
 const configPromise = fs.readFile(configPath, "utf-8").then(JSON.parse);
 let config: { sshHost: string; forwardPorts?: number[]; reverseForwardPorts?: number[] };
 
+// ssh starts as soon as a window is created, before the renderer has measured
+// the terminal, so start it at the last size we saw. Windows are always
+// maximized on the same screen, so this normally matches and tmux doesn't
+// redraw at a wrong size first.
+const sizePath = path.join(app.getPath("userData"), "terminal-size.json");
+const savedSizePromise: Promise<{ cols: number; rows: number } | null> = fs
+  .readFile(sizePath, "utf-8")
+  .then(JSON.parse)
+  .catch(() => null);
+let lastSize = { cols: 80, rows: 24 };
+let saveSizeTimer: NodeJS.Timeout | undefined;
+const saveSize = (cols: number, rows: number): void => {
+  lastSize = { cols, rows };
+  clearTimeout(saveSizeTimer);
+  saveSizeTimer = setTimeout(() => {
+    fs.writeFile(sizePath, JSON.stringify(lastSize)).catch(() => {});
+  }, 500);
+};
+
 // Keep timers running at full speed in hidden windows (minimized, or merely
 // covered by another window: every window is maximized, so all but the top one
 // count as hidden). xterm.js parses output behind setTimeout, and Chromium
@@ -37,6 +56,11 @@ let config: { sshHost: string; forwardPorts?: number[]; reverseForwardPorts?: nu
 // in the shared session's active pane. escape-time cannot fix this. Painting
 // (requestAnimationFrame) stays paused in hidden windows; only timers change.
 app.commandLine.appendSwitch("disable-background-timer-throttling");
+
+// Run Chromium's network service inside the main process instead of as its
+// own utility process. The app only loads local files, so it's idle anyway:
+// one process fewer and ~40 MB less working set per launch, no startup cost.
+app.commandLine.appendSwitch("enable-features", "NetworkServiceInProcess2");
 
 // Handle creating/removing shortcuts on Windows when installing/uninstalling.
 if (started) {
@@ -69,6 +93,9 @@ const createWindow = (): BrowserWindow => {
 
   mainWindow.show();
   //mainWindow.webContents.openDevTools();
+
+  // Connect while the renderer is still loading (~0.5s) instead of after.
+  startTerminalSession(mainWindow);
   return mainWindow;
 };
 
@@ -76,7 +103,11 @@ const createWindow = (): BrowserWindow => {
 // initialization and is ready to create browser windows.
 // Some APIs can only be used after this event occurs.
 app.on("ready", async () => {
-  config = await configPromise;
+  const [loadedConfig, savedSize] = await Promise.all([configPromise, savedSizePromise]);
+  config = loadedConfig;
+  if (savedSize && savedSize.cols > 0 && savedSize.rows > 0) {
+    lastSize = { cols: savedSize.cols, rows: savedSize.rows };
+  }
   createWindow();
 });
 
@@ -87,17 +118,21 @@ app.on("window-all-closed", () => {
   }, 1000);
 });
 
-ipcMain.on("start-terminal", (event) => {
-  const window = BrowserWindow.fromWebContents(event.sender);
-  if (!window) return;
+function startTerminalSession(window: BrowserWindow): void {
+  const contents = window.webContents;
 
   // Lazy load node-pty only when terminal is started
   const pty = require("node-pty");
 
   let ptyProcess: IPty | null = null;
   let isWindowClosing = false;
-  let currentCols = 80;
-  let currentRows = 24;
+  let currentCols = lastSize.cols;
+  let currentRows = lastSize.rows;
+
+  // Output that arrives before the renderer has loaded xterm.js is held here
+  // and sent in one go when it signals "start-terminal".
+  let rendererReady = false;
+  let pending: string[] = [];
 
   // Flow control. The renderer acks how much output xterm.js has parsed, and
   // we stop reading the pty while too much is unparsed. Without this, a pane
@@ -115,8 +150,32 @@ ipcMain.on("start-terminal", (event) => {
 
   const sendOutput = (data: string): void => {
     outputSent += data.length;
-    event.sender.send("terminal-output", data);
+    if (rendererReady) {
+      contents.send("terminal-output", data);
+    } else {
+      pending.push(data);
+    }
   };
+
+  // The renderer has xterm.js ready (and has sent its real size). A second
+  // one means the page reloaded (dev mode): the new page starts counting acks
+  // from zero, so reset flow control instead of starting another ssh.
+  const startHandler = (e: Electron.IpcMainEvent): void => {
+    if (e.sender !== contents) return;
+    const held = pending.join("");
+    pending = [];
+    rendererReady = true;
+    outputSent = 0;
+    outputAcked = 0;
+    if (held) {
+      sendOutput(held);
+    }
+    if (outputPaused && outputSent - outputAcked < FLOW_LOW_WATERMARK) {
+      outputPaused = false;
+      ptyProcess?.resume();
+    }
+  };
+  ipcMain.on("start-terminal", startHandler);
 
   const spawnSsh = (): void => {
     if (isWindowClosing || window.isDestroyed()) return;
@@ -137,6 +196,8 @@ ipcMain.on("start-terminal", (event) => {
       ...(config.reverseForwardPorts ?? []).flatMap(port => ['-R', `${port}:127.0.0.1:${port}`]),
       config.sshHost
     ], {
+      cols: currentCols,
+      rows: currentRows,
       useConptyDll: true,
     });
     outputPaused = false;
@@ -191,7 +252,7 @@ ipcMain.on("start-terminal", (event) => {
 
   // Listen to input from renderer
   const inputHandler = (e: Electron.IpcMainEvent, input: string): void => {
-    if (e.sender === event.sender && ptyProcess) {
+    if (e.sender === contents && ptyProcess) {
       ptyProcess.write(input);
     }
   };
@@ -199,7 +260,7 @@ ipcMain.on("start-terminal", (event) => {
 
   // xterm.js has parsed `processed` units of output in total
   const ackHandler = (e: Electron.IpcMainEvent, processed: number): void => {
-    if (e.sender !== event.sender) return;
+    if (e.sender !== contents) return;
     outputAcked = processed;
     if (outputPaused && outputSent - outputAcked < FLOW_LOW_WATERMARK) {
       outputPaused = false;
@@ -214,9 +275,10 @@ ipcMain.on("start-terminal", (event) => {
     cols: number,
     rows: number,
   ): void => {
-    if (e.sender === event.sender) {
+    if (e.sender === contents) {
       currentCols = cols;
       currentRows = rows;
+      saveSize(cols, rows);
       if (ptyProcess) {
         try {
           ptyProcess.resize(cols, rows);
@@ -234,11 +296,12 @@ ipcMain.on("start-terminal", (event) => {
     ipcMain.removeListener("terminal-input", inputHandler);
     ipcMain.removeListener("resize-terminal", resizeHandler);
     ipcMain.removeListener("terminal-output-ack", ackHandler);
+    ipcMain.removeListener("start-terminal", startHandler);
     if (ptyProcess) {
       ptyProcess.kill();
     }
   });
-});
+}
 
 // Handle new window creation
 ipcMain.on("new-terminal", () => {
