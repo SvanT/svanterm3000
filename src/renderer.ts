@@ -10,6 +10,7 @@ import { Terminal } from "@xterm/xterm";
 import { Unicode11Addon } from '@xterm/addon-unicode11';
 import { WebLinksAddon } from "@xterm/addon-web-links";
 import { WebglAddon } from "@xterm/addon-webgl";
+import { applyXtermPerfPatches } from "./xtermPerf";
 
 const BRACKET_START = "\x1b[200~"; // ESC [ 200 ~
 const BRACKET_END = "\x1b[201~"; // ESC [ 201 ~
@@ -64,6 +65,13 @@ const terminal = new Terminal({
     },
   },
 });
+
+// Faster scrolling, erasing and printing for tmux floods (see xtermPerf.ts).
+// The build refuses to package if any of these don't apply.
+const perf = applyXtermPerfPatches(terminal);
+if (perf.skipped.length > 0) {
+  console.error("xterm.js perf patches skipped:", perf.skipped);
+}
 
 terminal.attachCustomKeyEventHandler((e) => {
   if (e.ctrlKey && e.code === "KeyV" && e.type === "keydown") {

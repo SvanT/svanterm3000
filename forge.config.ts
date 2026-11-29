@@ -1,3 +1,4 @@
+import { execFileSync } from "child_process";
 import { copyFile, mkdir, readdir, rm } from "fs/promises";
 import path from "path";
 import { MakerSquirrel } from "@electron-forge/maker-squirrel";
@@ -106,6 +107,17 @@ const config: ForgeConfig = {
     }),
   ],
   hooks: {
+    // Refuse to package (and so to make) unless the xterm.js performance
+    // overrides in src/xtermPerf.ts all apply to the installed xterm.js and
+    // behave exactly like stock. An xterm.js upgrade that changes its
+    // internals fails here instead of silently shipping without them.
+    prePackage: async () => {
+      execFileSync(
+        process.execPath,
+        ["--disable-warning=MODULE_TYPELESS_PACKAGE_JSON", "--test", "test/xtermPerf.test.mts"],
+        { cwd: __dirname, stdio: "inherit" },
+      );
+    },
     postPackage: async (_config, options) => {
       const appPath = path.join(options.outputPaths[0], "resources", "app");
       await cleanupBuildArtifacts(appPath);

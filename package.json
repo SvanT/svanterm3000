@@ -6,6 +6,7 @@
   "main": ".vite/build/main.cjs",
   "scripts": {
     "start": "electron-forge start",
+    "test": "node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON --test test/xtermPerf.test.mts",
     "package": "electron-forge package",
     "make": "electron-forge make",
     "publish": "electron-forge publish",
