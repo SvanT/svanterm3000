@@ -9,6 +9,7 @@ import { Terminal } from "@xterm/xterm";
 import { Unicode11Addon } from '@xterm/addon-unicode11';
 import { WebLinksAddon } from "@xterm/addon-web-links";
 import { WebglAddon } from "@xterm/addon-webgl";
+import { applyImmediateRendering, enableLowLatencyCanvas } from "./xtermLatency";
 import { applyXtermPerfPatches } from "./xtermPerf";
 
 const BRACKET_START = "\x1b[200~"; // ESC [ 200 ~
@@ -115,6 +116,10 @@ terminal.attachCustomKeyEventHandler((e) => {
 const fitAddon = new FitAddon();
 terminal.loadAddon(fitAddon);
 
+// Must run before terminal.open(), which is when the WebGL addon creates its
+// context (see xtermLatency.ts).
+enableLowLatencyCanvas();
+
 const webglAddon = new WebglAddon();
 webglAddon.onContextLoss(() => {
   webglAddon.dispose();
@@ -141,6 +146,9 @@ if (!container) {
   throw new Error("index.html has no #xterm element");
 }
 terminal.open(container);
+if (!applyImmediateRendering(terminal)) {
+  console.error("xterm.js immediate rendering not applied; using frame-based rendering");
+}
 terminal.focus();
 
 // Add drag and drop support for file paths
