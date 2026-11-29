@@ -127,6 +127,12 @@ ipcMain.on("start-terminal", (event) => {
       '-o', 'ServerAliveCountMax=2',
       '-o', 'TCPKeepAlive=no',
       '-o', 'LogLevel=ERROR',
+      // OpenSSH 9.5+ holds keystrokes and sends them on a 20ms tick to hide
+      // typing rhythm from network observers. That made every keypress echo
+      // in 23-35ms instead of ~6ms on an idle session. IgnoreUnknown keeps
+      // an older ssh.exe from rejecting the option.
+      '-o', 'IgnoreUnknown=ObscureKeystrokeTiming',
+      '-o', 'ObscureKeystrokeTiming=no',
       ...(config.forwardPorts ?? []).flatMap(port => ['-L', `${port}:127.0.0.1:${port}`]),
       ...(config.reverseForwardPorts ?? []).flatMap(port => ['-R', `${port}:127.0.0.1:${port}`]),
       config.sshHost
