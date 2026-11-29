@@ -51,7 +51,7 @@ const createWindow = (): BrowserWindow => {
     backgroundMaterial: 'none',
     icon: path.join(__dirname, "../assets/icon-256.png"),
     webPreferences: {
-      preload: path.join(__dirname, "preload.js"),
+      preload: path.join(__dirname, "preload.cjs"),
     },
   });
 
