@@ -1,5 +1,5 @@
 import { exec } from "node:child_process";
-import { promises as fs } from "node:fs";
+import { existsSync, promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -9,6 +9,19 @@ import type { IPty } from "node-pty";
 import open from "open";
 
 const execAsync = promisify(exec);
+
+// Always use Windows' own OpenSSH, not whatever `ssh.exe` comes first on the
+// PATH. Started from Git Bash, the PATH puts Git's MSYS ssh.exe first, which
+// made every keystroke echo ~10 ms slower (15.6 vs 4.8 ms through ConPTY)
+// and capped output floods at ~0.5 MB/s. Falls back to the PATH if Windows'
+// OpenSSH isn't installed.
+const openSshDir = path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "OpenSSH");
+const windowsOpenSsh = (exe: string): string => {
+  const full = path.join(openSshDir, exe);
+  return existsSync(full) ? full : exe;
+};
+const sshExe = windowsOpenSsh("ssh.exe");
+const scpExe = windowsOpenSsh("scp.exe");
 
 // Handle uncaught exceptions from node-pty resize race conditions
 process.on("uncaughtException", (error) => {
@@ -180,7 +193,7 @@ function startTerminalSession(window: BrowserWindow): void {
   const spawnSsh = (): void => {
     if (isWindowClosing || window.isDestroyed()) return;
 
-    ptyProcess = pty.spawn('ssh.exe', [
+    ptyProcess = pty.spawn(sshExe, [
       '-o', 'ConnectTimeout=2',
       '-o', 'ServerAliveInterval=1',
       '-o', 'ServerAliveCountMax=2',
@@ -334,7 +347,7 @@ ipcMain.handle(
 
       // scp -r copies the folder, creating /tmp/<unique>/<filename> on the remote
       const folderName = path.basename(uniqueDir);
-      await execAsync(`scp.exe -r "${uniqueDir}" ${config.sshHost}:/tmp/`);
+      await execAsync(`"${scpExe}" -r "${uniqueDir}" ${config.sshHost}:/tmp/`);
 
       return `/tmp/${folderName}/${safeFileName}`;
     } catch (error) {
