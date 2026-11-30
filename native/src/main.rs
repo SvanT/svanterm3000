@@ -725,6 +725,11 @@ fn main() {
             if !input && !GetMessageW(&mut msg, None, 0, 0).as_bool() {
                 break;
             }
+            // PeekMessage returns WM_QUIT whatever its filter, so the input
+            // peeks above can be the ones that get it.
+            if msg.message == WM_QUIT {
+                break;
+            }
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
