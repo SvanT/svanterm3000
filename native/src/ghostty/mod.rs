@@ -138,6 +138,16 @@ impl Terminal {
         q.value
     }
 
+    /// Where the cursor is: column and row of the active area.
+    pub fn cursor(&self) -> (u16, u16) {
+        let (mut x, mut y) = (0u16, 0u16);
+        unsafe {
+            ghostty_terminal_get(self.raw, GhosttyTerminalData_GHOSTTY_TERMINAL_DATA_CURSOR_X, &mut x as *mut _ as *mut c_void);
+            ghostty_terminal_get(self.raw, GhosttyTerminalData_GHOSTTY_TERMINAL_DATA_CURSOR_Y, &mut y as *mut _ as *mut c_void);
+        }
+        (x, y)
+    }
+
     pub fn mouse_tracking(&self) -> bool {
         let mut on = false;
         unsafe { ghostty_terminal_get(self.raw, GhosttyTerminalData_GHOSTTY_TERMINAL_DATA_MOUSE_TRACKING, &mut on as *mut _ as *mut c_void) };

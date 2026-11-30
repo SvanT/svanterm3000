@@ -20,6 +20,8 @@ mod pool;
 mod render;
 mod shape;
 mod ssh;
+#[cfg(feature = "bench")]
+mod trace;
 
 use ghostty::bindings::*;
 use std::cell::{Cell, RefCell};
@@ -45,6 +47,15 @@ const WM_MOUSELEAVE: u32 = 0x02A3;
 // Fires if a program holds the screen (synchronized output) for too long.
 const HOLD_TIMER: usize = 1;
 const HOLD_TIMEOUT_MS: u32 = 1000;
+
+// trace!(f(..)) calls trace::f(..) in bench builds (echo timing, trace.rs)
+// and is nothing otherwise.
+macro_rules! trace {
+    ($($t:tt)*) => {
+        #[cfg(feature = "bench")]
+        trace::$($t)*;
+    };
+}
 
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -98,6 +109,12 @@ struct App {
     frame: std::time::Duration,
     monitor: isize,
     last_input: Instant,
+    // Where the cursor was at the last key press, until its echo is drawn.
+    echo_from: Option<(u16, u16)>,
+    // Where the cursor was when output last ended outside a synchronized
+    // update: tmux moves it around mid-update (measured in a side-by-side
+    // split, where it redraws every row), and puts it back at the end.
+    settled: (u16, u16),
     started: Instant,
     // Where the left button went down, and whether a double/triple click
     // made a selection there: a plain click opens a link on release.
@@ -140,20 +157,35 @@ impl App {
     fn draw(&mut self, full: bool) {
         self.last_draw = Instant::now();
         self.draw_due = false;
+        trace!(drawn());
         self.renderer.draw(self.hwnd, &self.term, &mut self.rs, &mut self.fonts, full);
     }
 
     // Draw new output, at most once per display refresh: a flood would
     // otherwise draw far more frames than the screen shows (measured: a
     // pane flooding in a tmux split kept 1-2.4 cores busy). Drawn at once
-    // when nothing was drawn for a frame, or just after a key press (its
-    // echo), so typing latency is untouched; otherwise at the next frame.
+    // when nothing was drawn for a frame, or when output after a key press
+    // moved the cursor (its echo, once), so typing latency is untouched;
+    // otherwise at the next frame. Drawing all output at once for a while
+    // after each key press instead kept a core busy while typing beside a
+    // flood, for the same latency (measured on a 60 Hz monitor, where
+    // waiting for the next frame would add up to 16.7 ms).
     fn request_draw(&mut self) {
         let now = Instant::now();
         let next = self.last_draw + self.frame;
-        if now >= next || now.duration_since(self.last_input) < ECHO_WINDOW {
+        let echo = match self.echo_from {
+            Some(from) if now.duration_since(self.last_input) < ECHO_WINDOW => self.term.cursor() != from,
+            _ => false,
+        };
+        if now >= next || echo {
+            if echo {
+                self.echo_from = None;
+                trace!(count(trace::ECHO));
+            }
+            trace!(count(trace::DRAW_NOW));
             self.draw(false); // also does any draw already scheduled
         } else if !self.draw_due {
+            trace!(count(trace::DRAW_LATER));
             self.draw_due = true;
             pacer_schedule(next);
         }
@@ -200,6 +232,7 @@ impl App {
                             let _ = f.write_all(&chunk);
                         }
                     }
+                    trace!(output(&chunk));
                     self.term.write(&chunk);
                     any = true;
                 }
@@ -212,8 +245,12 @@ impl App {
                 ssh::Event::Uploaded(Err(_)) => {}
             }
         }
+        if any {
+            trace!(count(if self.held.get() { trace::BATCH_HELD } else { trace::BATCH_FREE }));
+        }
         if any && !self.held.get() {
             self.request_draw();
+            self.settled = self.term.cursor();
         }
     }
 
@@ -518,7 +555,10 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
     };
     unsafe {
         if matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN | WM_CHAR | WM_SYSCHAR | WM_MOUSEWHEEL | WM_LBUTTONDOWN | WM_MBUTTONDOWN | WM_RBUTTONDOWN) {
-            with_app(&mut |app| app.last_input = Instant::now());
+            with_app(&mut |app| {
+                app.last_input = Instant::now();
+                app.echo_from = Some(app.settled);
+            });
         }
         match msg {
             // Font smoothing or ClearType changed in Windows' settings.
@@ -558,6 +598,9 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 if handled { LRESULT(0) } else { DefWindowProcW(hwnd, msg, wp, lp) }
             }
             WM_CHAR => {
+                if wp.0 == b',' as usize {
+                    trace!(key());
+                }
                 with_app(&mut |app| app.on_char(wp.0 as u16, false));
                 LRESULT(0)
             }
@@ -641,6 +684,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                     a.len()
                 });
                 if left == 0 {
+                    trace!(dump());
                     PostQuitMessage(0);
                 }
                 LRESULT(0)
@@ -692,6 +736,9 @@ fn pacer_fire() {
                 if app.held.get() {
                     // Mid synchronized update: the output that ends it asks
                     // for a draw again (or the hold timer draws).
+                    if app.draw_due {
+                        trace!(count(trace::FIRE_HELD));
+                    }
                     app.draw_due = false;
                 } else if app.draw_due {
                     app.draw(false);
@@ -819,6 +866,8 @@ fn open_window() -> bool {
                     frame: refresh_interval(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)),
                     monitor: MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST).0 as isize,
                     last_input: Instant::now(),
+                    echo_from: None,
+                    settled: (0, 0),
                     started: Instant::now(),
                     press_cell: None,
                     press_selected: false,
