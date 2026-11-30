@@ -279,6 +279,19 @@ async fn window_task(
     }
 }
 
+// The most output collected into one chunk for the window.
+const MAX_CHUNK: usize = 1 << 20;
+
+// A future's output if it's ready without waiting. Used on channel reads,
+// which lose nothing when dropped unfinished (a tokio mpsc receive).
+fn ready_now<F: std::future::Future>(f: F) -> Option<F::Output> {
+    let mut f = std::pin::pin!(f);
+    match f.as_mut().poll(&mut std::task::Context::from_waker(std::task::Waker::noop())) {
+        std::task::Poll::Ready(v) => Some(v),
+        std::task::Poll::Pending => None,
+    }
+}
+
 // One shell. Returns why it ended, or None when the window is gone.
 async fn shell(
     conn: &Arc<Connection>,
@@ -310,15 +323,36 @@ async fn shell(
     let mut exit_code = None;
     loop {
         tokio::select! {
-            msg = rd.wait() => match msg {
-                Some(ChannelMsg::Data { data }) | Some(ChannelMsg::ExtendedData { data, .. }) => {
-                    let _ = events.send(Event::Output(data.to_vec()));
+            msg = rd.wait() => {
+                // Output already queued behind this message goes to the window
+                // as one chunk: in a flood the server sends small packets
+                // (measured with no tmux: ~336 bytes each, ~270k a second),
+                // and handing each over on its own cost more than parsing it.
+                let mut next = Some(msg);
+                let mut out = Vec::new();
+                let mut closed = false;
+                while let Some(msg) = next.take() {
+                    match msg {
+                        Some(ChannelMsg::Data { data }) | Some(ChannelMsg::ExtendedData { data, .. }) => out.extend_from_slice(&data),
+                        Some(ChannelMsg::ExitStatus { exit_status }) => exit_code = Some(exit_status),
+                        Some(ChannelMsg::Close) | None => {
+                            closed = true;
+                            break;
+                        }
+                        _ => {}
+                    }
+                    if out.len() < MAX_CHUNK {
+                        next = ready_now(rd.wait());
+                    }
+                }
+                if !out.is_empty() {
+                    let _ = events.send(Event::Output(out));
                     wake();
                 }
-                Some(ChannelMsg::ExitStatus { exit_status }) => exit_code = Some(exit_status),
-                Some(ChannelMsg::Close) | None => break,
-                _ => {}
-            },
+                if closed {
+                    break;
+                }
+            }
             cmd = rx.recv() => match cmd {
                 Some(ShellCommand::Data(d)) => {
                     if wr.data(&d[..]).await.is_err() {

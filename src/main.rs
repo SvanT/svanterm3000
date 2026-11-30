@@ -158,7 +158,10 @@ impl App {
         self.last_draw = Instant::now();
         self.draw_due = false;
         trace!(drawn());
+        #[cfg(feature = "bench")]
+        let t0 = Instant::now();
         self.renderer.draw(self.hwnd, &self.term, &mut self.rs, &mut self.fonts, full);
+        trace!(drew(t0.elapsed(), self.renderer.stats));
     }
 
     // Draw new output, at most once per display refresh: a flood would
@@ -233,7 +236,10 @@ impl App {
                         }
                     }
                     trace!(output(&chunk));
+                    #[cfg(feature = "bench")]
+                    let t0 = Instant::now();
                     self.term.write(&chunk);
+                    trace!(parsed(chunk.len(), t0.elapsed()));
                     any = true;
                 }
                 // Paste the uploaded paths, bracketed, as the old app did.

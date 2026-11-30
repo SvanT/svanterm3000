@@ -4,15 +4,23 @@
 // happened, plus counts of how draws came about. Written into the folder
 // named by SVTRACE when the window closes. Echo times are only right when
 // the echo pane spans the window: beside another pane, tmux redraws whole
-// rows, old ','s included.
+// rows, old ','s included. Also where the UI thread's time goes: output
+// parsed and its parse time, draw time and the renderer's stages.
 use std::cell::RefCell;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 #[derive(Default)]
 struct Trace {
     // Per key: pressed, echo arrived, echo drawn.
     keys: Vec<(Instant, Option<Instant>, Option<Instant>)>,
     counts: [u64; 7],
+    // Output parsed (bytes, time), from the first chunk to the last.
+    bytes: u64,
+    chunks: u64,
+    parse: Duration,
+    span: Option<(Instant, Instant)>,
+    draw: Duration,
+    stages: Option<crate::render::Stats>,
 }
 
 pub const DRAW: usize = 0;
@@ -51,6 +59,26 @@ pub fn output(chunk: &[u8]) {
     }
 }
 
+pub fn parsed(bytes: usize, took: Duration) {
+    let now = Instant::now();
+    T.with(|t| {
+        let mut t = t.borrow_mut();
+        t.bytes += bytes as u64;
+        t.chunks += 1;
+        t.parse += took;
+        let start = t.span.map_or(now - took, |s| s.0);
+        t.span = Some((start, now));
+    });
+}
+
+pub fn drew(took: Duration, stages: crate::render::Stats) {
+    T.with(|t| {
+        let mut t = t.borrow_mut();
+        t.draw += took;
+        t.stages = Some(stages);
+    });
+}
+
 pub fn drawn() {
     count(DRAW);
     T.with(|t| {
@@ -69,6 +97,24 @@ pub fn dump() {
         let mut out = String::new();
         for (i, n) in NAMES.iter().enumerate() {
             out.push_str(&format!("# {n}: {}\n", t.counts[i]));
+        }
+        if let Some((a, b)) = t.span {
+            let secs = b.duration_since(a).as_secs_f64().max(1e-9);
+            out.push_str(&format!(
+                "# output: {:.1} MB in {} chunks in {:.1} s = {:.1} MB/s; parse {:.0} ms ({:.0}% of the span, {:.0} MB/s while parsing); draw {:.0} ms ({:.0}%)\n",
+                t.bytes as f64 / 1e6,
+                t.chunks,
+                secs,
+                t.bytes as f64 / 1e6 / secs,
+                t.parse.as_secs_f64() * 1000.0,
+                t.parse.as_secs_f64() / secs * 100.0,
+                t.bytes as f64 / 1e6 / t.parse.as_secs_f64().max(1e-9),
+                t.draw.as_secs_f64() * 1000.0,
+                t.draw.as_secs_f64() / secs * 100.0,
+            ));
+        }
+        if let Some(s) = t.stages {
+            out.push_str(&format!("# render stages since start: {s:?}\n"));
         }
         out.push_str("# key_to_arrive_ms arrive_to_draw_ms\n");
         for (k, a, d) in &t.keys {
