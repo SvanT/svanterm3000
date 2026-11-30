@@ -198,7 +198,17 @@ impl Renderer {
                     let flags = style.flags as u32;
                     let bold = flags & 1 != 0;
                     let mut fg = resolve(&style.fg_color, def_fg, bold);
-                    let mut bg = resolve(&style.bg_color, def_bg, false);
+                    // Not style.bg_color: a cell erased with a background set
+                    // (tmux pane fills, vim's background) has no text and keeps
+                    // that color in the cell itself. BG_COLOR resolves both.
+                    let mut bg_rgb: GhosttyColorRgb = std::mem::zeroed();
+                    let mut bg = if ghostty_render_state_row_cells_get(rs.cells, GhosttyRenderStateRowCellsData_GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_BG_COLOR, &mut bg_rgb as *mut _ as *mut c_void)
+                        == GhosttyResult_GHOSTTY_SUCCESS
+                    {
+                        rgb(bg_rgb)
+                    } else {
+                        def_bg
+                    };
                     if flags & (1 << 4) != 0 {
                         std::mem::swap(&mut fg, &mut bg); // inverse
                     }
