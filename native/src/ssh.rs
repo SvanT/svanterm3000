@@ -1,19 +1,30 @@
 // The SSH connection: russh on its own thread (single-threaded tokio
-// runtime). Output goes to the UI thread through a channel plus a wake-up
-// callback; input and resizes come back through `Command`s. Reconnects 1s
-// after the shell or the connection ends, like the old app.
+// runtime). Output and upload results go to the UI thread as `Event`s plus a
+// wake-up callback; input, resizes and uploads come back as `Command`s.
+// Reconnects 1s after the shell or the connection ends, like the old app.
+// The current connection is shared (`Slot`) so uploads and port forwards can
+// open their own channels on it.
 use crate::known_hosts;
 use base64::Engine;
-use russh::ChannelMsg;
 use russh::client;
 use russh::keys::{PrivateKeyWithHashAlg, PublicKeyOrCertificate, load_secret_key};
+use russh::{Channel, ChannelMsg};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 
 pub enum Command {
     Data(Vec<u8>),
     Resize(u16, u16),
+    /// Upload (file name, contents) pairs to /tmp/upload-XXXXXXXX/.
+    Upload(Vec<(String, Vec<u8>)>),
+}
+
+pub enum Event {
+    Output(Vec<u8>),
+    /// Remote paths of an upload, in order, or why it failed.
+    Uploaded(Result<Vec<String>, String>),
 }
 
 #[derive(Clone)]
@@ -37,8 +48,20 @@ impl Target {
     }
 }
 
-struct Handler {
+#[derive(Clone, Default)]
+pub struct Forwards {
+    /// -L port:127.0.0.1:port
+    pub local: Vec<u16>,
+    /// -R port:127.0.0.1:port
+    pub remote: Vec<u16>,
+}
+
+type Handle = client::Handle<Handler>;
+type Slot = Arc<Mutex<Option<Arc<Handle>>>>;
+
+pub struct Handler {
     target: Target,
+    remote_ports: Vec<u16>,
     problem: Arc<Mutex<Option<String>>>,
 }
 
@@ -66,20 +89,47 @@ impl client::Handler for Handler {
         *self.problem.lock().unwrap() = problem;
         Ok(ok)
     }
+
+    // -R: the server opens a channel for each connection to a forwarded port;
+    // like OpenSSH, connect it to the same port on this machine.
+    async fn server_channel_open_forwarded_tcpip(
+        &mut self,
+        channel: Channel<client::Msg>,
+        _connected_address: &str,
+        connected_port: u32,
+        _originator_address: &str,
+        _originator_port: u32,
+        reply: client::ChannelOpenHandle,
+        _session: &mut client::Session,
+    ) -> Result<(), Self::Error> {
+        if !self.remote_ports.iter().any(|&p| p as u32 == connected_port) {
+            return Ok(()); // not ours; dropping the reply rejects it
+        }
+        reply.accept().await;
+        tokio::spawn(async move {
+            if let Ok(mut local) = TcpStream::connect(("127.0.0.1", connected_port as u16)).await {
+                let _ = local.set_nodelay(true);
+                let mut remote = channel.into_stream();
+                let _ = tokio::io::copy_bidirectional(&mut local, &mut remote).await;
+            }
+        });
+        Ok(())
+    }
 }
 
 pub struct Ssh {
     pub tx: mpsc::UnboundedSender<Command>,
 }
 
-/// Start the connection thread. `output` receives server output; `wake` is
-/// called after each send so the UI thread picks it up.
+/// Start the connection thread. `events` receives output and upload results;
+/// `wake` is called after each send so the UI thread picks them up.
 pub fn spawn(
     target: Target,
     exec: Option<String>,
+    forwards: Forwards,
     size: (u16, u16),
-    output: std::sync::mpsc::Sender<Vec<u8>>,
-    wake: impl Fn() + Send + 'static,
+    events: std::sync::mpsc::Sender<Event>,
+    wake: impl Fn() + Send + Sync + 'static,
 ) -> Ssh {
     let (tx, mut rx) = mpsc::unbounded_channel::<Command>();
     std::thread::Builder::new()
@@ -87,11 +137,17 @@ pub fn spawn(
         .spawn(move || {
             let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
             rt.block_on(async move {
+                let wake = Arc::new(wake);
+                let slot: Slot = Arc::new(Mutex::new(None));
+                for &port in &forwards.local {
+                    listen_local(port, slot.clone());
+                }
                 let mut size = size;
                 loop {
-                    let reason = session(&target, exec.as_deref(), &mut size, &mut rx, &output, &wake).await;
+                    let reason = session(&target, exec.as_deref(), &forwards, &slot, &mut size, &mut rx, &events, &wake).await;
+                    *slot.lock().unwrap() = None;
                     let Some(reason) = reason else { return }; // window closed
-                    let _ = output.send(format!("\r\n\x1b[33m[{reason}, reconnecting in 1s...]\x1b[0m\r\n").into_bytes());
+                    let _ = events.send(Event::Output(format!("\r\n\x1b[33m[{reason}, reconnecting in 1s...]\x1b[0m\r\n").into_bytes()));
                     wake();
                     // Keep the latest size while waiting; input is dropped,
                     // as it was while ssh.exe was reconnecting.
@@ -99,6 +155,10 @@ pub fn spawn(
                     while let Ok(cmd) = tokio::time::timeout_at(until, rx.recv()).await {
                         match cmd {
                             Some(Command::Resize(c, r)) => size = (c, r),
+                            Some(Command::Upload(_)) => {
+                                let _ = events.send(Event::Uploaded(Err("not connected".into())));
+                                wake();
+                            }
                             Some(Command::Data(_)) => {}
                             None => return,
                         }
@@ -110,14 +170,94 @@ pub fn spawn(
     Ssh { tx }
 }
 
+// -L: listen on localhost (IPv4 and IPv6, like OpenSSH) for the life of the
+// app; each connection gets a direct-tcpip channel on the current connection.
+// A port that is already taken is skipped, as ssh.exe did.
+fn listen_local(port: u16, slot: Slot) {
+    for addr in ["127.0.0.1", "::1"] {
+        let slot = slot.clone();
+        tokio::spawn(async move {
+            let Ok(listener) = TcpListener::bind((addr, port)).await else { return };
+            loop {
+                let Ok((mut sock, peer)) = listener.accept().await else { continue };
+                let handle = slot.lock().unwrap().clone();
+                let Some(handle) = handle else { continue }; // not connected: drop it
+                tokio::spawn(async move {
+                    let _ = sock.set_nodelay(true);
+                    if let Ok(ch) = handle.channel_open_direct_tcpip("127.0.0.1", port as u32, peer.ip().to_string(), peer.port() as u32).await {
+                        let mut remote = ch.into_stream();
+                        let _ = tokio::io::copy_bidirectional(&mut sock, &mut remote).await;
+                    }
+                });
+            }
+        });
+    }
+}
+
+// Pasted and dropped files: SFTP on the current connection, into a fresh
+// private folder so the files keep their own names.
+async fn upload(handle: Arc<Handle>, files: Vec<(String, Vec<u8>)>) -> Result<Vec<String>, String> {
+    use russh_sftp::client::SftpSession;
+    use russh_sftp::protocol::{FileAttributes, OpenFlags};
+    use tokio::io::AsyncWriteExt;
+    let ch = handle.channel_open_session().await.map_err(|e| e.to_string())?;
+    ch.request_subsystem(true, "sftp").await.map_err(|e| e.to_string())?;
+    let sftp = SftpSession::new(ch.into_stream()).await.map_err(|e| e.to_string())?;
+    let mut dir = String::new();
+    for attempt in 0.. {
+        dir = format!("/tmp/upload-{:08x}", rand_u32());
+        match sftp.create_dir(&dir).await {
+            Ok(()) => break,
+            Err(e) if attempt >= 4 => return Err(e.to_string()),
+            Err(_) => {} // name taken, most likely
+        }
+    }
+    let mut private = FileAttributes::empty();
+    private.permissions = Some(0o700);
+    let _ = sftp.set_metadata(&dir, private).await;
+    let mut paths = Vec::new();
+    for (name, data) in files {
+        let path = format!("{dir}/{name}");
+        let mut attrs = FileAttributes::empty();
+        attrs.permissions = Some(0o600);
+        let mut f = sftp
+            .open_with_flags_and_attributes(&path, OpenFlags::CREATE | OpenFlags::WRITE | OpenFlags::EXCLUDE, attrs)
+            .await
+            .map_err(|e| e.to_string())?;
+        f.write_all(&data).await.map_err(|e| e.to_string())?;
+        f.shutdown().await.map_err(|e| e.to_string())?;
+        paths.push(path);
+    }
+    let _ = sftp.close().await;
+    Ok(paths)
+}
+
+fn rand_u32() -> u32 {
+    let mut b = [0u8; 4];
+    let _ = getrandom(&mut b);
+    u32::from_le_bytes(b)
+}
+
+// OS randomness without another dependency.
+fn getrandom(buf: &mut [u8]) -> bool {
+    #[link(name = "bcrypt")]
+    unsafe extern "system" {
+        fn BCryptGenRandom(alg: *mut std::ffi::c_void, buf: *mut u8, len: u32, flags: u32) -> i32;
+    }
+    unsafe { BCryptGenRandom(std::ptr::null_mut(), buf.as_mut_ptr(), buf.len() as u32, 2) == 0 }
+}
+
 // One connection and shell. Returns why it ended, or None when the UI is gone.
+#[allow(clippy::too_many_arguments)]
 async fn session(
     target: &Target,
     exec: Option<&str>,
+    forwards: &Forwards,
+    slot: &Slot,
     size: &mut (u16, u16),
     rx: &mut mpsc::UnboundedReceiver<Command>,
-    output: &std::sync::mpsc::Sender<Vec<u8>>,
-    wake: &impl Fn(),
+    events: &std::sync::mpsc::Sender<Event>,
+    wake: &Arc<impl Fn() + Send + Sync + 'static>,
 ) -> Option<String> {
     let problem = Arc::new(Mutex::new(None));
     let config = Arc::new(client::Config {
@@ -129,7 +269,7 @@ async fn session(
         keepalive_max: 2,
         ..Default::default()
     });
-    let handler = Handler { target: target.clone(), problem: problem.clone() };
+    let handler = Handler { target: target.clone(), remote_ports: forwards.remote.clone(), problem: problem.clone() };
     let connect = client::connect(config, (target.host.as_str(), target.port), handler);
     let mut session = match tokio::time::timeout(Duration::from_secs(4), connect).await {
         Err(_) => return Some("ssh: connection timed out".into()),
@@ -153,6 +293,14 @@ async fn session(
     if !authed {
         return Some("ssh: authentication failed".into());
     }
+    let session = Arc::new(session);
+    *slot.lock().unwrap() = Some(session.clone());
+
+    // -R: ask the server to listen on "localhost", like OpenSSH without a
+    // bind address. A port another client already holds fails quietly.
+    for &port in &forwards.remote {
+        let _ = session.tcpip_forward("localhost", port as u32).await;
+    }
 
     let ch = match session.channel_open_session().await {
         Ok(ch) => ch,
@@ -174,7 +322,7 @@ async fn session(
         tokio::select! {
             msg = rd.wait() => match msg {
                 Some(ChannelMsg::Data { data }) | Some(ChannelMsg::ExtendedData { data, .. }) => {
-                    let _ = output.send(data.to_vec());
+                    let _ = events.send(Event::Output(data.to_vec()));
                     wake();
                 }
                 Some(ChannelMsg::ExitStatus { exit_status }) => exit_code = Some(exit_status),
@@ -190,6 +338,13 @@ async fn session(
                 Some(Command::Resize(c, r)) => {
                     *size = (c, r);
                     let _ = wr.window_change(c as u32, r as u32, 0, 0).await;
+                }
+                Some(Command::Upload(files)) => {
+                    let (handle, events, wake) = (session.clone(), events.clone(), wake.clone());
+                    tokio::spawn(async move {
+                        let _ = events.send(Event::Uploaded(upload(handle, files).await));
+                        wake();
+                    });
                 }
                 None => return None,
             },

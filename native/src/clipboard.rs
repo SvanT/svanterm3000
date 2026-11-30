@@ -61,3 +61,106 @@ pub fn get_text(hwnd: HWND) -> Option<String> {
     }
     text
 }
+
+/// Files copied in Explorer (CF_HDROP).
+pub fn get_files(hwnd: HWND) -> Vec<std::path::PathBuf> {
+    use windows::Win32::System::Ole::CF_HDROP;
+    use windows::Win32::UI::Shell::HDROP;
+    if !unsafe { IsClipboardFormatAvailable(CF_HDROP.0 as u32) }.is_ok() || !open(hwnd) {
+        return Vec::new();
+    }
+    let mut files = Vec::new();
+    unsafe {
+        if let Ok(h) = GetClipboardData(CF_HDROP.0 as u32) {
+            files = dropped_files(HDROP(h.0));
+        }
+        let _ = CloseClipboard();
+    }
+    files
+}
+
+/// The paths in a drop handle (clipboard CF_HDROP or WM_DROPFILES).
+pub fn dropped_files(drop: windows::Win32::UI::Shell::HDROP) -> Vec<std::path::PathBuf> {
+    use windows::Win32::UI::Shell::DragQueryFileW;
+    let mut out = Vec::new();
+    unsafe {
+        let n = DragQueryFileW(drop, u32::MAX, None);
+        for i in 0..n {
+            let len = DragQueryFileW(drop, i, None) as usize;
+            let mut buf = vec![0u16; len + 1];
+            DragQueryFileW(drop, i, Some(&mut buf));
+            out.push(std::path::PathBuf::from(String::from_utf16_lossy(&buf[..len])));
+        }
+    }
+    out
+}
+
+/// A copied image (a screenshot) as PNG bytes: the PNG format if the
+/// copying app provided one, else the bitmap (CF_DIB) encoded as PNG.
+pub fn get_image_png(hwnd: HWND) -> Option<Vec<u8>> {
+    use windows::Win32::System::Ole::CF_DIB;
+    let png_format = unsafe { RegisterClipboardFormatW(windows::core::w!("PNG")) };
+    let has_png = png_format != 0 && unsafe { IsClipboardFormatAvailable(png_format) }.is_ok();
+    let has_dib = unsafe { IsClipboardFormatAvailable(CF_DIB.0 as u32) }.is_ok();
+    if !(has_png || has_dib) || !open(hwnd) {
+        return None;
+    }
+    let read = |format: u32| -> Option<Vec<u8>> {
+        unsafe {
+            let h = GetClipboardData(format).ok()?;
+            let g = HGLOBAL(h.0);
+            let p = GlobalLock(g) as *const u8;
+            if p.is_null() {
+                return None;
+            }
+            let bytes = std::slice::from_raw_parts(p, GlobalSize(g)).to_vec();
+            let _ = GlobalUnlock(g);
+            Some(bytes)
+        }
+    };
+    let result = if has_png { read(png_format) } else { read(CF_DIB.0 as u32).and_then(|dib| dib_to_png(&dib)) };
+    unsafe {
+        let _ = CloseClipboard();
+    }
+    result
+}
+
+// A packed DIB (BITMAPINFOHEADER + optional masks + pixels), 24 or 32 bpp.
+fn dib_to_png(dib: &[u8]) -> Option<Vec<u8>> {
+    let rd32 = |o: usize| dib.get(o..o + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+    let header = rd32(0)? as usize;
+    let w = rd32(4)? as i32;
+    let h = rd32(8)? as i32;
+    let bpp = u16::from_le_bytes([*dib.get(14)?, *dib.get(15)?]) as usize;
+    let compression = rd32(16)?;
+    if w <= 0 || h == 0 || !(bpp == 24 || bpp == 32) || !(compression == 0 || compression == 3) {
+        return None;
+    }
+    let masks = if compression == 3 && header == 40 { 12 } else { 0 };
+    let pixels = &dib[header + masks..];
+    let (w, top_down, h) = (w as usize, h < 0, h.unsigned_abs() as usize);
+    let stride = (w * bpp / 8 + 3) & !3;
+    let mut rgba = Vec::with_capacity(w * h * 4);
+    let mut any_alpha = false;
+    for y in 0..h {
+        let src_y = if top_down { y } else { h - 1 - y };
+        let row = pixels.get(src_y * stride..src_y * stride + w * bpp / 8)?;
+        for px in row.chunks(bpp / 8) {
+            let a = if bpp == 32 { px[3] } else { 255 };
+            any_alpha |= a != 0;
+            rgba.extend_from_slice(&[px[2], px[1], px[0], a]);
+        }
+    }
+    if !any_alpha {
+        // 32-bit bitmaps often leave alpha at 0, meaning opaque.
+        rgba.chunks_mut(4).for_each(|p| p[3] = 255);
+    }
+    let mut out = Vec::new();
+    {
+        let mut enc = png::Encoder::new(&mut out, w as u32, h as u32);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        enc.write_header().ok()?.write_image_data(&rgba).ok()?;
+    }
+    Some(out)
+}

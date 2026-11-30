@@ -10,6 +10,7 @@ mod clipboard;
 mod font;
 mod ghostty;
 mod known_hosts;
+mod links;
 mod render;
 mod ssh;
 
@@ -35,6 +36,10 @@ const HOLD_TIMEOUT_MS: u32 = 1000;
 #[serde(rename_all = "camelCase")]
 struct Config {
     ssh_host: String,
+    #[serde(default)]
+    forward_ports: Vec<u16>,
+    #[serde(default)]
+    reverse_forward_ports: Vec<u16>,
 }
 
 fn load_config() -> std::result::Result<Config, String> {
@@ -56,7 +61,7 @@ struct App {
     fonts: font::Fonts,
     renderer: render::Renderer,
     ssh: ssh::Ssh,
-    output: Receiver<Vec<u8>>,
+    events: Receiver<ssh::Event>,
     cols: u16,
     rows: u16,
     high_surrogate: Option<u16>,
@@ -71,6 +76,23 @@ struct App {
     // A program holds the screen (mode 2026): don't draw half a frame.
     held: Rc<Cell<bool>>,
     started: Instant,
+    // Where the left button went down, and whether a double/triple click
+    // made a selection there: a plain click opens a link on release.
+    press_cell: Option<(u16, u16)>,
+    press_selected: bool,
+}
+
+// Names as the old app made them: screenshots get pasted-<ms>-<n>.<ext>,
+// files keep their name, both sanitized for the remote shell.
+fn safe_name(name: &str) -> String {
+    let s: String = name.chars().map(|c| if c.is_ascii_alphanumeric() || "._-".contains(c) { c } else { '_' }).collect();
+    if s.chars().all(|c| c == '.') { "file".into() } else { s }
+}
+
+fn open_link(uri: &str) {
+    unsafe {
+        windows::Win32::UI::Shell::ShellExecuteW(None, w!("open"), &HSTRING::from(uri), None, None, SW_SHOWNORMAL);
+    }
 }
 
 thread_local! { static APP: RefCell<Option<App>> = const { RefCell::new(None) }; }
@@ -88,9 +110,20 @@ impl App {
 
     fn on_output(&mut self) {
         let mut any = false;
-        while let Ok(chunk) = self.output.try_recv() {
-            self.term.write(&chunk);
-            any = true;
+        while let Ok(event) = self.events.try_recv() {
+            match event {
+                ssh::Event::Output(chunk) => {
+                    self.term.write(&chunk);
+                    any = true;
+                }
+                // Paste the uploaded paths, bracketed, as the old app did.
+                ssh::Event::Uploaded(Ok(paths)) => {
+                    let quoted: Vec<String> = paths.iter().map(|p| if p.contains(' ') { format!("\"{p}\"") } else { p.clone() }).collect();
+                    let text = format!("\x1b[200~{} \x1b[201~", quoted.join(" "));
+                    self.send(text.as_bytes());
+                }
+                ssh::Event::Uploaded(Err(_)) => {}
+            }
         }
         if any && !self.held.get() {
             self.draw(false);
@@ -184,7 +217,28 @@ impl App {
         true
     }
 
+    fn upload_files(&mut self, paths: Vec<std::path::PathBuf>) {
+        let files: Vec<(String, Vec<u8>)> = paths
+            .iter()
+            .filter_map(|p| Some((safe_name(&p.file_name()?.to_string_lossy()), std::fs::read(p).ok()?)))
+            .collect();
+        if !files.is_empty() {
+            let _ = self.ssh.tx.send(ssh::Command::Upload(files));
+        }
+    }
+
     fn paste(&mut self) {
+        // Copied files and screenshots are uploaded and their paths pasted.
+        let files = clipboard::get_files(self.hwnd);
+        if !files.is_empty() {
+            self.upload_files(files);
+            return;
+        }
+        if let Some(png) = clipboard::get_image_png(self.hwnd) {
+            let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+            let _ = self.ssh.tx.send(ssh::Command::Upload(vec![(format!("pasted-{ms}-0.png"), png)]));
+            return;
+        }
         let Some(text) = clipboard::get_text(self.hwnd) else { return };
         // xterm.js sends newlines as carriage returns.
         let text = text.replace("\r\n", "\r").replace('\n', "\r");
@@ -245,8 +299,15 @@ impl App {
             let sel = self.gesture.event(&self.term, kind, col, row, x as f64, y as f64, t, repeat, geo);
             if down {
                 // A single click clears; a double or triple click selects.
+                self.press_cell = Some((col, row));
+                self.press_selected = sel.is_some();
                 self.term.set_selection(sel.as_ref());
                 self.draw(true);
+            } else if self.press_cell == Some((col, row)) && !self.press_selected && !self.term.has_selection() {
+                // A plain click on a link opens it, like xterm.js.
+                if let Some(uri) = self.term.link_at(col, row, self.cols) {
+                    open_link(&uri);
+                }
             }
         }
     }
@@ -387,6 +448,13 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 with_app(&mut |app| app.on_wheel(notches, pt.x, pt.y));
                 LRESULT(0)
             }
+            WM_DROPFILES => {
+                let drop = windows::Win32::UI::Shell::HDROP(wp.0 as *mut _);
+                let paths = clipboard::dropped_files(drop);
+                windows::Win32::UI::Shell::DragFinish(drop);
+                with_app(&mut |app| app.upload_files(paths.clone()));
+                LRESULT(0)
+            }
             WM_TIMER if wp.0 == HOLD_TIMER => {
                 let _ = KillTimer(hwnd, HOLD_TIMER);
                 with_app(&mut |app| {
@@ -456,7 +524,9 @@ fn main() {
 
         let (out_tx, out_rx) = channel();
         let h = hwnd.0 as isize;
-        let ssh = ssh::spawn(target, exec, (cols, rows), out_tx, move || {
+        let forwards = ssh::Forwards { local: config.forward_ports.clone(), remote: config.reverse_forward_ports.clone() };
+        windows::Win32::UI::Shell::DragAcceptFiles(hwnd, true);
+        let ssh = ssh::spawn(target, exec, forwards, (cols, rows), out_tx, move || {
             let _ = PostMessageW(HWND(h as *mut _), WM_APP_OUTPUT, WPARAM(0), LPARAM(0));
         });
         let reply_tx = ssh.tx.clone();
@@ -493,7 +563,7 @@ fn main() {
                 fonts,
                 renderer,
                 ssh,
-                output: out_rx,
+                events: out_rx,
                 cols,
                 rows,
                 high_surrogate: None,
@@ -504,6 +574,8 @@ fn main() {
                 reporting: false,
                 held,
                 started: Instant::now(),
+                press_cell: None,
+                press_selected: false,
             })
         });
         let _ = InvalidateRect(hwnd, None, false);

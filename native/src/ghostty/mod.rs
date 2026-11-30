@@ -190,6 +190,38 @@ impl Terminal {
         }
     }
 
+    /// The link at a cell: its OSC 8 hyperlink, or a URL in the row's text
+    /// (like xterm.js's WebLinksAddon).
+    pub fn link_at(&self, col: u16, row: u16, cols: u16) -> Option<String> {
+        unsafe {
+            let r = self.grid_ref(col, row)?;
+            let mut len = 0usize;
+            if ghostty_grid_ref_hyperlink_uri(&r, null_mut(), 0, &mut len) == GhosttyResult_GHOSTTY_OUT_OF_SPACE && len > 0 {
+                let mut buf = vec![0u8; len];
+                if ghostty_grid_ref_hyperlink_uri(&r, buf.as_mut_ptr(), len, &mut len) == GhosttyResult_GHOSTTY_SUCCESS {
+                    return Some(String::from_utf8_lossy(&buf[..len]).into_owned());
+                }
+            }
+            let mut cells = Vec::with_capacity(cols as usize);
+            for x in 0..cols {
+                let Some(r) = self.grid_ref(x, row) else { cells.push(Some(' ')); continue };
+                let mut cell: GhosttyCell = 0;
+                ghostty_grid_ref_cell(&r, &mut cell);
+                let mut wide: GhosttyCellWide = 0;
+                ghostty_cell_get(cell, GhosttyCellData_GHOSTTY_CELL_DATA_WIDE, &mut wide as *mut _ as *mut c_void);
+                if wide == GhosttyCellWide_GHOSTTY_CELL_WIDE_SPACER_TAIL || wide == GhosttyCellWide_GHOSTTY_CELL_WIDE_SPACER_HEAD {
+                    cells.push(None);
+                    continue;
+                }
+                let mut cp = [0u32; 8];
+                let mut n = 0usize;
+                ghostty_grid_ref_graphemes(&r, cp.as_mut_ptr(), cp.len(), &mut n);
+                cells.push(Some(if n == 0 { ' ' } else { char::from_u32(cp[0]).unwrap_or(' ') }));
+            }
+            crate::links::url_at(&cells, col as usize).map(|u| u.0)
+        }
+    }
+
     /// Clipboard text as the terminal wants it pasted: bracketed when the
     /// program enabled mode 2004.
     pub fn encode_paste(&self, text: &str) -> Vec<u8> {
