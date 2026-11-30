@@ -36,22 +36,35 @@ What the probe can and can't tell:
 `probe.ps1 -Title <title>` probes a window that's already showing an echo
 pane.
 
-## Network drops: `drop.ps1`
+## Losing the connection: `drop.ps1`
 
 ```
-.\drop.ps1 -Exe ..\..\target\release\svanterm3000.exe -Drops 3, 10, 30
+.\drop.ps1 -Exe ..\..\target\release\svanterm3000.exe -Mode hang -Seconds 3, 10, 30
 ```
 
 Needs a bench build. The window connects through a relay on 127.0.0.1
-(`SVCONNECT`; the real host key is still checked), and the relay silently
-stops passing data both ways for each drop's length, as a dead Wi-Fi link
-would. A throwaway tmux pane prints `,` every 250 ms; the trace's
-wall-clock marks give when the app said the connection was lost and when
-output came back. It doesn't type, and needs no admin rights or server
-changes. Measured 2026-11-30: lost noticed after ~3.0 s (keepalives every
-1 s, 2 missed), output back 0.2 s after the link returns (1.1 s for drops
-shorter than the 1 s reconnect wait plus connect). During a long drop it
-retries every 5 s (4 s connect timeout, 1 s wait), with a message each time.
+(`SVCONNECT`; the real host key is still checked) and runs a throwaway tmux
+pane printing `,` every 250 ms; the trace's wall-clock marks give when the
+app said the connection was lost and when output came back. It doesn't
+type, and needs no admin rights or server changes. Modes:
+
+- `hang`: the link goes silent (data stops both ways, sockets stay open, as
+  on a dead Wi-Fi link), and new connections hang.
+- `offline`: the same, but new connections fail at once (no network).
+- `sleep`: the app is frozen while the link is silent (a laptop asleep),
+  then thawed; the link comes back 5 s later, as Wi-Fi does after waking.
+- `dns`: the host name doesn't resolve, from the start.
+
+Measured 2026-11-30:
+
+| Mode | Lost noticed | Output back after the link returns | While down |
+|---|---|---|---|
+| hang 3-30 s | 2.97-2.98 s | 0.15-0.18 s (1.1 s for 3 s) | a message every 5 s (4 s connect timeout + 1 s) |
+| offline 30 s | 2.99 s | 0.41 s | a message every 1 s |
+| sleep 10/60 s | 2.0 s after waking | 0.14 s | one message |
+| dns 20 s | - | - | a message every 1 s; threads stay at 13 |
+
+Keepalives go every 1 s and 2 missed end the connection.
 
 ## Memory: `mem.ps1`, `regions.ps1`
 
