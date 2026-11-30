@@ -6,6 +6,7 @@
 //   svanterm.exe --exec "<cmd>"    run a command instead of a login shell
 //                                  (testing: never touches the user's tmux)
 //   svanterm.exe --title "<text>"  window title (testing: a unique title)
+mod clipboard;
 mod font;
 mod ghostty;
 mod known_hosts;
@@ -13,7 +14,9 @@ mod render;
 mod ssh;
 
 use ghostty::bindings::*;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+use std::time::Instant;
 use std::sync::mpsc::{Receiver, channel};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
@@ -24,6 +27,9 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::*;
 
 const WM_APP_OUTPUT: u32 = WM_APP + 1;
+// Fires if a program holds the screen (synchronized output) for too long.
+const HOLD_TIMER: usize = 1;
+const HOLD_TIMEOUT_MS: u32 = 1000;
 
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -55,6 +61,16 @@ struct App {
     rows: u16,
     high_surrogate: Option<u16>,
     suppress_char: bool,
+    mouse: ghostty::MouseEncoder,
+    gesture: ghostty::SelectionGesture,
+    // Mouse buttons down: bit 0 left, 1 middle, 2 right.
+    buttons: u8,
+    // Whether the current press goes to the program (mouse tracking) rather
+    // than to local selection.
+    reporting: bool,
+    // A program holds the screen (mode 2026): don't draw half a frame.
+    held: Rc<Cell<bool>>,
+    started: Instant,
 }
 
 thread_local! { static APP: RefCell<Option<App>> = const { RefCell::new(None) }; }
@@ -76,7 +92,7 @@ impl App {
             self.term.write(&chunk);
             any = true;
         }
-        if any {
+        if any && !self.held.get() {
             self.draw(false);
         }
     }
@@ -130,6 +146,21 @@ impl App {
             self.suppress_char = true;
             return true;
         }
+        if vk == b'V' as u16 && ctrl {
+            self.paste();
+            self.suppress_char = true;
+            return true;
+        }
+        if vk == b'C' as u16 && ctrl && !shift && self.term.has_selection() {
+            // Copy instead of sending ^C, like the old app.
+            if let Some(text) = self.term.selection_text() {
+                clipboard::set_text(self.hwnd, &text);
+            }
+            self.term.set_selection(None);
+            self.draw(true);
+            self.suppress_char = true;
+            return true;
+        }
         let key = match VIRTUAL_KEY(vk) {
             VK_UP => GhosttyKey_GHOSTTY_KEY_ARROW_UP,
             VK_DOWN => GhosttyKey_GHOSTTY_KEY_ARROW_DOWN,
@@ -151,6 +182,111 @@ impl App {
         // Backspace and Shift+Tab also produce a WM_CHAR.
         self.suppress_char = vk == VK_BACK.0 || vk == VK_TAB.0;
         true
+    }
+
+    fn paste(&mut self) {
+        let Some(text) = clipboard::get_text(self.hwnd) else { return };
+        // xterm.js sends newlines as carriage returns.
+        let text = text.replace("\r\n", "\r").replace('\n', "\r");
+        let bytes = self.term.encode_paste(&text);
+        self.send(&bytes);
+    }
+
+    fn on_focus(&mut self, gained: bool) {
+        self.renderer.focused = gained;
+        if self.term.mode(1004) {
+            self.send(&ghostty::focus_report(gained));
+        }
+        self.draw(true);
+    }
+
+    fn geometry(&self) -> ghostty::MouseGeometry {
+        ghostty::MouseGeometry { width: self.renderer.w as u32, height: self.renderer.h as u32, cell_w: self.fonts.cell_w as u32, cell_h: self.fonts.cell_h as u32 }
+    }
+
+    fn cell_at(&self, x: i32, y: i32) -> (u16, u16) {
+        let col = (x.max(0) / self.fonts.cell_w).min(self.cols as i32 - 1).max(0);
+        let row = (y.max(0) / self.fonts.cell_h).min(self.rows as i32 - 1).max(0);
+        (col as u16, row as u16)
+    }
+
+    fn report(&mut self, action: GhosttyMouseAction, button: Option<GhosttyMouseButton>, x: i32, y: i32) {
+        let g = self.geometry();
+        let bytes = self.mouse.encode(&self.term, action, button, self.buttons != 0, x as f32, y as f32, Self::mods(), &g);
+        self.send(&bytes);
+    }
+
+    // bit: 0 left, 1 middle, 2 right
+    fn on_button(&mut self, bit: u8, down: bool, x: i32, y: i32) {
+        let button = [GhosttyMouseButton_GHOSTTY_MOUSE_BUTTON_LEFT, GhosttyMouseButton_GHOSTTY_MOUSE_BUTTON_MIDDLE, GhosttyMouseButton_GHOSTTY_MOUSE_BUTTON_RIGHT][bit as usize];
+        let shift = Self::mods() as u32 & GHOSTTY_MODS_SHIFT != 0;
+        if down {
+            if self.buttons == 0 {
+                // Shift forces local selection, as in xterm.js.
+                self.reporting = self.term.mouse_tracking() && !shift;
+                unsafe { SetCapture(self.hwnd) };
+            }
+            self.buttons |= 1 << bit;
+        } else {
+            self.buttons &= !(1 << bit);
+            if self.buttons == 0 {
+                let _ = unsafe { ReleaseCapture() };
+            }
+        }
+        if self.reporting {
+            let action = if down { GhosttyMouseAction_GHOSTTY_MOUSE_ACTION_PRESS } else { GhosttyMouseAction_GHOSTTY_MOUSE_ACTION_RELEASE };
+            self.report(action, Some(button), x, y);
+        } else if bit == 0 {
+            let (col, row) = self.cell_at(x, y);
+            let t = self.started.elapsed().as_nanos() as u64;
+            let repeat = unsafe { GetDoubleClickTime() } as u64 * 1_000_000;
+            let geo = (self.cols as u32, self.fonts.cell_w as u32, self.renderer.h as u32);
+            let kind = if down { ghostty::GestureKind::Press } else { ghostty::GestureKind::Release };
+            let sel = self.gesture.event(&self.term, kind, col, row, x as f64, y as f64, t, repeat, geo);
+            if down {
+                // A single click clears; a double or triple click selects.
+                self.term.set_selection(sel.as_ref());
+                self.draw(true);
+            }
+        }
+    }
+
+    fn on_move(&mut self, x: i32, y: i32) {
+        if self.reporting && self.term.mouse_tracking() {
+            let held = [GhosttyMouseButton_GHOSTTY_MOUSE_BUTTON_LEFT, GhosttyMouseButton_GHOSTTY_MOUSE_BUTTON_MIDDLE, GhosttyMouseButton_GHOSTTY_MOUSE_BUTTON_RIGHT]
+                .into_iter()
+                .enumerate()
+                .find(|(i, _)| self.buttons & (1 << i) != 0)
+                .map(|(_, b)| b);
+            self.report(GhosttyMouseAction_GHOSTTY_MOUSE_ACTION_MOTION, held, x, y);
+        } else if !self.reporting && self.buttons & 1 != 0 {
+            let (col, row) = self.cell_at(x, y);
+            let t = self.started.elapsed().as_nanos() as u64;
+            let geo = (self.cols as u32, self.fonts.cell_w as u32, self.renderer.h as u32);
+            if let Some(sel) = self.gesture.event(&self.term, ghostty::GestureKind::Drag, col, row, x as f64, y as f64, t, 0, geo) {
+                self.term.set_selection(Some(&sel));
+                self.draw(true);
+            }
+        }
+    }
+
+    // notches > 0 is up.
+    fn on_wheel(&mut self, notches: i32, x: i32, y: i32) {
+        let shift = Self::mods() as u32 & GHOSTTY_MODS_SHIFT != 0;
+        if self.term.mouse_tracking() && !shift {
+            let button = if notches > 0 { GhosttyMouseButton_GHOSTTY_MOUSE_BUTTON_FOUR } else { GhosttyMouseButton_GHOSTTY_MOUSE_BUTTON_FIVE };
+            for _ in 0..notches.abs() {
+                self.report(GhosttyMouseAction_GHOSTTY_MOUSE_ACTION_PRESS, Some(button), x, y);
+            }
+        } else if self.term.alt_screen() {
+            // Like xterm.js: in the alternate screen without mouse tracking,
+            // the wheel scrolls by sending arrow keys (3 lines a notch).
+            let key = if notches > 0 { GhosttyKey_GHOSTTY_KEY_ARROW_UP } else { GhosttyKey_GHOSTTY_KEY_ARROW_DOWN };
+            for _ in 0..notches.abs() * 3 {
+                let bytes = self.keys.encode(&self.term, key, 0);
+                self.send(&bytes);
+            }
+        }
     }
 
     fn on_char(&mut self, unit: u16, alt: bool) {
@@ -223,9 +359,39 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 LRESULT(0)
             }
             WM_SETFOCUS | WM_KILLFOCUS => {
+                with_app(&mut |app| app.on_focus(msg == WM_SETFOCUS));
+                LRESULT(0)
+            }
+            WM_LBUTTONDOWN | WM_LBUTTONUP | WM_MBUTTONDOWN | WM_MBUTTONUP | WM_RBUTTONDOWN | WM_RBUTTONUP => {
+                let (x, y) = (lp.0 as i16 as i32, (lp.0 >> 16) as i16 as i32);
+                let (bit, down) = match msg {
+                    WM_LBUTTONDOWN => (0, true),
+                    WM_LBUTTONUP => (0, false),
+                    WM_MBUTTONDOWN => (1, true),
+                    WM_MBUTTONUP => (1, false),
+                    WM_RBUTTONDOWN => (2, true),
+                    _ => (2, false),
+                };
+                with_app(&mut |app| app.on_button(bit, down, x, y));
+                LRESULT(0)
+            }
+            WM_MOUSEMOVE => {
+                let (x, y) = (lp.0 as i16 as i32, (lp.0 >> 16) as i16 as i32);
+                with_app(&mut |app| app.on_move(x, y));
+                LRESULT(0)
+            }
+            WM_MOUSEWHEEL => {
+                let mut pt = POINT { x: lp.0 as i16 as i32, y: (lp.0 >> 16) as i16 as i32 };
+                let _ = ScreenToClient(hwnd, &mut pt);
+                let notches = ((wp.0 >> 16) as i16 as i32) / WHEEL_DELTA as i32;
+                with_app(&mut |app| app.on_wheel(notches, pt.x, pt.y));
+                LRESULT(0)
+            }
+            WM_TIMER if wp.0 == HOLD_TIMER => {
+                let _ = KillTimer(hwnd, HOLD_TIMER);
                 with_app(&mut |app| {
-                    app.renderer.focused = msg == WM_SETFOCUS;
-                    app.draw(true);
+                    app.held.set(false);
+                    app.draw(false);
                 });
                 LRESULT(0)
             }
@@ -294,12 +460,27 @@ fn main() {
             let _ = PostMessageW(HWND(h as *mut _), WM_APP_OUTPUT, WPARAM(0), LPARAM(0));
         });
         let reply_tx = ssh.tx.clone();
+        let held = Rc::new(Cell::new(false));
+        let held_cb = held.clone();
         let term = ghostty::Terminal::new(
             cols,
             rows,
-            Box::new(move |d: &[u8]| {
-                let _ = reply_tx.send(ssh::Command::Data(d.to_vec()));
-            }),
+            ghostty::Effects {
+                reply: Box::new(move |d: &[u8]| {
+                    let _ = reply_tx.send(ssh::Command::Data(d.to_vec()));
+                }),
+                clipboard_write: Box::new(move |text: &str| clipboard::set_text(HWND(h as *mut _), text)),
+                clipboard_read: Box::new(move || clipboard::get_text(HWND(h as *mut _))),
+                render_hold: Box::new(move |on: bool| {
+                    held_cb.set(on);
+                    let hwnd = HWND(h as *mut _);
+                    if on {
+                        SetTimer(hwnd, HOLD_TIMER, HOLD_TIMEOUT_MS, None);
+                    } else {
+                        let _ = KillTimer(hwnd, HOLD_TIMER);
+                    }
+                }),
+            },
         );
         let mut renderer = render::Renderer::new(hwnd);
         renderer.resize(rc.right, rc.bottom);
@@ -317,6 +498,12 @@ fn main() {
                 rows,
                 high_surrogate: None,
                 suppress_char: false,
+                mouse: ghostty::MouseEncoder::new(),
+                gesture: ghostty::SelectionGesture::new(),
+                buttons: 0,
+                reporting: false,
+                held,
+                started: Instant::now(),
             })
         });
         let _ = InvalidateRect(hwnd, None, false);
@@ -327,6 +514,10 @@ fn main() {
             DispatchMessageW(&msg);
         }
         // Dropping the app drops the command sender, which ends the ssh thread.
-        APP.with(|a| a.borrow_mut().take());
+        APP.with(|a| {
+            if let Some(mut app) = a.borrow_mut().take() {
+                app.gesture.free(&app.term);
+            }
+        });
     }
 }

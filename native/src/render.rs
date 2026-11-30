@@ -24,6 +24,11 @@ pub struct Renderer {
 #[derive(Clone, Copy)]
 struct Rgb(u32);
 
+fn selection_bg(bg: Rgb) -> Rgb {
+    let mix = |v: u32| (v * 7 + 255 * 3) / 10;
+    Rgb(mix(bg.0 >> 16 & 255) << 16 | mix(bg.0 >> 8 & 255) << 8 | mix(bg.0 & 255))
+}
+
 fn rgb(c: GhosttyColorRgb) -> Rgb {
     Rgb((c.r as u32) << 16 | (c.g as u32) << 8 | c.b as u32)
 }
@@ -168,6 +173,12 @@ impl Renderer {
                 // Clear the row first, including the right-hand margin.
                 self.fill(0, py, self.w, ch, def_bg);
 
+                // Selected cells in this row, inclusive.
+                let mut row_sel: GhosttyRenderStateRowSelection = std::mem::zeroed();
+                row_sel.size = std::mem::size_of::<GhosttyRenderStateRowSelection>();
+                let selected = (ghostty_render_state_row_get(rs.rows, GhosttyRenderStateRowData_GHOSTTY_RENDER_STATE_ROW_DATA_SELECTION, &mut row_sel as *mut _ as *mut c_void)
+                    == GhosttyResult_GHOSTTY_SUCCESS)
+                    .then_some((row_sel.start_x, row_sel.end_x));
                 ghostty_render_state_row_get(rs.rows, GhosttyRenderStateRowData_GHOSTTY_RENDER_STATE_ROW_DATA_CELLS, &mut rs.cells as *mut _ as *mut c_void);
                 let mut x: u16 = 0;
                 while ghostty_render_state_row_cells_next(rs.cells) {
@@ -196,6 +207,9 @@ impl Renderer {
                     }
                     if flags & (1 << 2) != 0 {
                         fg = Rgb(((fg.0 & 0xfefefe) >> 1) + ((bg.0 & 0xfefefe) >> 1)); // faint
+                    }
+                    if selected.is_some_and(|(a, b)| x >= a && x <= b) {
+                        bg = selection_bg(bg); // xterm.js: white at 30% over the background
                     }
                     self.fill(px, py, cw * span, ch, bg);
 

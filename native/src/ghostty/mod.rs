@@ -10,21 +10,31 @@ use std::ptr::null_mut;
 #[link(name = "ghostty-vt")]
 unsafe extern "C" {}
 
-/// What the terminal wants sent back to the server (query replies such as
-/// DA1/DA2/XTVERSION/DECRQM, and anything else it writes to the pty).
-pub type ReplyFn = Box<dyn FnMut(&[u8])>;
+/// What the terminal asks of its host while parsing.
+pub struct Effects {
+    /// Bytes to send back to the server: query replies (DA1/DA2/XTVERSION/
+    /// DECRQM, ...) and anything else the terminal writes to the pty.
+    pub reply: Box<dyn FnMut(&[u8])>,
+    /// OSC 52 copy: put this text on the clipboard.
+    pub clipboard_write: Box<dyn FnMut(&str)>,
+    /// OSC 52 paste query: the clipboard's text, if any.
+    pub clipboard_read: Box<dyn FnMut() -> Option<String>>,
+    /// Synchronized output (mode 2026) started (true) or ended (false).
+    pub render_hold: Box<dyn FnMut(bool)>,
+}
 
 pub struct Terminal {
     raw: GhosttyTerminal,
-    // Boxed twice so the pointer handed to C stays put.
-    _reply: Box<ReplyFn>,
+    // Boxed so the pointer handed to C stays put.
+    _effects: Box<Effects>,
+}
+
+fn effects<'a>(userdata: *mut c_void) -> &'a mut Effects {
+    unsafe { &mut *(userdata as *mut Effects) }
 }
 
 unsafe extern "C" fn write_pty(_t: GhosttyTerminal, userdata: *mut c_void, data: *const u8, len: usize) {
-    unsafe {
-        let f = &mut *(userdata as *mut ReplyFn);
-        f(std::slice::from_raw_parts(data, len));
-    }
+    (effects(userdata).reply)(unsafe { std::slice::from_raw_parts(data, len) });
 }
 
 unsafe extern "C" fn xtversion(_t: GhosttyTerminal, _userdata: *mut c_void) -> GhosttyString {
@@ -32,25 +42,169 @@ unsafe extern "C" fn xtversion(_t: GhosttyTerminal, _userdata: *mut c_void) -> G
     GhosttyString { ptr: V.as_ptr(), len: V.len() }
 }
 
+unsafe extern "C" fn render_hold(_t: GhosttyTerminal, userdata: *mut c_void, held: bool) {
+    (effects(userdata).render_hold)(held);
+}
+
+// OSC 52 writes, whatever selection they name (c, p, s), go to the Windows
+// clipboard, as they did in the old app. The library has already decoded the
+// base64, so multi-byte UTF-8 arrives intact.
+unsafe extern "C" fn clipboard_write(_t: GhosttyTerminal, userdata: *mut c_void, write: *const GhosttyClipboardWrite) {
+    unsafe {
+        let w = &*write;
+        let contents = if w.contents.is_null() { &[][..] } else { std::slice::from_raw_parts(w.contents, w.contents_len) };
+        let text = contents.iter().find(|c| string(c.mime).starts_with("text/")).map(|c| string(c.data));
+        if let Some(text) = text {
+            (effects(userdata).clipboard_write)(&text);
+        }
+        let reply = GhosttyClipboardWriteReply {
+            size: std::mem::size_of::<GhosttyClipboardWriteReply>(),
+            result: GhosttyClipboardWriteResult_GHOSTTY_CLIPBOARD_WRITE_RESULT_SUCCESS,
+            remember: false,
+        };
+        if let Some(f) = w.reply {
+            f(write, &reply);
+        }
+    }
+}
+
+unsafe extern "C" fn clipboard_read(_t: GhosttyTerminal, userdata: *mut c_void, read: *const GhosttyClipboardRead) {
+    unsafe {
+        let r = &*read;
+        let text = (effects(userdata).clipboard_read)();
+        const MIME: &str = "text/plain";
+        let content = text.as_ref().map(|t| GhosttyClipboardContent {
+            mime: GhosttyString { ptr: MIME.as_ptr(), len: MIME.len() },
+            data: GhosttyString { ptr: t.as_ptr(), len: t.len() },
+        });
+        let reply = GhosttyClipboardReadReply {
+            size: std::mem::size_of::<GhosttyClipboardReadReply>(),
+            result: GhosttyClipboardReadResult_GHOSTTY_CLIPBOARD_READ_RESULT_SUCCESS,
+            contents: content.as_ref().map_or(std::ptr::null(), |c| c as *const _),
+            contents_len: content.is_some() as usize,
+            available: std::ptr::null(),
+            available_len: 0,
+            remember: false,
+        };
+        if let Some(f) = r.reply {
+            f(read, &reply);
+        }
+    }
+}
+
+fn string(s: GhosttyString) -> String {
+    if s.ptr.is_null() {
+        return String::new();
+    }
+    String::from_utf8_lossy(unsafe { std::slice::from_raw_parts(s.ptr, s.len) }).into_owned()
+}
+
 impl Terminal {
-    pub fn new(cols: u16, rows: u16, reply: ReplyFn) -> Terminal {
+    pub fn new(cols: u16, rows: u16, effects: Effects) -> Terminal {
         unsafe {
             let mut raw = null_mut();
             assert_eq!(ghostty_terminal_new(std::ptr::null(), &mut raw, cols, rows), GhosttyResult_GHOSTTY_SUCCESS);
-            let mut reply = Box::new(reply);
-            let ud = &mut *reply as *mut ReplyFn as *mut c_void;
+            let mut effects = Box::new(effects);
+            let ud = &mut *effects as *mut Effects as *mut c_void;
             let set = |opt: GhosttyTerminalOption, v: *const c_void| {
                 assert_eq!(ghostty_terminal_set(raw, opt, v), GhosttyResult_GHOSTTY_SUCCESS, "terminal option {opt}");
             };
             set(GhosttyTerminalOption_GHOSTTY_TERMINAL_OPT_USERDATA, ud);
             set(GhosttyTerminalOption_GHOSTTY_TERMINAL_OPT_WRITE_PTY, write_pty as *const c_void);
             set(GhosttyTerminalOption_GHOSTTY_TERMINAL_OPT_XTVERSION, xtversion as *const c_void);
+            set(GhosttyTerminalOption_GHOSTTY_TERMINAL_OPT_RENDER_HOLD, render_hold as *const c_void);
+            set(GhosttyTerminalOption_GHOSTTY_TERMINAL_OPT_CLIPBOARD_WRITE, clipboard_write as *const c_void);
+            set(GhosttyTerminalOption_GHOSTTY_TERMINAL_OPT_CLIPBOARD_READ, clipboard_read as *const c_void);
             // tmux keeps the history; like the old app (scrollback: 0), keep none.
             let zero: usize = 0;
             set(GhosttyTerminalOption_GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_BYTES, &zero as *const usize as *const c_void);
-            let t = Terminal { raw, _reply: reply };
+            let t = Terminal { raw, _effects: effects };
             t.set_xterm_js_colors();
             t
+        }
+    }
+
+    /// A DEC private mode's current value, e.g. 2004 (bracketed paste).
+    pub fn mode(&self, dec_mode: u16) -> bool {
+        let mut q = GhosttyTerminalModeConfig { mode: dec_mode, value: false };
+        unsafe { ghostty_terminal_get(self.raw, GhosttyTerminalData_GHOSTTY_TERMINAL_DATA_MODE, &mut q as *mut _ as *mut c_void) };
+        q.value
+    }
+
+    pub fn mouse_tracking(&self) -> bool {
+        let mut on = false;
+        unsafe { ghostty_terminal_get(self.raw, GhosttyTerminalData_GHOSTTY_TERMINAL_DATA_MOUSE_TRACKING, &mut on as *mut _ as *mut c_void) };
+        on
+    }
+
+    pub fn alt_screen(&self) -> bool {
+        self.mode(1049) || self.mode(1047) || self.mode(47)
+    }
+
+    pub fn grid_ref(&self, x: u16, y: u16) -> Option<GhosttyGridRef> {
+        unsafe {
+            let point = GhosttyPoint { tag: GhosttyPointTag_GHOSTTY_POINT_TAG_VIEWPORT, value: GhosttyPointValue { coordinate: GhosttyPointCoordinate { x, y: y as u32 } } };
+            let mut r: GhosttyGridRef = std::mem::zeroed();
+            (ghostty_terminal_grid_ref(self.raw, point, &mut r) == GhosttyResult_GHOSTTY_SUCCESS).then_some(r)
+        }
+    }
+
+    pub fn set_selection(&mut self, sel: Option<&GhosttySelection>) {
+        let p = sel.map_or(std::ptr::null(), |s| s as *const _ as *const c_void);
+        unsafe { ghostty_terminal_set(self.raw, GhosttyTerminalOption_GHOSTTY_TERMINAL_OPT_SELECTION, p) };
+    }
+
+    pub fn has_selection(&self) -> bool {
+        unsafe {
+            let mut s: GhosttySelection = std::mem::zeroed();
+            ghostty_terminal_get(self.raw, GhosttyTerminalData_GHOSTTY_TERMINAL_DATA_SELECTION, &mut s as *mut _ as *mut c_void) == GhosttyResult_GHOSTTY_SUCCESS
+        }
+    }
+
+    /// The selected text, trailing whitespace trimmed and wrapped lines
+    /// joined, like xterm.js's copy.
+    pub fn selection_text(&self) -> Option<String> {
+        unsafe {
+            let mut s: GhosttySelection = std::mem::zeroed();
+            if ghostty_terminal_get(self.raw, GhosttyTerminalData_GHOSTTY_TERMINAL_DATA_SELECTION, &mut s as *mut _ as *mut c_void) != GhosttyResult_GHOSTTY_SUCCESS {
+                return None;
+            }
+            let mut f = null_mut();
+            if ghostty_formatter_terminal_new(std::ptr::null(), &mut f, self.raw) != GhosttyResult_GHOSTTY_SUCCESS {
+                return None;
+            }
+            let emit: GhosttyFormatterFormat = GhosttyFormatterFormat_GHOSTTY_FORMATTER_FORMAT_PLAIN;
+            let yes = true;
+            ghostty_formatter_set(f, GhosttyFormatterOption_GHOSTTY_FORMATTER_OPT_EMIT, &emit as *const _ as *const c_void);
+            ghostty_formatter_set(f, GhosttyFormatterOption_GHOSTTY_FORMATTER_OPT_TRIM, &yes as *const _ as *const c_void);
+            ghostty_formatter_set(f, GhosttyFormatterOption_GHOSTTY_FORMATTER_OPT_UNWRAP, &yes as *const _ as *const c_void);
+            ghostty_formatter_set(f, GhosttyFormatterOption_GHOSTTY_FORMATTER_OPT_SELECTION, &s as *const _ as *const c_void);
+            let (mut out, mut len) = (null_mut(), 0usize);
+            let ok = ghostty_formatter_format_alloc(f, std::ptr::null(), &mut out, &mut len) == GhosttyResult_GHOSTTY_SUCCESS;
+            let text = ok.then(|| String::from_utf8_lossy(std::slice::from_raw_parts(out, len)).into_owned());
+            if ok {
+                ghostty_free(std::ptr::null(), out, len);
+            }
+            ghostty_formatter_free(f);
+            text
+        }
+    }
+
+    /// Clipboard text as the terminal wants it pasted: bracketed when the
+    /// program enabled mode 2004.
+    pub fn encode_paste(&self, text: &str) -> Vec<u8> {
+        let mut data = text.as_bytes().to_vec();
+        let bracketed = self.mode(2004);
+        unsafe {
+            let mut n = 0usize;
+            ghostty_paste_encode(data.as_mut_ptr() as *mut _, data.len(), bracketed, std::ptr::null_mut(), 0, &mut n);
+            let mut buf = vec![0u8; n];
+            if ghostty_paste_encode(data.as_mut_ptr() as *mut _, data.len(), bracketed, buf.as_mut_ptr(), n, &mut n) == GhosttyResult_GHOSTTY_SUCCESS {
+                buf.truncate(n);
+                buf
+            } else {
+                Vec::new()
+            }
         }
     }
 
@@ -179,4 +333,157 @@ impl Drop for KeyEncoder {
             ghostty_key_encoder_free(self.enc);
         }
     }
+}
+
+/// Mouse reports in whatever protocol the program asked for (X10, SGR, ...).
+pub struct MouseEncoder {
+    enc: GhosttyMouseEncoder,
+    ev: GhosttyMouseEvent,
+}
+
+pub struct MouseGeometry {
+    pub width: u32,
+    pub height: u32,
+    pub cell_w: u32,
+    pub cell_h: u32,
+}
+
+impl MouseEncoder {
+    pub fn new() -> MouseEncoder {
+        unsafe {
+            let (mut enc, mut ev) = (null_mut(), null_mut());
+            assert_eq!(ghostty_mouse_encoder_new(std::ptr::null(), &mut enc), GhosttyResult_GHOSTTY_SUCCESS);
+            assert_eq!(ghostty_mouse_event_new(std::ptr::null(), &mut ev), GhosttyResult_GHOSTTY_SUCCESS);
+            MouseEncoder { enc, ev }
+        }
+    }
+
+    /// `button` None means a plain motion event with no button.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode(&mut self, term: &Terminal, action: GhosttyMouseAction, button: Option<GhosttyMouseButton>, any_pressed: bool, x: f32, y: f32, mods: GhosttyMods, g: &MouseGeometry) -> Vec<u8> {
+        unsafe {
+            ghostty_mouse_encoder_set_from_terminal(self.enc, term.raw());
+            let size = GhosttyMouseEncoderSize {
+                size: std::mem::size_of::<GhosttyMouseEncoderSize>(),
+                screen_width: g.width,
+                screen_height: g.height,
+                cell_width: g.cell_w,
+                cell_height: g.cell_h,
+                padding_top: 0,
+                padding_bottom: 0,
+                padding_right: 0,
+                padding_left: 0,
+            };
+            ghostty_mouse_encoder_set(self.enc, GhosttyMouseEncoderOption_GHOSTTY_MOUSE_ENCODER_OPT_SIZE, &size as *const _ as *const c_void);
+            ghostty_mouse_encoder_set(self.enc, GhosttyMouseEncoderOption_GHOSTTY_MOUSE_ENCODER_OPT_ANY_BUTTON_PRESSED, &any_pressed as *const _ as *const c_void);
+            ghostty_mouse_event_set_action(self.ev, action);
+            match button {
+                Some(b) => ghostty_mouse_event_set_button(self.ev, b),
+                None => ghostty_mouse_event_clear_button(self.ev),
+            };
+            ghostty_mouse_event_set_mods(self.ev, mods);
+            ghostty_mouse_event_set_position(self.ev, GhosttyMousePosition { x, y });
+            let mut buf = [0u8; 64];
+            let mut n = 0usize;
+            if ghostty_mouse_encoder_encode(self.enc, self.ev, buf.as_mut_ptr(), buf.len(), &mut n) == GhosttyResult_GHOSTTY_SUCCESS {
+                buf[..n].to_vec()
+            } else {
+                Vec::new()
+            }
+        }
+    }
+}
+
+impl Drop for MouseEncoder {
+    fn drop(&mut self) {
+        unsafe {
+            ghostty_mouse_event_free(self.ev);
+            ghostty_mouse_encoder_free(self.enc);
+        }
+    }
+}
+
+/// Click, drag, double-click (word) and triple-click (line) selection, with
+/// Ghostty's rules for words and lines.
+pub struct SelectionGesture {
+    gesture: GhosttySelectionGesture,
+    press: GhosttySelectionGestureEvent,
+    drag: GhosttySelectionGestureEvent,
+    release: GhosttySelectionGestureEvent,
+}
+
+pub enum GestureKind {
+    Press,
+    Drag,
+    Release,
+}
+
+impl SelectionGesture {
+    pub fn new() -> SelectionGesture {
+        unsafe {
+            let mut gesture = null_mut();
+            assert_eq!(ghostty_selection_gesture_new(std::ptr::null(), &mut gesture), GhosttyResult_GHOSTTY_SUCCESS);
+            let ev = |t| {
+                let mut e = null_mut();
+                assert_eq!(ghostty_selection_gesture_event_new(std::ptr::null(), &mut e, t), GhosttyResult_GHOSTTY_SUCCESS);
+                e
+            };
+            SelectionGesture {
+                gesture,
+                press: ev(GhosttySelectionGestureEventType_GHOSTTY_SELECTION_GESTURE_EVENT_TYPE_PRESS),
+                drag: ev(GhosttySelectionGestureEventType_GHOSTTY_SELECTION_GESTURE_EVENT_TYPE_DRAG),
+                release: ev(GhosttySelectionGestureEventType_GHOSTTY_SELECTION_GESTURE_EVENT_TYPE_RELEASE),
+            }
+        }
+    }
+
+    /// Feed one pointer event at cell (col, row) / pixel (px, py). Returns
+    /// the selection it produces, if any (press on a word twice, a drag, ...).
+    #[allow(clippy::too_many_arguments)]
+    pub fn event(&mut self, term: &Terminal, kind: GestureKind, col: u16, row: u16, px: f64, py: f64, time_ns: u64, repeat_ns: u64, geometry: (u32, u32, u32)) -> Option<GhosttySelection> {
+        let ev = match kind {
+            GestureKind::Press => self.press,
+            GestureKind::Drag => self.drag,
+            GestureKind::Release => self.release,
+        };
+        let r = term.grid_ref(col, row)?;
+        unsafe {
+            let set = |opt, v: *const c_void| ghostty_selection_gesture_event_set(ev, opt, v);
+            set(GhosttySelectionGestureEventOption_GHOSTTY_SELECTION_GESTURE_EVENT_OPT_REF, &r as *const _ as *const c_void);
+            let pos = GhosttySurfacePosition { x: px, y: py };
+            set(GhosttySelectionGestureEventOption_GHOSTTY_SELECTION_GESTURE_EVENT_OPT_POSITION, &pos as *const _ as *const c_void);
+            if matches!(kind, GestureKind::Press) {
+                set(GhosttySelectionGestureEventOption_GHOSTTY_SELECTION_GESTURE_EVENT_OPT_TIME_NS, &time_ns as *const _ as *const c_void);
+                set(GhosttySelectionGestureEventOption_GHOSTTY_SELECTION_GESTURE_EVENT_OPT_REPEAT_INTERVAL_NS, &repeat_ns as *const _ as *const c_void);
+            }
+            if matches!(kind, GestureKind::Drag) {
+                let g = GhosttySelectionGestureGeometry { columns: geometry.0, cell_width: geometry.1, padding_left: 0, screen_height: geometry.2 };
+                set(GhosttySelectionGestureEventOption_GHOSTTY_SELECTION_GESTURE_EVENT_OPT_GEOMETRY, &g as *const _ as *const c_void);
+            }
+            let mut sel: GhosttySelection = std::mem::zeroed();
+            (ghostty_selection_gesture_event(self.gesture, term.raw(), ev, &mut sel) == GhosttyResult_GHOSTTY_SUCCESS).then_some(sel)
+        }
+    }
+
+    pub fn free(&mut self, term: &Terminal) {
+        unsafe {
+            ghostty_selection_gesture_event_free(self.press);
+            ghostty_selection_gesture_event_free(self.drag);
+            ghostty_selection_gesture_event_free(self.release);
+            ghostty_selection_gesture_free(self.gesture, term.raw());
+        }
+    }
+}
+
+/// Focus in/out report (CSI I / CSI O), for programs that enabled mode 1004.
+pub fn focus_report(gained: bool) -> Vec<u8> {
+    let ev = if gained { GhosttyFocusEvent_GHOSTTY_FOCUS_GAINED } else { GhosttyFocusEvent_GHOSTTY_FOCUS_LOST };
+    let mut buf = [0u8; 8];
+    let mut n = 0usize;
+    unsafe {
+        if ghostty_focus_encode(ev, buf.as_mut_ptr(), buf.len(), &mut n) == GhosttyResult_GHOSTTY_SUCCESS {
+            return buf[..n].to_vec();
+        }
+    }
+    Vec::new()
 }
