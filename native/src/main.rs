@@ -8,6 +8,7 @@
 //   svanterm.exe --title "<text>"  window title (testing: a unique title)
 //   svanterm.exe --startup-check   load config, fonts and libghostty-vt, then
 //                                  exit 0 (build.ps1 runs it before installing)
+mod boxdraw;
 mod clipboard;
 mod font;
 mod ghostty;

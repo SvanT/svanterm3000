@@ -24,6 +24,8 @@ pub struct Renderer {
     row: Vec<CellDraw>,
     // Blend tables per text color (a terminal uses a handful).
     luts: HashMap<u32, Box<Lut>>,
+    // Coverage as is, for drawn shapes (box drawing).
+    linear_lut: Box<Lut>,
 }
 
 struct CellDraw {
@@ -56,7 +58,7 @@ impl Renderer {
             let dc = GetDC(hwnd);
             let mem = CreateCompatibleDC(dc);
             ReleaseDC(hwnd, dc);
-            Renderer { mem, bmp: HBITMAP::default(), bits: std::ptr::null_mut(), w: 0, h: 0, prev_cursor: None, focused: true, row: Vec::new(), luts: HashMap::new() }
+            Renderer { mem, bmp: HBITMAP::default(), bits: std::ptr::null_mut(), w: 0, h: 0, prev_cursor: None, focused: true, row: Vec::new(), luts: HashMap::new(), linear_lut: Box::new(Lut::linear()) }
         }
     }
 
@@ -300,11 +302,13 @@ impl Renderer {
                 let mut last: Option<(u32, *const Lut)> = None;
                 for d in &row {
                     let (px, span) = (d.px, d.span);
-                    if let Some(g) = d.cp.and_then(|cp| fonts.glyph(cp, d.bold, d.emoji, span as u8)) {
+                    let variant = (px & 1 | (py & 1) << 1) as u8;
+                    if let Some(g) = d.cp.and_then(|cp| fonts.glyph(cp, d.bold, d.emoji, span as u8, variant)) {
                         for l in &g.layers {
                             let color = l.color.map_or(d.fg, Rgb);
                             // Neighbouring cells mostly share a color.
                             let lut = match last {
+                                _ if l.linear => &*self.linear_lut as *const Lut,
                                 Some((c, lut)) if c == color.0 => lut,
                                 _ => {
                                     let lut: *const Lut = &**luts.entry(color.0).or_insert_with(|| Box::new(Lut::new(color.0, &blend_params)));

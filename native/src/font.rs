@@ -40,6 +40,9 @@ pub struct Layer {
     /// One byte of coverage per pixel, or three (R, G, B) for ClearType.
     pub mask: Vec<u8>,
     pub cleartype: bool,
+    /// Blend without DirectWrite's gamma correction: drawn shapes (box
+    /// drawing), which the old app's canvas also blended linearly.
+    pub linear: bool,
     /// The layer's own color (0xRRGGBB), or None for the text color.
     pub color: Option<u32>,
 }
@@ -63,6 +66,18 @@ pub struct Lut {
 }
 
 impl Lut {
+    /// No correction: alpha is the coverage.
+    pub fn linear() -> Lut {
+        let mut lut = Lut { cleartype: [[0; 256]; 3], grayscale: [0; 256] };
+        for i in 0..256 {
+            lut.grayscale[i] = i as u8;
+            for ch in 0..3 {
+                lut.cleartype[ch][i] = i as u8;
+            }
+        }
+        lut
+    }
+
     pub fn new(color: u32, p: &BlendParams) -> Lut {
         let c = [(color >> 16 & 255) as f32 / 255.0, (color >> 8 & 255) as f32 / 255.0, (color & 255) as f32 / 255.0];
         // Light text gets less contrast enhancement.
@@ -224,7 +239,24 @@ impl Fonts {
     /// `span` is the number of cells the character occupies: an emoji
     /// wider than that (a one-cell ❤️) is shrunk to fit, as Ghostty does,
     /// instead of being cut off.
-    pub fn glyph(&mut self, cp: u32, bold: bool, emoji: bool, span: u8) -> Option<&Glyph> {
+    /// `variant` is the cell's pixel parity (bit 0 x, bit 1 y), which only
+    /// the shade characters use.
+    pub fn glyph(&mut self, cp: u32, bold: bool, emoji: bool, span: u8, variant: u8) -> Option<&Glyph> {
+        if crate::boxdraw::is_custom(cp) {
+            // Drawn, not from the font: the same for bold, as in xterm.js.
+            let variant = if crate::boxdraw::is_shade(cp) { variant & 3 } else { 0 };
+            let key = cp as u64 | (span as u64) << 40 | (variant as u64) << 48;
+            let (w, h) = (self.cell_w * span as i32, self.cell_h);
+            let scale = self.em / FONT_PX;
+            return self
+                .cache
+                .entry(key)
+                .or_insert_with(|| {
+                    let mask = crate::boxdraw::mask(cp, w, h, scale, variant);
+                    Some(Glyph { layers: vec![Layer { left: 0, top: 0, w, h, mask, cleartype: false, linear: true, color: None }] })
+                })
+                .as_ref();
+        }
         let key = cp as u64 | (bold as u64) << 32 | (emoji as u64) << 33 | (span as u64) << 40;
         if !self.cache.contains_key(&key) {
             let mut g = unsafe { self.rasterize(cp, bold, emoji, 1.0).ok().flatten() };
@@ -346,7 +378,7 @@ impl Fonts {
                     px.swap(0, 2); // BGR panel: the texture's first subpixel is blue
                 }
             }
-            Ok(Some(Layer { left: b.left, top: b.top, w, h, mask, cleartype: cleartype.is_some(), color: None }))
+            Ok(Some(Layer { left: b.left, top: b.top, w, h, mask, cleartype: cleartype.is_some(), linear: false, color: None }))
         }
     }
 }
