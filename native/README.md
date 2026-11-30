@@ -36,7 +36,7 @@ removed.
 ## Test
 
 `test.cmd` (or `cargo test --release`) runs the unit tests: known_hosts
-matching and URL detection.
+matching, URL detection, box drawing geometry and the worker pool.
 
 For trying a build against the server without touching a real tmux session:
 
@@ -46,3 +46,22 @@ target\release\svanterm.exe --exec "sh /tmp/some-test.sh" --title SVTEST-x
 
 `--exec` runs that command instead of a login shell, and `--title` gives the
 window a unique title for test tools.
+
+## Benchmark the renderer
+
+A bench build adds per-stage timers (they compile to nothing otherwise) and
+two measuring modes; neither needs a connection:
+
+```
+cargo build --release --features bench
+target\release\svanterm.exe --bench-render results.txt
+target\release\svanterm.exe --bench-present present.txt
+```
+
+`--bench-render` opens a maximized window and times each stage of a frame
+(parsing, snapshot, reading cells, moves, drawing text, copying to the
+window) for a full screen of dense text, a full screen of code, a one-line
+scroll, a scrolling tmux pane and typing. After each it reads the window back
+and compares it with a full redraw, which must differ by 0 pixels.
+`--bench-present` times the pieces of showing a frame: copying it to the
+window on one or several threads, scrolling the window, moving the DIB.

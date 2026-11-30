@@ -8,12 +8,15 @@
 //   svanterm.exe --title "<text>"  window title (testing: a unique title)
 //   svanterm.exe --startup-check   load config, fonts and libghostty-vt, then
 //                                  exit 0 (build.ps1 runs it before installing)
+#[cfg(feature = "bench")]
+mod bench;
 mod boxdraw;
 mod clipboard;
 mod font;
 mod ghostty;
 mod known_hosts;
 mod links;
+mod pool;
 mod render;
 mod ssh;
 
@@ -21,6 +24,8 @@ use ghostty::bindings::*;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 use std::sync::mpsc::{Receiver, channel};
 use windows::Win32::Foundation::*;
@@ -81,6 +86,8 @@ struct App {
     reporting: bool,
     // A program holds the screen (mode 2026): don't draw half a frame.
     held: Rc<Cell<bool>>,
+    // A WM_APP_OUTPUT is queued: the ssh thread posts at most one.
+    wake_pending: Arc<AtomicBool>,
     started: Instant,
     // Where the left button went down, and whether a double/triple click
     // made a selection there: a plain click opens a link on release.
@@ -124,7 +131,11 @@ impl App {
         self.renderer.draw(self.hwnd, &self.term, &mut self.rs, &mut self.fonts, full);
     }
 
+
+
     fn on_output(&mut self) {
+        // Output arriving from here on posts a new wake-up.
+        self.wake_pending.store(false, Ordering::Release);
         let mut any = false;
         while let Ok(event) = self.events.try_recv() {
             match event {
@@ -563,12 +574,20 @@ fn open_window() -> bool {
         windows::Win32::UI::Shell::DragAcceptFiles(hwnd, true);
 
         let (ev_tx, ev_rx) = channel();
+        let wake_pending = Arc::new(AtomicBool::new(false));
+        let wake_flag = wake_pending.clone();
         let h = hwnd.0 as isize;
         ssh.send(ssh::Command::Open {
             id,
             size: (cols, rows),
             events: ev_tx,
+            // One queued wake-up at a time, not one per packet: a flood
+            // would otherwise fill the queue, and posted messages are
+            // handed out before keyboard input.
             wake: Box::new(move || {
+                if wake_flag.swap(true, Ordering::AcqRel) {
+                    return;
+                }
                 let _ = PostMessageW(HWND(h as *mut _), WM_APP_OUTPUT, WPARAM(0), LPARAM(0));
             }),
         });
@@ -617,6 +636,7 @@ fn open_window() -> bool {
                     buttons: 0,
                     reporting: false,
                     held,
+                    wake_pending,
                     started: Instant::now(),
                     press_cell: None,
                     press_selected: false,
@@ -662,6 +682,16 @@ fn main() {
     if args.iter().any(|a| a == "--startup-check") {
         std::process::exit(startup_check());
     }
+    #[cfg(feature = "bench")]
+    if args.iter().any(|a| a == "--bench-render") {
+        bench::run(&arg("--bench-render").unwrap_or_else(|| "bench.txt".into()));
+        return;
+    }
+    #[cfg(feature = "bench")]
+    if args.iter().any(|a| a == "--bench-present") {
+        bench::present(&arg("--bench-present").unwrap_or_else(|| "present.txt".into()));
+        return;
+    }
     let config = load_config().unwrap_or_else(|e| fatal(&e));
     let target = ssh::Target::parse(&config.ssh_host);
     let forwards = ssh::Forwards { local: config.forward_ports.clone(), remote: config.reverse_forward_ports.clone() };
@@ -684,8 +714,17 @@ fn main() {
             fatal("could not open a window");
         }
 
+        // Keyboard and mouse first: GetMessage hands out posted messages
+        // (output from the ssh thread) before input, so during a flood a
+        // keystroke would wait behind output. The key range also takes the
+        // WM_CHAR that TranslateMessage just posted for a keystroke.
         let mut msg = MSG::default();
-        while GetMessageW(&mut msg, None, 0, 0).into() {
+        loop {
+            let input = PeekMessageW(&mut msg, None, 0, 0, PEEK_MESSAGE_REMOVE_TYPE(PM_REMOVE.0 | PM_QS_INPUT.0)).as_bool()
+                || PeekMessageW(&mut msg, None, WM_KEYFIRST, WM_KEYLAST, PM_REMOVE).as_bool();
+            if !input && !GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                break;
+            }
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }

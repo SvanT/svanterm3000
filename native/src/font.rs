@@ -154,7 +154,9 @@ pub struct Fonts {
     pub cell_w: i32,
     pub cell_h: i32,
     baseline: f32,
-    cache: HashMap<u64, Option<Glyph>, BuildHasherDefault<IdHasher>>,
+    // Boxed so a glyph never moves: the renderer keeps pointers to them
+    // while drawing rows on several threads.
+    cache: HashMap<u64, Option<Box<Glyph>>, BuildHasherDefault<IdHasher>>,
 }
 
 // The glyph cache's keys are already unique u64s (codepoint and flags), so
@@ -253,9 +255,9 @@ impl Fonts {
                 .entry(key)
                 .or_insert_with(|| {
                     let mask = crate::boxdraw::mask(cp, w, h, scale, variant);
-                    Some(Glyph { layers: vec![Layer { left: 0, top: 0, w, h, mask, cleartype: false, linear: true, color: None }] })
+                    Some(Box::new(Glyph { layers: vec![Layer { left: 0, top: 0, w, h, mask, cleartype: false, linear: true, color: None }] }))
                 })
-                .as_ref();
+                .as_deref();
         }
         let key = cp as u64 | (bold as u64) << 32 | (emoji as u64) << 33 | (span as u64) << 40;
         if !self.cache.contains_key(&key) {
@@ -268,9 +270,9 @@ impl Fonts {
                     }
                 }
             }
-            self.cache.insert(key, g);
+            self.cache.insert(key, g.map(Box::new));
         }
-        self.cache.get(&key).unwrap().as_ref()
+        self.cache.get(&key).unwrap().as_deref()
     }
 
     // The first font in the chain that has the character.
