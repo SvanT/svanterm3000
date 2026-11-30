@@ -156,12 +156,16 @@ type TransportEvents = {
 let sharedSsh: SshConnection | undefined;
 app.on("will-quit", () => sharedSsh?.end());
 
-function startBuiltinSsh(cols: number, rows: number, events: TransportEvents): Transport {
+const getSharedSsh = (): SshConnection => {
   sharedSsh ??= new SshConnection(parseSshTarget(config.sshHost), {
     forwardPorts: config.forwardPorts ?? [],
     reverseForwardPorts: config.reverseForwardPorts ?? [],
   });
-  const ssh = sharedSsh;
+  return sharedSsh;
+};
+
+function startBuiltinSsh(cols: number, rows: number, events: TransportEvents): Transport {
+  const ssh = getSharedSsh();
   let channel: ClientChannel | null = null;
   let closed = false;
   let ended = false;
@@ -468,20 +472,26 @@ ipcMain.on("open-link", (_event, uri) => {
   open(uri);
 });
 
-// Handle file uploads - SCP to remote server and return remote path
+// Handle file uploads (pasted or dropped files): copy to the server and
+// return the remote path, /tmp/upload-XXXXXX/<name>.
 ipcMain.handle(
   "upload-file",
   async (_event, fileName: string, fileData: ArrayBuffer) => {
     try {
+      let safeFileName = fileName.replace(/[^a-zA-Z0-9._-]/g, "_");
+      if (/^\.*$/.test(safeFileName)) safeFileName = "file"; // "", ".", ".."
+      const buffer = Buffer.from(fileData);
+
+      if (config.sshClient !== "openssh") {
+        return await getSharedSsh().uploadToTmp(safeFileName, buffer);
+      }
+
       const baseTempDir = path.join(os.tmpdir(), "svanterm3000-uploads");
       await fs.mkdir(baseTempDir, { recursive: true });
 
       // Put the file in a unique folder so it keeps its original name
       const uniqueDir = await fs.mkdtemp(path.join(baseTempDir, "upload-"));
-      const safeFileName = fileName.replace(/[^a-zA-Z0-9._-]/g, "_");
       const localFilePath = path.join(uniqueDir, safeFileName);
-
-      const buffer = Buffer.from(fileData);
       await fs.writeFile(localFilePath, buffer);
 
       // scp -r copies the folder, creating /tmp/<unique>/<filename> on the remote

@@ -16,15 +16,16 @@
 // Output floods run at ~105 MB/s either way, above what xterm.js parses.
 //
 // It covers what this app used from OpenSSH: the user's private keys, host
-// keys checked against known_hosts, keepalives, and -L/-R port forwards.
+// keys checked against known_hosts, keepalives, -L/-R port forwards, and
+// (instead of scp.exe) uploads of pasted and dropped files.
 // Passphrase-protected keys and ssh_config are not supported; set
 // "sshClient": "openssh" in config.json to use ssh.exe instead.
-import { createHmac } from "node:crypto";
+import { createHmac, randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
-import type { AuthMethod, Client, ClientChannel, ConnectConfig } from "ssh2";
+import type { AuthMethod, Client, ClientChannel, ConnectConfig, SFTPWrapper } from "ssh2";
 
 export type SshTarget = { username: string; host: string; port: number };
 
@@ -130,6 +131,7 @@ export class SshConnection {
   private ready: Promise<Client> | null = null;
   private lastError: Error | null = null;
   private forwardServers: net.Server[] = [];
+  private sftp: { client: Client; session: Promise<SFTPWrapper> } | null = null;
   private readonly target: SshTarget;
   private readonly forwards: ForwardOptions;
 
@@ -242,6 +244,74 @@ export class SshConnection {
   end(): void {
     for (const server of this.forwardServers) server.close();
     this.client?.end();
+  }
+
+  // Upload a pasted or dropped file to /tmp/upload-XXXXXX/<fileName> over
+  // SFTP on this connection and return its path. scp.exe connected and
+  // authenticated anew for every upload: a 300 KB screenshot took ~300-480
+  // ms that way, and takes ~30 ms here (~80 ms for the first upload on a
+  // connection, which opens the SFTP session). The folder keeps the file's
+  // own name unique; it's private to the user (0700, file 0600).
+  async uploadToTmp(fileName: string, data: Buffer): Promise<string> {
+    const client = await this.connect();
+    const sftp = await this.sftpFor(client);
+    const call = <T = void>(fn: (cb: (error: Error | null | undefined, value?: T) => void) => void): Promise<T> =>
+      new Promise((resolve, reject) => fn((error, value) => (error ? reject(error) : resolve(value as T))));
+
+    let dir = "";
+    for (let attempt = 0; ; attempt++) {
+      dir = `/tmp/upload-${randomBytes(4).toString("hex")}`;
+      try {
+        await call((cb) => sftp.mkdir(dir, { mode: 0o700 }, cb));
+        break;
+      } catch (error) {
+        // A taken name is the likely failure; anything else repeats.
+        if (attempt >= 4) throw error;
+      }
+    }
+    const remotePath = `${dir}/${fileName}`;
+    const handle = await call<Buffer>((cb) => sftp.open(remotePath, "wx", { mode: 0o600 }, cb));
+    try {
+      // Many writes in flight, like OpenSSH's sftp: one 32 KB write per
+      // round trip made a 50 MB file take 1.2 s instead of 0.7 s.
+      const CHUNK = 32 * 1024;
+      let next = 0;
+      const writer = async (): Promise<void> => {
+        while (next < data.length) {
+          const offset = next;
+          next += CHUNK;
+          const length = Math.min(CHUNK, data.length - offset);
+          await call((cb) => sftp.write(handle, data, offset, length, offset, cb));
+        }
+      };
+      await Promise.all(Array.from({ length: 64 }, writer));
+    } finally {
+      await call((cb) => sftp.close(handle, cb)).catch(() => {});
+    }
+    return remotePath;
+  }
+
+  // One SFTP session per connection, opened on first use.
+  private sftpFor(client: Client): Promise<SFTPWrapper> {
+    if (this.sftp?.client !== client) {
+      const session = new Promise<SFTPWrapper>((resolve, reject) => {
+        client.sftp((error, sftp) => {
+          if (error) {
+            reject(error);
+            return;
+          }
+          sftp.on("close", () => {
+            if (this.sftp?.session === session) this.sftp = null;
+          });
+          resolve(sftp);
+        });
+      });
+      session.catch(() => {
+        if (this.sftp?.session === session) this.sftp = null;
+      });
+      this.sftp = { client, session };
+    }
+    return this.sftp.session;
   }
 
   // -L port:127.0.0.1:port, bound to localhost like OpenSSH does (both IPv4
