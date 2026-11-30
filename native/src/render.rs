@@ -1,6 +1,7 @@
 #![allow(non_upper_case_globals)]
-// CPU renderer: draws the rows that changed into a 32-bit DIB and copies
-// them to the window with GDI. Measured on this machine: lower
+// CPU renderer: draws the rows that changed, a row at a time, and copies
+// each to the window with GDI; the window's own surface is the only full
+// copy of the screen. Measured on this machine: lower
 // keypress-to-pixels latency than a vsynced swap chain and no GPU driver load
 // at startup (~170 ms and ~50 MB on NVIDIA). At 4K (3840x2054, 295x76 cells,
 // --bench-render): a full screen of code ~3.8 ms, a scroll ~0.9 ms, a
@@ -9,6 +10,7 @@ use crate::font::{Fonts, Glyph, Layer, Lut};
 use crate::pool::Pool;
 use crate::ghostty::bindings::*;
 use crate::ghostty::{RenderState, Terminal};
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use windows::Win32::Foundation::*;
@@ -16,20 +18,14 @@ use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::UI::WindowsAndMessaging::ScrollDC;
 
 pub struct Renderer {
-    mem: HDC,
-    bmp: HBITMAP,
-    bits: *mut u32,
     pub w: i32,
     pub h: i32,
     prev_cursor: Option<(u16, u16)>,
     pub focused: bool,
     // The rows of the frame being drawn (kept for their allocations).
     frame: Vec<RowData>,
-    // The fingerprint of what each row of the window shows, if known, and
-    // of what each row of the DIB holds (they differ after a scroll, which
-    // moves rows on the window only).
+    // The fingerprint of what each row of the window shows, if known.
     on_screen: Vec<Option<u64>>,
-    in_dib: Vec<Option<u64>>,
     // Fingerprint to the row showing it, built per frame.
     at: HashMap<u64, u16>,
     // Blend tables per text color (a terminal uses a handful).
@@ -114,15 +110,15 @@ fn rgb(c: GhosttyColorRgb) -> Rgb {
 }
 
 impl Renderer {
-    pub fn new(hwnd: HWND) -> Renderer {
-        unsafe {
-            let dc = GetDC(hwnd);
-            let mem = CreateCompatibleDC(dc);
-            ReleaseDC(hwnd, dc);
-            Renderer { mem, bmp: HBITMAP::default(), bits: std::ptr::null_mut(), w: 0, h: 0, prev_cursor: None, focused: true,
+    pub fn new(_hwnd: HWND) -> Renderer {
+        {
+            Renderer {
+                w: 0,
+                h: 0,
+                prev_cursor: None,
+                focused: true,
                 frame: Vec::new(),
                 on_screen: Vec::new(),
-                in_dib: Vec::new(),
                 at: HashMap::new(),
                 luts: HashMap::new(),
                 linear_lut: Box::new(Lut::linear()),
@@ -139,35 +135,9 @@ impl Renderer {
         if w == self.w && h == self.h || w <= 0 || h <= 0 {
             return;
         }
-        unsafe {
-            let bmi = BITMAPINFO {
-                bmiHeader: BITMAPINFOHEADER { biSize: 40, biWidth: w, biHeight: -h, biPlanes: 1, biBitCount: 32, ..Default::default() },
-                ..Default::default()
-            };
-            let mut bits = std::ptr::null_mut();
-            let bmp = CreateDIBSection(self.mem, &bmi, DIB_RGB_COLORS, &mut bits, None, 0).expect("CreateDIBSection");
-            SelectObject(self.mem, bmp);
-            if !self.bmp.is_invalid() {
-                let _ = DeleteObject(self.bmp);
-            }
-            self.bmp = bmp;
-            self.bits = bits as *mut u32;
-            self.w = w;
-            self.h = h;
-            self.on_screen.clear();
-            self.in_dib.clear();
-            std::slice::from_raw_parts_mut(self.bits, (w * h) as usize).fill(0);
-        }
-    }
-
-    /// The DIB's pixels (bench builds, to check the window against).
-    #[cfg(feature = "bench")]
-    pub fn pixels(&self) -> &[u32] {
-        unsafe { std::slice::from_raw_parts(self.bits, (self.w * self.h) as usize) }
-    }
-
-    fn canvas(&self) -> Canvas {
-        Canvas { bits: self.bits, w: self.w, h: self.h }
+        self.w = w;
+        self.h = h;
+        self.on_screen.clear();
     }
 
     /// Draw what changed since the last frame and show it. `full` forces a
@@ -176,12 +146,10 @@ impl Renderer {
     /// libghostty marks every row dirty when the screen scrolls (even the
     /// untouched pane of a tmux split), so each dirty row is fingerprinted
     /// from everything that decides its pixels. A row whose fingerprint is
-    /// already on screen at the same place is left alone; one that is on
-    /// screen at another row is moved (in the DIB, and on the window by
-    /// scrolling its surface, ~0.2 ms against ~3-4 ms to copy a 4K frame);
-    /// only the rest are drawn.
+    /// already on screen at the same place is left alone; a scrolled block
+    /// is moved on the window; only the rest are drawn.
     pub fn draw(&mut self, hwnd: HWND, term: &Terminal, rs: &mut RenderState, fonts: &mut Fonts, full: bool) {
-        if self.bits.is_null() {
+        if self.w <= 0 || self.h <= 0 {
             return;
         }
         unsafe {
@@ -203,9 +171,7 @@ impl Renderer {
                 return;
             }
             if full {
-                // Nothing on screen or in the DIB can be trusted.
-                self.on_screen.clear();
-                self.in_dib.clear();
+                self.on_screen.clear(); // nothing on screen can be trusted
             }
 
             let (cw, ch) = (fonts.cell_w, fonts.cell_h);
@@ -240,9 +206,6 @@ impl Renderer {
                 }
                 if self.on_screen.len() <= yi {
                     self.on_screen.push(None);
-                }
-                if self.in_dib.len() <= yi {
-                    self.in_dib.push(None);
                 }
                 let rd = &mut frame[yi];
                 rd.action = Action::Keep;
@@ -352,76 +315,83 @@ impl Renderer {
             }
             let rows = y as usize;
             self.on_screen.truncate(rows);
-            self.in_dib.truncate(rows);
             add!(self.cells, t_cells);
 
             // 2. Rows whose pixels are on screen at another row. The longest
-            // block moved by one distance (a scroll) moves on the window
-            // only, by scrolling its surface in step 4, and the DIB keeps its
-            // old rows there (`in_dib` says what each DIB row holds). Other
-            // moved rows are copied within the DIB, each source read before
-            // it is overwritten (upward moves top-down, then downward moves
-            // bottom-up), and from there to the window.
+            // block moved by one distance (a scroll) is moved by scrolling
+            // the window's surface (~0.2 ms against ~3-4 ms to copy a 4K
+            // frame). It goes first, so it can't move rows drawn below. The
+            // rows it uncovers keep their pixels, which are right for any
+            // that didn't change. Other moved rows are just drawn again.
             mark!(t_moves);
-            let mut block = None;
-            if frame[..rows].iter().any(|r| r.action == Action::Render) {
+            if !full && frame[..rows].iter().any(|r| r.action == Action::Render) {
                 self.at.clear();
                 for (sy, fp) in self.on_screen.iter().enumerate() {
                     if let Some(fp) = fp {
                         self.at.entry(*fp).or_insert(sy as u16);
                     }
                 }
-                for (yi, rd) in frame[..rows].iter_mut().enumerate() {
+                // The distance most rows moved by: repeated lines (blank,
+                // or the same text) are on screen at several rows, and the
+                // one at this distance keeps the scrolled block whole.
+                let mut votes: HashMap<i32, u32> = HashMap::new();
+                for (yi, rd) in frame[..rows].iter().enumerate() {
                     if rd.action == Action::Render {
                         if let Some(&src) = self.at.get(&rd.fp) {
-                            if src as usize != yi {
-                                rd.action = Action::Move(src);
-                            }
+                            *votes.entry(src as i32 - yi as i32).or_default() += 1;
                         }
                     }
                 }
-                block = scroll_block(&frame[..rows]).filter(|&(start, end, delta)| {
-                    // The rows the scroll uncovers are copied from the DIB:
-                    // any unchanged one there must be current in the DIB.
+                let delta = votes.into_iter().filter(|v| v.0 != 0).max_by_key(|v| v.1).map(|v| v.0);
+                for (yi, rd) in frame[..rows].iter_mut().enumerate() {
+                    if rd.action != Action::Render {
+                        continue;
+                    }
+                    let along = delta.map(|d| yi as i32 + d).filter(|&s| s >= 0 && (s as usize) < rows && self.on_screen[s as usize] == Some(rd.fp));
+                    if let Some(src) = along {
+                        rd.action = Action::Move(src as u16);
+                    } else if let Some(&src) = self.at.get(&rd.fp) {
+                        if src as usize != yi {
+                            rd.action = Action::Move(src);
+                        }
+                    }
+                }
+                let block = scroll_block(&frame[..rows]);
+                for (yi, rd) in frame[..rows].iter_mut().enumerate() {
+                    if let Action::Move(_) = rd.action {
+                        let scrolled = block.is_some_and(|(s, e, _)| (yi as i32) >= s && (yi as i32) < e);
+                        rd.action = if scrolled { Action::Scrolled } else { Action::Render };
+                    }
+                }
+                if let Some((start, end, delta)) = block {
+                    // Window rows [start + delta, end + delta) move to [start, end).
                     let (top, bottom) = (start.min(start + delta), end.max(end + delta));
-                    (top..bottom).filter(|y| *y < start || *y >= end).all(|y| {
-                        let y = y as usize;
-                        frame[y].action != Action::Keep || self.in_dib[y] == self.on_screen[y]
-                    })
-                });
-                if let Some((start, end, _)) = block {
-                    for rd in &mut frame[start as usize..end as usize] {
-                        rd.action = Action::Scrolled;
-                    }
-                }
-                let order: Vec<usize> = (0..rows).chain((0..rows).rev()).collect();
-                for (pass, &yi) in order.iter().enumerate() {
-                    let up = pass < rows;
-                    if let Action::Move(src) = frame[yi].action {
-                        let src = src as usize;
-                        if (src > yi) != up {
-                            continue;
-                        }
-                        if self.in_dib[src] == Some(frame[yi].fp) {
-                            self.copy_row(src as i32 * ch, yi as i32 * ch, ch);
-                            self.in_dib[yi] = Some(frame[yi].fp);
-                        } else {
-                            frame[yi].action = Action::Render; // its source was overwritten
-                        }
+                    let r = RECT { left: 0, top: top * ch, right: self.w, bottom: bottom * ch };
+                    let dc = GetDC(hwnd);
+                    let _ = ScrollDC(dc, 0, -delta * ch, Some(&r), Some(&r), None, None);
+                    ReleaseDC(hwnd, dc);
+                    let _ = GdiFlush();
+                    // The scroll moved what was on screen: rows uncovered by
+                    // it still show their old pixels, the moved rows theirs.
+                    let before = self.on_screen.clone();
+                    for yi in start..end {
+                        self.on_screen[yi as usize] = before[(yi + delta) as usize];
                     }
                 }
                 #[cfg(feature = "bench")]
                 {
-                    self.stats.moved += frame[..rows].iter().filter(|r| matches!(r.action, Action::Move(_) | Action::Scrolled)).count() as u32;
+                    self.stats.moved += frame[..rows].iter().filter(|r| r.action == Action::Scrolled).count() as u32;
                 }
             }
             add!(self.moves, t_moves);
 
-            // 3. Draw the rest: backgrounds, then the text over them (a glyph
-            // wider than its cell, ➜ from a fallback font, overflows into the
-            // next one, as in xterm.js, instead of being cut off). Glyphs and
-            // blend tables are looked up (and made) here; the rows are then
-            // drawn on the pool's threads when there are enough of them.
+            // 3. Draw the rest, a row at a time into a one-row buffer per
+            // thread, each copied to the window as soon as it's drawn: no
+            // window-sized buffer (31.5 MB at 4K). Backgrounds first, then
+            // the text over them (a glyph wider than its cell, ➜ from a
+            // fallback font, overflows into the next one, as in xterm.js,
+            // instead of being cut off). Glyphs and blend tables are looked up
+            // (and made) here; with enough rows they're drawn on the pool.
             mark!(t_text);
             let mut todo: Vec<usize> = Vec::new();
             for (yi, rd) in frame[..rows].iter_mut().enumerate() {
@@ -445,139 +415,40 @@ impl Renderer {
             {
                 self.stats.rows += todo.len() as u32;
             }
-            let ctx = RowCtx { canvas: self.canvas(), cw, ch, def_fg, luts: &self.luts, linear: &self.linear_lut };
-            if todo.len() >= PARALLEL_ROWS {
-                let tasks = (self.pool.size() * 2).min(todo.len());
-                let per = todo.len().div_ceil(tasks);
-                let (todo, frame) = (&todo, &frame);
-                self.pool.run(tasks, &|t| {
-                    for &yi in todo.iter().skip(t * per).take(per) {
-                        draw_row(&ctx, &frame[yi], yi as i32 * ch);
+            // Below the last row (after a resize), as one more "row".
+            let rows_bottom = rows as i32 * ch;
+            let margin = full && rows_bottom < self.h;
+            let jobs = todo.len() + margin as usize;
+            let ctx = RowCtx { w: self.w, cw, ch, def_fg, def_bg, luts: &self.luts, linear: &self.linear_lut };
+            let (todo_ref, frame_ref, h) = (&todo, &frame, hwnd.0 as usize);
+            let draw_jobs = |range: std::ops::Range<usize>| {
+                let hwnd = HWND(h as *mut c_void);
+                let dc = GetDC(hwnd);
+                for j in range {
+                    match todo_ref.get(j) {
+                        Some(&yi) => show_row(&ctx, dc, Some(&frame_ref[yi]), yi as i32 * ch, ch),
+                        None => show_row(&ctx, dc, None, rows_bottom, self.h - rows_bottom),
                     }
-                });
-            } else {
-                for &yi in &todo {
-                    draw_row(&ctx, &frame[yi], yi as i32 * ch);
                 }
+                ReleaseDC(hwnd, dc);
+                // GDI batches calls per thread: send this thread's now.
+                let _ = GdiFlush();
+            };
+            if jobs >= PARALLEL_ROWS {
+                let tasks = (self.pool.size() * 2).min(jobs);
+                let per = jobs.div_ceil(tasks);
+                self.pool.run(tasks, &|t| draw_jobs(t * per..((t + 1) * per).min(jobs)));
+            } else if jobs > 0 {
+                draw_jobs(0..jobs);
             }
             for &yi in &todo {
                 self.on_screen[yi] = Some(frame[yi].fp);
-                self.in_dib[yi] = Some(frame[yi].fp);
-            }
-            // Below the last row, after a resize.
-            let rows_bottom = rows as i32 * ch;
-            if full && rows_bottom < self.h {
-                self.canvas().fill(0, rows_bottom, self.w, self.h - rows_bottom, def_bg);
             }
             ghostty_render_state_clean(rs.raw);
             self.prev_cursor = cur;
-            add!(self.text, t_text);
-
-            // 4. Show it: scroll the window's surface for the largest block
-            // of rows moved by the same distance, then copy the other
-            // changed rows from the DIB in contiguous bands.
-            mark!(t_blit);
-            let mut show: Vec<bool> = frame[..rows].iter().map(|r| full || matches!(r.action, Action::Render | Action::Move(_))).collect();
-            if !full {
-                if let Some((start, end, delta)) = block {
-                    // Window rows [start + delta, end + delta) move to [start, end).
-                    let (top, bottom) = (start.min(start + delta), end.max(end + delta));
-                    let r = RECT { left: 0, top: top * ch, right: self.w, bottom: bottom * ch };
-                    let dc = GetDC(hwnd);
-                    let _ = ScrollDC(dc, 0, -delta * ch, Some(&r), Some(&r), None, None);
-                    ReleaseDC(hwnd, dc);
-                    for yi in top..bottom {
-                        // The moved rows are now right; the rows it uncovered
-                        // need copying even if they didn't change.
-                        show[yi as usize] = !(yi >= start && yi < end);
-                    }
-                    for (yi, rd) in frame[start as usize..end as usize].iter().enumerate() {
-                        self.on_screen[start as usize + yi] = Some(rd.fp);
-                    }
-                }
-            }
-            let mut bands = Vec::new();
-            let mut yi = 0;
-            while yi < rows {
-                if !show[yi] {
-                    yi += 1;
-                    continue;
-                }
-                let first = yi;
-                while yi < rows && show[yi] {
-                    yi += 1;
-                }
-                let bottom = if full && yi == rows { self.h } else { yi as i32 * ch };
-                bands.push((first as i32 * ch, bottom));
-            }
-            self.present(hwnd, &bands);
-            for (yi, rd) in frame[..rows].iter().enumerate() {
-                if matches!(rd.action, Action::Move(_)) {
-                    self.on_screen[yi] = Some(rd.fp);
-                }
-            }
             self.frame = frame;
-            add!(self.blit, t_blit);
+            add!(self.text, t_text);
         }
-    }
-
-    // Copy pixel lines [top, bottom) of each band to the window. A big
-    // update (a 4K frame is 31 MB) is split across threads: one thread's
-    // copy is limited by memory bandwidth, measured 2.5-4.3 ms against
-    // 0.9-1.8 ms on 4 threads.
-    fn present(&self, hwnd: HWND, bands: &[(i32, i32)]) {
-        let total: i32 = bands.iter().map(|b| b.1 - b.0).sum();
-        unsafe {
-            if total < self.h / 4 {
-                let dc = GetDC(hwnd);
-                for &(top, bottom) in bands {
-                    let _ = BitBlt(dc, 0, top, self.w, bottom - top, self.mem, 0, top, SRCCOPY);
-                }
-                ReleaseDC(hwnd, dc);
-                // GDI batches calls per thread; send this frame's (and a
-                // ScrollDC before it) now rather than with the thread's next
-                // GDI call. No latency change measured, but nothing waits.
-                let _ = GdiFlush();
-                return;
-            }
-            // Cut the bands into PRESENT_THREADS pieces of about equal height.
-            let share = (total + PRESENT_THREADS as i32 - 1) / PRESENT_THREADS as i32;
-            let mut pieces: Vec<Vec<(i32, i32)>> = vec![Vec::new()];
-            let mut left = share;
-            for &(mut top, bottom) in bands {
-                while top < bottom {
-                    let take = left.min(bottom - top);
-                    pieces.last_mut().unwrap().push((top, top + take));
-                    top += take;
-                    left -= take;
-                    if left == 0 {
-                        pieces.push(Vec::new());
-                        left = share;
-                    }
-                }
-            }
-            let (canvas, h) = (self.canvas(), hwnd.0 as usize);
-            self.pool.run(pieces.len(), &|i| {
-                let hwnd = HWND(h as *mut c_void);
-                let dc = GetDC(hwnd);
-                for &(top, bottom) in &pieces[i] {
-                    canvas.to_window(dc, top, bottom);
-                }
-                ReleaseDC(hwnd, dc);
-                let _ = GdiFlush();
-            });
-            let _ = GdiFlush(); // this thread's ScrollDC, if any
-        }
-    }
-
-    // Copy h pixel lines from y0 to y1 within the DIB.
-    fn copy_row(&mut self, y0: i32, y1: i32, h: i32) {
-        let (stride, n) = (self.w as usize, (self.w * h) as usize);
-        if y0.max(y1) + h > self.h {
-            return;
-        }
-        let px = unsafe { std::slice::from_raw_parts_mut(self.bits, (self.w * self.h) as usize) };
-        px.copy_within(y0 as usize * stride..y0 as usize * stride + n, y1 as usize * stride);
     }
 }
 
@@ -640,11 +511,12 @@ fn scroll_block(frame: &[RowData]) -> Option<(i32, i32, i32)> {
     best.filter(|b| b.1 - b.0 >= 4)
 }
 
-// The DIB as worker threads see it: each draws its own rows.
+// Pixel lines [top, top + h) of the window, in a thread's row buffer.
 #[derive(Clone, Copy)]
 struct Canvas {
     bits: *mut u32,
     w: i32,
+    top: i32,
     h: i32,
 }
 
@@ -656,12 +528,12 @@ impl Canvas {
     // different lines.
     #[allow(clippy::mut_from_ref)]
     fn line(&self, y: i32) -> &mut [u32] {
-        unsafe { std::slice::from_raw_parts_mut(self.bits.add((y * self.w) as usize), self.w as usize) }
+        unsafe { std::slice::from_raw_parts_mut(self.bits.add(((y - self.top) * self.w) as usize), self.w as usize) }
     }
 
     fn fill(&self, x: i32, y: i32, w: i32, h: i32, c: Rgb) {
-        let (x0, y0) = (x.max(0), y.max(0));
-        let (x1, y1) = ((x + w).min(self.w), (y + h).min(self.h));
+        let (x0, y0) = (x.max(0), y.max(self.top));
+        let (x1, y1) = ((x + w).min(self.w), (y + h).min(self.top + self.h));
         if x0 >= x1 || y0 >= y1 {
             return;
         }
@@ -672,8 +544,8 @@ impl Canvas {
 
     // Fill pixel lines y..y+h with runs of (x0, x1, color), clipped.
     fn fill_runs(&self, y: i32, h: i32, runs: &[(i32, i32, u32)]) {
-        let (w, bottom) = (self.w, (y + h).min(self.h));
-        for line in y.max(0)..bottom {
+        let (w, bottom) = (self.w, (y + h).min(self.top + self.h));
+        for line in y.max(self.top)..bottom {
             let row = self.line(line);
             for &(x0, x1, c) in runs {
                 let (x0, x1) = (x0.clamp(0, w) as usize, x1.clamp(0, w) as usize);
@@ -688,9 +560,9 @@ impl Canvas {
     // per subpixel with the real background.
     fn blend(&self, gx: i32, gy: i32, l: &Layer, fg: Rgb, lut: &Lut, rows: (i32, i32)) {
         let x0 = gx.max(0);
-        let y0 = gy.max(rows.0).max(0);
+        let y0 = gy.max(rows.0).max(self.top);
         let x1 = (gx + l.w).min(self.w);
-        let y1 = (gy + l.h).min(rows.1).min(self.h);
+        let y1 = (gy + l.h).min(rows.1).min(self.top + self.h);
         if x0 >= x1 || y0 >= y1 {
             return;
         }
@@ -744,22 +616,43 @@ impl Canvas {
 
 // Rows at least this many are drawn on the pool.
 const PARALLEL_ROWS: usize = 8;
-// Threads copying a big update to the window: 4 measured fastest (8 were
-// slower again, contending for memory bandwidth).
-const PRESENT_THREADS: usize = 4;
 
 // What drawing a row needs, shared by the threads.
 struct RowCtx<'a> {
-    canvas: Canvas,
+    w: i32,
     cw: i32,
     ch: i32,
     def_fg: Rgb,
+    def_bg: Rgb,
     luts: &'a HashMap<u32, Box<Lut>>,
     linear: &'a Lut,
 }
 
-fn draw_row(ctx: &RowCtx, rd: &RowData, py: i32) {
-    let (c, cw, ch) = (ctx.canvas, ctx.cw, ctx.ch);
+thread_local! {
+    // This thread's row buffer (one row: 415 KB at 4K).
+    static ROW: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
+}
+
+// Draw a row (or, with None, plain background) at pixel lines
+// [top, top + h) into this thread's row buffer and copy it to the window.
+fn show_row(ctx: &RowCtx, dc: HDC, rd: Option<&RowData>, top: i32, h: i32) {
+    ROW.with(|b| {
+        let mut b = b.borrow_mut();
+        let n = (ctx.w * h) as usize;
+        if b.len() < n {
+            b.resize(n, 0);
+        }
+        let c = Canvas { bits: b.as_mut_ptr(), w: ctx.w, top, h };
+        match rd {
+            Some(rd) => draw_row(ctx, c, rd),
+            None => c.fill(0, top, ctx.w, h, ctx.def_bg),
+        }
+        unsafe { c.to_window(dc) };
+    });
+}
+
+fn draw_row(ctx: &RowCtx, c: Canvas, rd: &RowData) {
+    let (cw, ch, py) = (ctx.cw, ctx.ch, c.top);
     c.fill_runs(py, ch, &rd.runs);
     let mut last: Option<(u32, &Lut)> = None;
     for d in &rd.cells {
@@ -798,17 +691,16 @@ fn draw_row(ctx: &RowCtx, rd: &RowData, py: i32) {
 }
 
 impl Canvas {
-    // Copy pixel lines [top, bottom) to a window DC, straight from the
-    // bits (a memory DC can't be shared between threads).
-    unsafe fn to_window(&self, dc: HDC, top: i32, bottom: i32) {
-        let h = bottom - top;
+    // Copy the band to the window.
+    unsafe fn to_window(&self, dc: HDC) {
+        let h = self.h;
         let bmi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER { biSize: 40, biWidth: self.w, biHeight: -h, biPlanes: 1, biBitCount: 32, ..Default::default() },
             ..Default::default()
         };
         unsafe {
-            let bits = self.bits.add((top * self.w) as usize) as *const c_void;
-            SetDIBitsToDevice(dc, 0, top, self.w as u32, h as u32, 0, 0, 0, h as u32, bits, &bmi, DIB_RGB_COLORS);
+            let bits = self.bits as *const c_void;
+            SetDIBitsToDevice(dc, 0, self.top, self.w as u32, h as u32, 0, 0, 0, h as u32, bits, &bmi, DIB_RGB_COLORS);
         }
     }
 }

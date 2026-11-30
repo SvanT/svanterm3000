@@ -191,13 +191,9 @@ pub fn run(out: &str) {
             // Correctness: the window must show exactly what a full redraw
             // of the final state draws.
             let window = read_window(hwnd, rc.right, rc.bottom);
-            let incremental = renderer.pixels().to_vec();
             renderer.draw(hwnd, &term, &mut rs, &mut fonts, true);
-            let fresh = renderer.pixels();
-            let diff = |a: &[u32]| a.iter().zip(fresh).filter(|(x, y)| (*x & 0xffffff) != (*y & 0xffffff)).count();
-            // (The buffer itself may hold old rows where the window was
-            // scrolled; only the window has to be right.)
-            let _ = incremental;
+            let fresh = read_window(hwnd, rc.right, rc.bottom);
+            let diff = |a: &[u32]| a.iter().zip(&fresh).filter(|(x, y)| (*x & 0xffffff) != (**y & 0xffffff)).count();
             let _ = writeln!(checks, "{:<24} window vs full redraw: {} px differ", s.name, diff(&window));
             let mut line = format!("{:<24} {:>5} {:>5}", s.name, rows_drawn / n, rows_moved / n);
             for v in cols_t.iter_mut() {
