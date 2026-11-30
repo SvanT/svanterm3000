@@ -4,9 +4,10 @@
 // machine: lower keypress-to-pixels latency than a vsynced swap chain, no GPU
 // driver load at startup (~170 ms and ~50 MB on NVIDIA), and a full-screen
 // redraw at 2560x1440 in ~2 ms.
-use crate::font::Fonts;
+use crate::font::{Fonts, Layer, Lut};
 use crate::ghostty::bindings::*;
 use crate::ghostty::{RenderState, Terminal};
+use std::collections::HashMap;
 use std::ffi::c_void;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
@@ -19,6 +20,22 @@ pub struct Renderer {
     pub h: i32,
     prev_cursor: Option<(u16, u16)>,
     pub focused: bool,
+    // The current row's text, drawn after all of its backgrounds.
+    row: Vec<CellDraw>,
+    // Blend tables per text color (a terminal uses a handful).
+    luts: HashMap<u32, Box<Lut>>,
+}
+
+struct CellDraw {
+    px: i32,
+    span: i32,
+    fg: Rgb,
+    cp: Option<u32>,
+    bold: bool,
+    emoji: bool,
+    underline: bool,
+    strike: bool,
+    hollow_cursor: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -39,7 +56,7 @@ impl Renderer {
             let dc = GetDC(hwnd);
             let mem = CreateCompatibleDC(dc);
             ReleaseDC(hwnd, dc);
-            Renderer { mem, bmp: HBITMAP::default(), bits: std::ptr::null_mut(), w: 0, h: 0, prev_cursor: None, focused: true }
+            Renderer { mem, bmp: HBITMAP::default(), bits: std::ptr::null_mut(), w: 0, h: 0, prev_cursor: None, focused: true, row: Vec::new(), luts: HashMap::new() }
         }
     }
 
@@ -83,35 +100,63 @@ impl Renderer {
         }
     }
 
-    // Blend a coverage mask in fg over what is already drawn, clipped to
-    // (cx, cy, cw, ch). Blending over the existing pixel (not a fixed
-    // background) lets a color glyph's layers stack.
-    fn blend(&mut self, gx: i32, gy: i32, gw: i32, gh: i32, mask: &[u8], fg: Rgb, clip: (i32, i32, i32, i32)) {
-        let (cx, cy, cw, ch) = clip;
-        let x0 = gx.max(cx).max(0);
-        let y0 = gy.max(cy).max(0);
-        let x1 = (gx + gw).min(cx + cw).min(self.w);
-        let y1 = (gy + gh).min(cy + ch).min(self.h);
+    // Blend a glyph layer at (gx, gy) in fg over what is already drawn,
+    // clipped to rows y0..y1. Blending over the existing pixel (not a fixed
+    // background) lets a color glyph's layers stack, and lets ClearType mix
+    // per subpixel with the real background.
+    fn blend(&mut self, gx: i32, gy: i32, l: &Layer, fg: Rgb, lut: &Lut, rows: (i32, i32)) {
+        let x0 = gx.max(0);
+        let y0 = gy.max(rows.0).max(0);
+        let x1 = (gx + l.w).min(self.w);
+        let y1 = (gy + l.h).min(rows.1).min(self.h);
         if x0 >= x1 || y0 >= y1 {
             return;
         }
-        let (fg_rb, fg_g) = (fg.0 & 0xff00ff, fg.0 & 0x00ff00);
         let stride = self.w as usize;
         let px = self.px();
+        let (cols, skip) = ((x1 - x0) as usize, (x0 - gx) as usize);
+        if l.cleartype {
+            let f = [fg.0 >> 16 & 255, fg.0 >> 8 & 255, fg.0 & 255];
+            let [lr, lg, lb] = &lut.cleartype;
+            for y in y0..y1 {
+                let m0 = ((y - gy) * l.w) as usize * 3 + skip * 3;
+                let p0 = y as usize * stride + x0 as usize;
+                for (p, m) in px[p0..p0 + cols].iter_mut().zip(l.mask[m0..m0 + cols * 3].chunks_exact(3)) {
+                    if m[0] | m[1] | m[2] == 0 {
+                        continue;
+                    }
+                    let a = [lr[m[0] as usize] as u32, lg[m[1] as usize] as u32, lb[m[2] as usize] as u32];
+                    if a[0] & a[1] & a[2] == 255 {
+                        *p = fg.0; // inside a stroke
+                        continue;
+                    }
+                    let under = *p;
+                    let mut out = 0;
+                    for ch in 0..3 {
+                        let shift = 16 - 8 * ch as u32;
+                        let v = f[ch] * a[ch] + (under >> shift & 255) * (255 - a[ch]) + 128;
+                        out |= ((v + (v >> 8)) >> 8) << shift; // v / 255, rounded
+                    }
+                    *p = out;
+                }
+            }
+            return;
+        }
+        let (fg_rb, fg_g) = (fg.0 & 0xff00ff, fg.0 & 0x00ff00);
         for y in y0..y1 {
-            let mrow = &mask[((y - gy) * gw) as usize..];
-            let prow = &mut px[y as usize * stride..];
-            for x in x0..x1 {
-                let a = mrow[(x - gx) as usize] as u32;
-                if a == 0 {
+            let m0 = ((y - gy) * l.w) as usize + skip;
+            let p0 = y as usize * stride + x0 as usize;
+            for (p, &m) in px[p0..p0 + cols].iter_mut().zip(&l.mask[m0..m0 + cols]) {
+                if m == 0 {
                     continue;
                 }
+                let a = lut.grayscale[m as usize] as u32;
                 let a = a + (a >> 7); // 0..=256
                 let ia = 256 - a;
-                let under = prow[x as usize];
+                let under = *p;
                 let rb = ((fg_rb * a + (under & 0xff00ff) * ia) >> 8) & 0xff00ff;
                 let g = ((fg_g * a + (under & 0x00ff00) * ia) >> 8) & 0x00ff00;
-                prow[x as usize] = rb | g;
+                *p = rb | g;
             }
         }
     }
@@ -141,6 +186,7 @@ impl Renderer {
             }
 
             let (cw, ch) = (fonts.cell_w, fonts.cell_h);
+            let blend_params = fonts.blend;
             let def_fg = rgb(colors.foreground);
             let def_bg = rgb(colors.background);
             let resolve = |c: &GhosttyStyleColor, fallback: Rgb, bright: bool| -> Rgb {
@@ -226,35 +272,66 @@ impl Renderer {
 
                     let mut len: u32 = 0;
                     ghostty_render_state_row_cells_get(rs.cells, GhosttyRenderStateRowCellsData_GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_LEN, &mut len as *mut _ as *mut c_void);
+                    let mut cp = None;
+                    let mut emoji = false;
                     if len > 0 && flags & (1 << 5) == 0 {
                         let mut cps = [0u32; 16];
                         let mut buf = GhosttyCodepointBuffer { ptr: cps.as_mut_ptr(), cap: cps.len(), len: 0 };
                         ghostty_render_state_row_cells_get(rs.cells, GhosttyRenderStateRowCellsData_GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_BUF, &mut buf as *mut _ as *mut c_void);
                         // First codepoint only for now; combining marks come with shaping.
                         let n = (buf.len as usize).min(cps.len());
-                        let emoji = crate::font::emoji_presentation(cps[0]) || cps[1..n].contains(&0xFE0F);
-                        if let Some(g) = fonts.glyph(cps[0], bold, emoji, span as u8) {
-                            for l in &g.layers {
-                                let color = l.color.map_or(fg, Rgb);
-                                self.blend(px + l.left, py + l.top, l.w, l.h, &l.mask, color, (px, py, cw * span, ch));
-                            }
+                        emoji = crate::font::emoji_presentation(cps[0]) || cps[1..n].contains(&0xFE0F);
+                        cp = Some(cps[0]);
+                    }
+                    let underline = (style.flags >> 8) & 7 != 0;
+                    let strike = flags & (1 << 6) != 0;
+                    let hollow_cursor = is_cursor && !self.focused;
+                    if cp.is_some() || underline || strike || hollow_cursor {
+                        self.row.push(CellDraw { px, span, fg, cp, bold, emoji, underline, strike, hollow_cursor });
+                    }
+                    x += span as u16;
+                }
+
+                // Then the text, over all of the row's backgrounds: a glyph
+                // wider than its cell (➜ from a fallback font) overflows into
+                // the next one, as in xterm.js, instead of being cut off.
+                let row = std::mem::take(&mut self.row);
+                let mut luts = std::mem::take(&mut self.luts);
+                let mut last: Option<(u32, *const Lut)> = None;
+                for d in &row {
+                    let (px, span) = (d.px, d.span);
+                    if let Some(g) = d.cp.and_then(|cp| fonts.glyph(cp, d.bold, d.emoji, span as u8)) {
+                        for l in &g.layers {
+                            let color = l.color.map_or(d.fg, Rgb);
+                            // Neighbouring cells mostly share a color.
+                            let lut = match last {
+                                Some((c, lut)) if c == color.0 => lut,
+                                _ => {
+                                    let lut: *const Lut = &**luts.entry(color.0).or_insert_with(|| Box::new(Lut::new(color.0, &blend_params)));
+                                    last = Some((color.0, lut));
+                                    lut
+                                }
+                            };
+                            // Boxed, so inserting other colors never moves it.
+                            self.blend(px + l.left, py + l.top, l, color, &*lut, (py, py + ch));
                         }
                     }
-                    let underline = (style.flags >> 8) & 7;
-                    if underline != 0 {
-                        self.fill(px, py + ch - 2, cw * span, 1, fg);
+                    if d.underline {
+                        self.fill(px, py + ch - 2, cw * span, 1, d.fg);
                     }
-                    if flags & (1 << 6) != 0 {
-                        self.fill(px, py + ch / 2, cw * span, 1, fg); // strikethrough
+                    if d.strike {
+                        self.fill(px, py + ch / 2, cw * span, 1, d.fg);
                     }
-                    if is_cursor && !self.focused {
+                    if d.hollow_cursor {
                         self.fill(px, py, cw, 1, def_fg);
                         self.fill(px, py + ch - 1, cw, 1, def_fg);
                         self.fill(px, py, 1, ch, def_fg);
                         self.fill(px + cw - 1, py, 1, ch, def_fg);
                     }
-                    x += span as u16;
                 }
+                self.luts = luts;
+                self.row = row;
+                self.row.clear();
                 y += 1;
             }
             // Below the last row, after a resize.

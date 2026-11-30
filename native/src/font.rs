@@ -1,8 +1,10 @@
 // Fonts through DirectWrite: cell metrics, and glyphs rasterized once into
 // 8-bit grayscale coverage masks that the CPU renderer blends from.
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::mem::ManuallyDrop;
 use windows::Win32::Graphics::DirectWrite::*;
+use windows::Win32::UI::WindowsAndMessaging::{FE_FONTSMOOTHINGCLEARTYPE, SPI_GETFONTSMOOTHINGTYPE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW};
 use windows::core::*;
 
 // The old app's font stack.
@@ -35,9 +37,76 @@ pub struct Layer {
     pub top: i32,  // offset from the cell's top edge
     pub w: i32,
     pub h: i32,
+    /// One byte of coverage per pixel, or three (R, G, B) for ClearType.
     pub mask: Vec<u8>,
+    pub cleartype: bool,
     /// The layer's own color (0xRRGGBB), or None for the text color.
     pub color: Option<u32>,
+}
+
+/// How DirectWrite itself blends text (and so Notepad, Windows Terminal and
+/// Chromium, which the old app used): from the system's ClearType settings.
+#[derive(Clone, Copy)]
+pub struct BlendParams {
+    ratios: [f32; 4],
+    cleartype_contrast: f32,
+    grayscale_contrast: f32,
+}
+
+/// Coverage-to-alpha tables for one text color: DirectWrite's enhanced
+/// contrast and gamma correction, which make light text on a dark
+/// background heavier than a plain linear blend. Ported from Windows
+/// Terminal's dwrite_helpers.hlsl (MIT).
+pub struct Lut {
+    pub cleartype: [[u8; 256]; 3],
+    pub grayscale: [u8; 256],
+}
+
+impl Lut {
+    pub fn new(color: u32, p: &BlendParams) -> Lut {
+        let c = [(color >> 16 & 255) as f32 / 255.0, (color >> 8 & 255) as f32 / 255.0, (color & 255) as f32 / 255.0];
+        // Light text gets less contrast enhancement.
+        let light = (4.0 * (0.75 - (0.30 * c[0] + 0.59 * c[1] + 0.11 * c[2]))).clamp(0.0, 1.0);
+        let intensity = 0.25 * c[0] + 0.5 * c[1] + 0.25 * c[2];
+        let g = p.ratios;
+        let correct = |a: f32, k: f32, f: f32| {
+            let a = a * (k + 1.0) / (a * k + 1.0);
+            let a = a + a * (1.0 - a) * ((g[0] * f + g[1]) * a + (g[2] * f + g[3]));
+            (a.clamp(0.0, 1.0) * 255.0).round() as u8
+        };
+        let mut lut = Lut { cleartype: [[0; 256]; 3], grayscale: [0; 256] };
+        for i in 0..256 {
+            let a = i as f32 / 255.0;
+            for ch in 0..3 {
+                lut.cleartype[ch][i] = correct(a, p.cleartype_contrast * light, c[ch]);
+            }
+            lut.grayscale[i] = correct(a, p.grayscale_contrast * light, intensity);
+        }
+        lut
+    }
+}
+
+// DirectWrite's gamma ratios for gamma 1.0 to 2.2 (dwrite_helpers.cpp).
+fn gamma_ratios(gamma: f32) -> [f32; 4] {
+    const RATIOS: [[f32; 4]; 13] = [
+        [0.0000, 0.0000, 0.0000, 0.0000],
+        [0.0166, -0.0807, 0.2227, -0.0751],
+        [0.0350, -0.1760, 0.4325, -0.1370],
+        [0.0543, -0.2821, 0.6302, -0.1876],
+        [0.0739, -0.3963, 0.8167, -0.2287],
+        [0.0933, -0.5161, 0.9926, -0.2616],
+        [0.1121, -0.6395, 1.1588, -0.2877],
+        [0.1300, -0.7649, 1.3159, -0.3080],
+        [0.1469, -0.8911, 1.4644, -0.3234],
+        [0.1627, -1.0170, 1.6051, -0.3347],
+        [0.1773, -1.1420, 1.7385, -0.3426],
+        [0.1908, -1.2652, 1.8650, -0.3476],
+        [0.2031, -1.3864, 1.9851, -0.3501],
+    ];
+    let norm13 = (0x10000 as f64 / (255.0 * 255.0) * 4.0) as f32;
+    let norm24 = (0x100 as f64 / 255.0 * 4.0) as f32;
+    let r = RATIOS[((gamma * 10.0 + 0.5) as i32).clamp(10, 22) as usize - 10];
+    [norm13 * r[0] / 4.0, norm24 * r[1] / 4.0, norm13 * r[2] / 4.0, norm24 * r[3] / 4.0]
 }
 
 pub struct Glyph {
@@ -64,10 +133,31 @@ pub struct Fonts {
     bold: IDWriteFontFace,
     fallbacks: Vec<Fallback>,
     em: f32,
+    /// None: grayscale. Some(bgr): ClearType, for a panel with BGR subpixels.
+    cleartype: Option<bool>,
+    pub blend: BlendParams,
     pub cell_w: i32,
     pub cell_h: i32,
     baseline: f32,
-    cache: HashMap<(u32, bool, bool, u8), Option<Glyph>>,
+    cache: HashMap<u64, Option<Glyph>, BuildHasherDefault<IdHasher>>,
+}
+
+// The glyph cache's keys are already unique u64s (codepoint and flags), so
+// they need no hashing beyond a multiply to spread them; the default
+// SipHash was a measurable part of drawing every cell.
+#[derive(Default)]
+struct IdHasher(u64);
+
+impl Hasher for IdHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, _: &[u8]) {
+        unreachable!("only u64 keys")
+    }
+    fn write_u64(&mut self, v: u64) {
+        self.0 = v.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
 }
 
 unsafe fn face(family: &IDWriteFontFamily, weight: i32) -> Result<IDWriteFontFace> {
@@ -113,7 +203,19 @@ impl Fonts {
             let cell_h = ((m.ascent + m.descent) as f32 * scale).ceil() as i32;
             // Center the font's ascent+descent in the cell.
             let baseline = m.ascent as f32 * scale + ((cell_h as f32 - (m.ascent + m.descent) as f32 * scale) / 2.0);
-            Ok(Fonts { factory, regular, bold, fallbacks, em, cell_w, cell_h, baseline, cache: HashMap::new() })
+
+            // The system's text settings ("Adjust ClearType text"), as
+            // Chromium reads them: ClearType only when font smoothing is
+            // ClearType and the panel has RGB or BGR subpixels.
+            let params = factory.CreateRenderingParams()?;
+            let grayscale_contrast = params.cast::<IDWriteRenderingParams1>().map_or(1.0, |p| p.GetGrayscaleEnhancedContrast());
+            let blend = BlendParams { ratios: gamma_ratios(params.GetGamma()), cleartype_contrast: params.GetEnhancedContrast(), grayscale_contrast };
+            let mut smoothing = 0u32;
+            let _ = SystemParametersInfoW(SPI_GETFONTSMOOTHINGTYPE, 0, Some(&mut smoothing as *mut u32 as *mut std::ffi::c_void), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
+            let geometry = params.GetPixelGeometry();
+            let cleartype = (smoothing == FE_FONTSMOOTHINGCLEARTYPE && params.GetClearTypeLevel() > 0.0 && geometry != DWRITE_PIXEL_GEOMETRY_FLAT)
+                .then_some(geometry == DWRITE_PIXEL_GEOMETRY_BGR);
+            Ok(Fonts { factory, regular, bold, fallbacks, em, cleartype, blend, cell_w, cell_h, baseline, cache: HashMap::default() })
         }
     }
 
@@ -123,7 +225,7 @@ impl Fonts {
     /// wider than that (a one-cell ❤️) is shrunk to fit, as Ghostty does,
     /// instead of being cut off.
     pub fn glyph(&mut self, cp: u32, bold: bool, emoji: bool, span: u8) -> Option<&Glyph> {
-        let key = (cp, bold, emoji, span);
+        let key = cp as u64 | (bold as u64) << 32 | (emoji as u64) << 33 | (span as u64) << 40;
         if !self.cache.contains_key(&key) {
             let mut g = unsafe { self.rasterize(cp, bold, emoji, 1.0).ok().flatten() };
             if emoji {
@@ -196,14 +298,15 @@ impl Fonts {
                         let c = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u32;
                         c(cr.runColor.r) << 16 | c(cr.runColor.g) << 8 | c(cr.runColor.b)
                     });
-                    if let Some(mut layer) = self.layer(&cr.glyphRun, cr.baselineOriginX, cr.baselineOriginY)? {
+                    // Color layers stay grayscale, as DirectWrite draws them.
+                    if let Some(mut layer) = self.layer(&cr.glyphRun, cr.baselineOriginX, cr.baselineOriginY, None)? {
                         layer.color = color;
                         layers.push(layer);
                     }
                 }
             }
             if layers.is_empty() {
-                if let Some(layer) = self.layer(&run, 0.0, self.baseline)? {
+                if let Some(layer) = self.layer(&run, 0.0, self.baseline, self.cleartype)? {
                     layers.push(layer);
                 }
             }
@@ -212,27 +315,38 @@ impl Fonts {
         }
     }
 
-    // One glyph run as a grayscale coverage mask; None if it has no pixels.
-    unsafe fn layer(&self, run: &DWRITE_GLYPH_RUN, x: f32, y: f32) -> Result<Option<Layer>> {
+    // One glyph run as a coverage mask (ClearType when `cleartype` is
+    // Some(bgr)); None if it has no pixels. The coverage is linear: the
+    // gamma and contrast correction happen when blending (Lut).
+    unsafe fn layer(&self, run: &DWRITE_GLYPH_RUN, x: f32, y: f32, cleartype: Option<bool>) -> Result<Option<Layer>> {
         unsafe {
+            let (aa, texture, bpp) = match cleartype {
+                Some(_) => (DWRITE_TEXT_ANTIALIAS_MODE_CLEARTYPE, DWRITE_TEXTURE_CLEARTYPE_3x1, 3),
+                None => (DWRITE_TEXT_ANTIALIAS_MODE_GRAYSCALE, DWRITE_TEXTURE_ALIASED_1x1, 1),
+            };
             let analysis = self.factory.CreateGlyphRunAnalysis(
                 run,
                 None,
                 DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC,
                 DWRITE_MEASURING_MODE_NATURAL,
                 DWRITE_GRID_FIT_MODE_DEFAULT,
-                DWRITE_TEXT_ANTIALIAS_MODE_GRAYSCALE,
+                aa,
                 x,
                 y,
             )?;
-            let b = analysis.GetAlphaTextureBounds(DWRITE_TEXTURE_ALIASED_1x1)?;
+            let b = analysis.GetAlphaTextureBounds(texture)?;
             let (w, h) = (b.right - b.left, b.bottom - b.top);
             if w <= 0 || h <= 0 {
                 return Ok(None); // blank (a space)
             }
-            let mut mask = vec![0u8; (w * h) as usize];
-            analysis.CreateAlphaTexture(DWRITE_TEXTURE_ALIASED_1x1, &b, &mut mask)?;
-            Ok(Some(Layer { left: b.left, top: b.top, w, h, mask, color: None }))
+            let mut mask = vec![0u8; (w * h) as usize * bpp];
+            analysis.CreateAlphaTexture(texture, &b, &mut mask)?;
+            if cleartype == Some(true) {
+                for px in mask.chunks_exact_mut(3) {
+                    px.swap(0, 2); // BGR panel: the texture's first subpixel is blue
+                }
+            }
+            Ok(Some(Layer { left: b.left, top: b.top, w, h, mask, cleartype: cleartype.is_some(), color: None }))
         }
     }
 }
