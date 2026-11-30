@@ -66,6 +66,50 @@ Measured 2026-11-30:
 
 Keepalives go every 1 s and 2 missed end the connection.
 
+## tmux normal vs control mode: `ccprobe.ps1`
+
+```
+.\ccprobe.ps1 -Mode normal, control, control-pause -Flood -Samples 40 -Rounds 3
+```
+
+No window and no typing: it talks to a throwaway tmux (`svbench-cc-*`, an
+echo pane over a base64 flood) over OpenSSH's pipes, sends `,` to the echo
+pane and times the echo. `normal` attaches through a pty (script(1) on the
+server), as the app does; `control` attaches with `tmux -C` (each pane's
+output arrives separately); `control-pause` adds `pause-after=1`. It also
+reports how many bytes tmux discarded for a client that fell behind.
+Measured 2026-11-30, flood below, p50 / p90 / max:
+
+- normal, no discards: 8.0 / 16.6 / 25.7 ms
+- normal, tmux discarding (2 of 3 rounds, 204-258 MB thrown away):
+  88-94 / 164-170 / 179-247 ms
+- control: 9.8-14.2 / 27-51 / 41-589 ms
+- control with pause-after=1: 10.0-13.0 / 20-30 / 31-66 ms; never discards
+
+Idle, both modes give ~5 ms.
+
+`ccexplore.ps1` prints what tmux sends a control-mode client, step by step
+(attach, split, zoom, history, your bindings via `send-keys -K`, copy mode,
+prompts, menus, popups, status line), against a throwaway server running
+your `~/.tmux.conf` minus its `run-shell` lines, with `/bin/sh` in every
+pane. `-Only <step names>` runs some steps in a fresh session. Found
+2026-11-30 with tmux 3.8:
+
+- Attach sends only `%session-changed`. Pane contents come from
+  `capture-pane -p -e` (history with `-S -`); layouts come as
+  `%layout-change` with the tmux layout string, and zoom shows as a
+  one-pane layout with the `Z` flag.
+- `send-keys -K` runs your bindings: `M-+` splits, `M-m` zooms, prefix
+  `M-b` then `c` makes a window, and `C-Enter`/`S-Enter` reach the pane as
+  `\e[13;5u` / `\e[13;2u`. Raw input goes with `send-keys -H`.
+- Copy mode and choose-tree only send `%pane-mode-changed`; nothing is
+  drawn. `display-menu` and `display-popup` succeed and show nothing.
+- The command prompt (`M-.`) traps the client: tmux then takes everything
+  it sends as typing into the invisible prompt, and nothing gets a reply.
+- `display-message` arrives as `%message`. The status line is available as
+  `#{T:status-format[0]}` (tmux style markup) and pushed on change with
+  `refresh-client -B`. Pane titles come from `#{T:pane-border-format}`.
+
 ## Memory: `mem.ps1`, `regions.ps1`
 
 ```
