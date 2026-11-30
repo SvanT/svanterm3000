@@ -6,6 +6,8 @@
 //   svanterm.exe --exec "<cmd>"    run a command instead of a login shell
 //                                  (testing: never touches the user's tmux)
 //   svanterm.exe --title "<text>"  window title (testing: a unique title)
+//   svanterm.exe --startup-check   load config, fonts and libghostty-vt, then
+//                                  exit 0 (build.ps1 runs it before installing)
 mod clipboard;
 mod font;
 mod ghostty;
@@ -625,11 +627,40 @@ fn open_window() -> bool {
     true
 }
 
+// The installed build's dependencies, without a window or a connection.
+fn startup_check() -> i32 {
+    if load_config().is_err() {
+        return 2;
+    }
+    if font::Fonts::new(96).is_err() {
+        return 3;
+    }
+    let ok = std::panic::catch_unwind(|| {
+        let mut term = ghostty::Terminal::new(
+            80,
+            24,
+            ghostty::Effects {
+                reply: Box::new(|_| {}),
+                clipboard_write: Box::new(|_| {}),
+                clipboard_read: Box::new(|| None),
+                render_hold: Box::new(|_| {}),
+            },
+        );
+        term.write(b"startup check \x1b[1mbold\x1b[0m \xe2\x9c\x93\r\n");
+        let rs = ghostty::RenderState::new();
+        unsafe { ghostty_render_state_update(rs.raw, term.raw()) == GhosttyResult_GHOSTTY_SUCCESS }
+    });
+    if ok.unwrap_or(false) { 0 } else { 4 }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let arg = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1).cloned());
     let exec = arg("--exec");
     let title = HSTRING::from(arg("--title").unwrap_or_else(|| "svanterm".into()));
+    if args.iter().any(|a| a == "--startup-check") {
+        std::process::exit(startup_check());
+    }
     let config = load_config().unwrap_or_else(|e| fatal(&e));
     let target = ssh::Target::parse(&config.ssh_host);
     let forwards = ssh::Forwards { local: config.forward_ports.clone(), remote: config.reverse_forward_ports.clone() };
