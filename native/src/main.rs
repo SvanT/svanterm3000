@@ -16,6 +16,7 @@ mod ssh;
 
 use ghostty::bindings::*;
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::Instant;
 use std::sync::mpsc::{Receiver, channel};
@@ -28,6 +29,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::*;
 
 const WM_APP_OUTPUT: u32 = WM_APP + 1;
+const WM_APP_NEW_WINDOW: u32 = WM_APP + 2;
 // Fires if a program holds the screen (synchronized output) for too long.
 const HOLD_TIMER: usize = 1;
 const HOLD_TIMEOUT_MS: u32 = 1000;
@@ -54,6 +56,7 @@ fn load_config() -> std::result::Result<Config, String> {
 }
 
 struct App {
+    id: ssh::WindowId,
     hwnd: HWND,
     term: ghostty::Terminal,
     rs: ghostty::RenderState,
@@ -95,12 +98,22 @@ fn open_link(uri: &str) {
     }
 }
 
-thread_local! { static APP: RefCell<Option<App>> = const { RefCell::new(None) }; }
+// What every window shares: the one SSH connection thread, and the title.
+struct Shared {
+    ssh: ssh::Ssh,
+    title: HSTRING,
+    next_id: ssh::WindowId,
+}
+
+thread_local! {
+    static APPS: RefCell<HashMap<isize, App>> = RefCell::new(HashMap::new());
+    static SHARED: RefCell<Option<Shared>> = const { RefCell::new(None) };
+}
 
 impl App {
     fn send(&self, data: &[u8]) {
         if !data.is_empty() {
-            let _ = self.ssh.tx.send(ssh::Command::Data(data.to_vec()));
+            self.ssh.send(ssh::Command::Data(self.id, data.to_vec()));
         }
     }
 
@@ -141,9 +154,20 @@ impl App {
             self.cols = cols;
             self.rows = rows;
             self.term.resize(cols, rows, self.fonts.cell_w as u32, self.fonts.cell_h as u32);
-            let _ = self.ssh.tx.send(ssh::Command::Resize(cols, rows));
+            self.ssh.send(ssh::Command::Resize(self.id, cols, rows));
         }
         self.draw(true);
+    }
+
+    // Moved to a monitor with a different DPI: new font sizes; the resize
+    // that follows recomputes columns and rows.
+    fn on_dpi(&mut self, dpi: u32) {
+        if let Ok(fonts) = font::Fonts::new(dpi) {
+            self.fonts = fonts;
+            self.cols = 0; // force the resize below to apply
+            let (w, h) = (self.renderer.w, self.renderer.h);
+            self.on_size(w, h);
+        }
     }
 
     fn mods() -> GhosttyMods {
@@ -171,6 +195,14 @@ impl App {
             // CSI u, so they survive ssh + tmux to the application; the
             // user's tmux binds these (bind-key -n C-Enter / S-Enter).
             self.send(if ctrl { b"\x1b[13;5u" } else { b"\x1b[13;2u" });
+            self.suppress_char = true;
+            return true;
+        }
+        if vk == b'N' as u16 && ctrl && shift {
+            // A new window, created outside this handler (see WM_APP_NEW_WINDOW).
+            unsafe {
+                let _ = PostMessageW(self.hwnd, WM_APP_NEW_WINDOW, WPARAM(0), LPARAM(0));
+            }
             self.suppress_char = true;
             return true;
         }
@@ -223,7 +255,7 @@ impl App {
             .filter_map(|p| Some((safe_name(&p.file_name()?.to_string_lossy()), std::fs::read(p).ok()?)))
             .collect();
         if !files.is_empty() {
-            let _ = self.ssh.tx.send(ssh::Command::Upload(files));
+            self.ssh.send(ssh::Command::Upload(self.id, files));
         }
     }
 
@@ -236,7 +268,7 @@ impl App {
         }
         if let Some(png) = clipboard::get_image_png(self.hwnd) {
             let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
-            let _ = self.ssh.tx.send(ssh::Command::Upload(vec![(format!("pasted-{ms}-0.png"), png)]));
+            self.ssh.send(ssh::Command::Upload(self.id, vec![(format!("pasted-{ms}-0.png"), png)]));
             return;
         }
         let Some(text) = clipboard::get_text(self.hwnd) else { return };
@@ -379,9 +411,9 @@ impl App {
 
 extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let with_app = |f: &mut dyn FnMut(&mut App)| {
-        APP.with(|a| {
+        APPS.with(|a| {
             if let Ok(mut a) = a.try_borrow_mut() {
-                if let Some(app) = a.as_mut() {
+                if let Some(app) = a.get_mut(&(hwnd.0 as isize)) {
                     f(app);
                 }
             }
@@ -463,8 +495,30 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 });
                 LRESULT(0)
             }
+            WM_APP_NEW_WINDOW => {
+                open_window();
+                LRESULT(0)
+            }
+            WM_DPICHANGED => {
+                let dpi = (wp.0 & 0xffff) as u32;
+                with_app(&mut |app| app.on_dpi(dpi));
+                let r = &*(lp.0 as *const RECT);
+                let _ = SetWindowPos(hwnd, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
+                LRESULT(0)
+            }
             WM_DESTROY => {
-                PostQuitMessage(0);
+                // End this window's shell; quit with the last window.
+                let left = APPS.with(|a| {
+                    let mut a = a.borrow_mut();
+                    if let Some(mut app) = a.remove(&(hwnd.0 as isize)) {
+                        app.ssh.send(ssh::Command::Close(app.id));
+                        app.gesture.free(&app.term);
+                    }
+                    a.len()
+                });
+                if left == 0 {
+                    PostQuitMessage(0);
+                }
                 LRESULT(0)
             }
             _ => DefWindowProcW(hwnd, msg, wp, lp),
@@ -479,66 +533,50 @@ fn fatal(text: &str) -> ! {
     std::process::exit(1);
 }
 
-fn main() {
-    let args: Vec<String> = std::env::args().collect();
-    let arg = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1).cloned());
-    let exec = arg("--exec");
-    let title = HSTRING::from(arg("--title").unwrap_or_else(|| "svanterm".into()));
-    let config = load_config().unwrap_or_else(|e| fatal(&e));
-    let target = ssh::Target::parse(&config.ssh_host);
-
+// A maximized window with its own terminal and shell on the shared connection.
+fn open_window() -> bool {
+    let Some((ssh, title, id)) = SHARED.with(|s| {
+        let mut s = s.borrow_mut();
+        let s = s.as_mut()?;
+        s.next_id += 1;
+        Some((s.ssh.clone(), s.title.clone(), s.next_id))
+    }) else {
+        return false;
+    };
     unsafe {
-        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        let hinst: HINSTANCE = GetModuleHandleW(None).unwrap().into();
-        let class = w!("svanterm");
-        RegisterClassW(&WNDCLASSW {
-            lpfnWndProc: Some(wndproc),
-            hInstance: hinst,
-            lpszClassName: class,
-            hCursor: LoadCursorW(None, IDC_IBEAM).unwrap_or_default(),
-            hbrBackground: HBRUSH(GetStockObject(BLACK_BRUSH).0),
-            ..Default::default()
-        });
-        let hwnd = CreateWindowExW(
-            WINDOW_EX_STYLE(0),
-            class,
-            &title,
-            WS_OVERLAPPEDWINDOW,
-            CW_USEDEFAULT,
-            CW_USEDEFAULT,
-            1200,
-            800,
-            None,
-            None,
-            hinst,
-            None,
-        )
-        .unwrap_or_else(|e| fatal(&format!("CreateWindow: {e}")));
+        let Ok(hinst) = GetModuleHandleW(None) else { return false };
+        let Ok(hwnd) = CreateWindowExW(WINDOW_EX_STYLE(0), w!("svanterm"), &title, WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, 1200, 800, None, None, hinst, None) else {
+            return false;
+        };
         let _ = ShowWindow(hwnd, SW_MAXIMIZE);
-
-        let fonts = font::Fonts::new(GetDpiForWindow(hwnd)).unwrap_or_else(|e| fatal(&format!("fonts: {e}")));
+        let Ok(fonts) = font::Fonts::new(GetDpiForWindow(hwnd)) else {
+            let _ = DestroyWindow(hwnd);
+            return false;
+        };
         let mut rc = RECT::default();
         let _ = GetClientRect(hwnd, &mut rc);
         let cols = (rc.right / fonts.cell_w).max(1) as u16;
         let rows = (rc.bottom / fonts.cell_h).max(1) as u16;
-
-        let (out_tx, out_rx) = channel();
-        let h = hwnd.0 as isize;
-        let forwards = ssh::Forwards { local: config.forward_ports.clone(), remote: config.reverse_forward_ports.clone() };
         windows::Win32::UI::Shell::DragAcceptFiles(hwnd, true);
-        let ssh = ssh::spawn(target, exec, forwards, (cols, rows), out_tx, move || {
-            let _ = PostMessageW(HWND(h as *mut _), WM_APP_OUTPUT, WPARAM(0), LPARAM(0));
+
+        let (ev_tx, ev_rx) = channel();
+        let h = hwnd.0 as isize;
+        ssh.send(ssh::Command::Open {
+            id,
+            size: (cols, rows),
+            events: ev_tx,
+            wake: Box::new(move || {
+                let _ = PostMessageW(HWND(h as *mut _), WM_APP_OUTPUT, WPARAM(0), LPARAM(0));
+            }),
         });
-        let reply_tx = ssh.tx.clone();
+        let reply_ssh = ssh.clone();
         let held = Rc::new(Cell::new(false));
         let held_cb = held.clone();
         let term = ghostty::Terminal::new(
             cols,
             rows,
             ghostty::Effects {
-                reply: Box::new(move |d: &[u8]| {
-                    let _ = reply_tx.send(ssh::Command::Data(d.to_vec()));
-                }),
+                reply: Box::new(move |d: &[u8]| reply_ssh.send(ssh::Command::Data(id, d.to_vec()))),
                 clipboard_write: Box::new(move |text: &str| clipboard::set_text(HWND(h as *mut _), text)),
                 clipboard_read: Box::new(move || clipboard::get_text(HWND(h as *mut _))),
                 render_hold: Box::new(move |on: bool| {
@@ -554,42 +592,72 @@ fn main() {
         );
         let mut renderer = render::Renderer::new(hwnd);
         renderer.resize(rc.right, rc.bottom);
-        APP.with(|a| {
-            *a.borrow_mut() = Some(App {
-                hwnd,
-                term,
-                rs: ghostty::RenderState::new(),
-                keys: ghostty::KeyEncoder::new(),
-                fonts,
-                renderer,
-                ssh,
-                events: out_rx,
-                cols,
-                rows,
-                high_surrogate: None,
-                suppress_char: false,
-                mouse: ghostty::MouseEncoder::new(),
-                gesture: ghostty::SelectionGesture::new(),
-                buttons: 0,
-                reporting: false,
-                held,
-                started: Instant::now(),
-                press_cell: None,
-                press_selected: false,
-            })
+        APPS.with(|a| {
+            a.borrow_mut().insert(
+                h,
+                App {
+                    id,
+                    hwnd,
+                    term,
+                    rs: ghostty::RenderState::new(),
+                    keys: ghostty::KeyEncoder::new(),
+                    fonts,
+                    renderer,
+                    ssh,
+                    events: ev_rx,
+                    cols,
+                    rows,
+                    high_surrogate: None,
+                    suppress_char: false,
+                    mouse: ghostty::MouseEncoder::new(),
+                    gesture: ghostty::SelectionGesture::new(),
+                    buttons: 0,
+                    reporting: false,
+                    held,
+                    started: Instant::now(),
+                    press_cell: None,
+                    press_selected: false,
+                },
+            )
         });
         let _ = InvalidateRect(hwnd, None, false);
+    }
+    true
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let arg = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1).cloned());
+    let exec = arg("--exec");
+    let title = HSTRING::from(arg("--title").unwrap_or_else(|| "svanterm".into()));
+    let config = load_config().unwrap_or_else(|e| fatal(&e));
+    let target = ssh::Target::parse(&config.ssh_host);
+    let forwards = ssh::Forwards { local: config.forward_ports.clone(), remote: config.reverse_forward_ports.clone() };
+
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let hinst: HINSTANCE = GetModuleHandleW(None).unwrap().into();
+        RegisterClassW(&WNDCLASSW {
+            lpfnWndProc: Some(wndproc),
+            hInstance: hinst,
+            lpszClassName: w!("svanterm"),
+            hCursor: LoadCursorW(None, IDC_IBEAM).unwrap_or_default(),
+            hbrBackground: HBRUSH(GetStockObject(BLACK_BRUSH).0),
+            ..Default::default()
+        });
+        // Connecting starts with the first window's Open, right below.
+        let ssh = ssh::spawn(target, exec, forwards);
+        SHARED.with(|s| *s.borrow_mut() = Some(Shared { ssh, title, next_id: 0 }));
+        if !open_window() {
+            fatal("could not open a window");
+        }
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).into() {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
-        // Dropping the app drops the command sender, which ends the ssh thread.
-        APP.with(|a| {
-            if let Some(mut app) = a.borrow_mut().take() {
-                app.gesture.free(&app.term);
-            }
-        });
+        // Dropping the shared sender ends the ssh thread.
+        SHARED.with(|s| s.borrow_mut().take());
     }
 }

@@ -83,9 +83,10 @@ impl Renderer {
         }
     }
 
-    // Blend a coverage mask in fg over bg, clipped to (cx, cy, cw, ch).
-    #[allow(clippy::too_many_arguments)]
-    fn blend(&mut self, gx: i32, gy: i32, gw: i32, gh: i32, mask: &[u8], fg: Rgb, bg: Rgb, clip: (i32, i32, i32, i32)) {
+    // Blend a coverage mask in fg over what is already drawn, clipped to
+    // (cx, cy, cw, ch). Blending over the existing pixel (not a fixed
+    // background) lets a color glyph's layers stack.
+    fn blend(&mut self, gx: i32, gy: i32, gw: i32, gh: i32, mask: &[u8], fg: Rgb, clip: (i32, i32, i32, i32)) {
         let (cx, cy, cw, ch) = clip;
         let x0 = gx.max(cx).max(0);
         let y0 = gy.max(cy).max(0);
@@ -95,7 +96,6 @@ impl Renderer {
             return;
         }
         let (fg_rb, fg_g) = (fg.0 & 0xff00ff, fg.0 & 0x00ff00);
-        let (bg_rb, bg_g) = (bg.0 & 0xff00ff, bg.0 & 0x00ff00);
         let stride = self.w as usize;
         let px = self.px();
         for y in y0..y1 {
@@ -108,8 +108,9 @@ impl Renderer {
                 }
                 let a = a + (a >> 7); // 0..=256
                 let ia = 256 - a;
-                let rb = ((fg_rb * a + bg_rb * ia) >> 8) & 0xff00ff;
-                let g = ((fg_g * a + bg_g * ia) >> 8) & 0x00ff00;
+                let under = prow[x as usize];
+                let rb = ((fg_rb * a + (under & 0xff00ff) * ia) >> 8) & 0xff00ff;
+                let g = ((fg_g * a + (under & 0x00ff00) * ia) >> 8) & 0x00ff00;
                 prow[x as usize] = rb | g;
             }
         }
@@ -220,9 +221,13 @@ impl Renderer {
                         let mut buf = GhosttyCodepointBuffer { ptr: cps.as_mut_ptr(), cap: cps.len(), len: 0 };
                         ghostty_render_state_row_cells_get(rs.cells, GhosttyRenderStateRowCellsData_GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_BUF, &mut buf as *mut _ as *mut c_void);
                         // First codepoint only for now; combining marks come with shaping.
-                        if let Some(g) = fonts.glyph(cps[0], bold) {
-                            let (gx, gy, gw, gh) = (px + g.left, py + g.top, g.w, g.h);
-                            self.blend(gx, gy, gw, gh, &g.mask, fg, bg, (px, py, cw * span, ch));
+                        let n = (buf.len as usize).min(cps.len());
+                        let emoji = crate::font::emoji_presentation(cps[0]) || cps[1..n].contains(&0xFE0F);
+                        if let Some(g) = fonts.glyph(cps[0], bold, emoji, span as u8) {
+                            for l in &g.layers {
+                                let color = l.color.map_or(fg, Rgb);
+                                self.blend(px + l.left, py + l.top, l.w, l.h, &l.mask, color, (px, py, cw * span, ch));
+                            }
                         }
                     }
                     let underline = (style.flags >> 8) & 7;

@@ -1,23 +1,40 @@
 // The SSH connection: russh on its own thread (single-threaded tokio
-// runtime). Output and upload results go to the UI thread as `Event`s plus a
-// wake-up callback; input, resizes and uploads come back as `Command`s.
-// Reconnects 1s after the shell or the connection ends, like the old app.
-// The current connection is shared (`Slot`) so uploads and port forwards can
-// open their own channels on it.
+// runtime). One connection is shared by every window; each window is a shell
+// channel on it, so a new window opens without a new handshake. Windows send
+// `Command`s tagged with their id; each gets its output and upload results
+// back as `Event`s on its own channel, plus a wake-up callback.
+//
+// A shell that exits reconnects only its window, 1s later; a dropped
+// connection ends every shell, and each window reconnects 1s later (the
+// first one re-establishes the connection, the others reuse it), like the
+// old app.
 use crate::known_hosts;
 use base64::Engine;
 use russh::client;
 use russh::keys::{PrivateKeyWithHashAlg, PublicKeyOrCertificate, load_secret_key};
 use russh::{Channel, ChannelMsg};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 
+pub type WindowId = u64;
+
 pub enum Command {
+    /// A new window: open a shell for it.
+    Open { id: WindowId, size: (u16, u16), events: std::sync::mpsc::Sender<Event>, wake: Box<dyn Fn() + Send + Sync> },
+    Data(WindowId, Vec<u8>),
+    Resize(WindowId, u16, u16),
+    /// Upload (file name, contents) pairs to /tmp/upload-XXXXXXXX/.
+    Upload(WindowId, Vec<(String, Vec<u8>)>),
+    /// The window closed: end its shell.
+    Close(WindowId),
+}
+
+enum ShellCommand {
     Data(Vec<u8>),
     Resize(u16, u16),
-    /// Upload (file name, contents) pairs to /tmp/upload-XXXXXXXX/.
     Upload(Vec<(String, Vec<u8>)>),
 }
 
@@ -57,7 +74,6 @@ pub struct Forwards {
 }
 
 type Handle = client::Handle<Handler>;
-type Slot = Arc<Mutex<Option<Arc<Handle>>>>;
 
 pub struct Handler {
     target: Target,
@@ -117,50 +133,112 @@ impl client::Handler for Handler {
     }
 }
 
-pub struct Ssh {
-    pub tx: mpsc::UnboundedSender<Command>,
+/// The shared connection: connected on first use and again after it drops;
+/// concurrent callers wait for one attempt.
+struct Connection {
+    target: Target,
+    forwards: Forwards,
+    current: Mutex<Option<Arc<Handle>>>,
+    connecting: tokio::sync::Mutex<()>,
 }
 
-/// Start the connection thread. `events` receives output and upload results;
-/// `wake` is called after each send so the UI thread picks them up.
-pub fn spawn(
-    target: Target,
-    exec: Option<String>,
-    forwards: Forwards,
-    size: (u16, u16),
-    events: std::sync::mpsc::Sender<Event>,
-    wake: impl Fn() + Send + Sync + 'static,
-) -> Ssh {
+impl Connection {
+    fn current(&self) -> Option<Arc<Handle>> {
+        self.current.lock().unwrap().clone().filter(|h| !h.is_closed())
+    }
+
+    async fn get(&self) -> Result<Arc<Handle>, String> {
+        let _one_at_a_time = self.connecting.lock().await;
+        if let Some(h) = self.current() {
+            return Ok(h);
+        }
+        let h = Arc::new(connect(&self.target, &self.forwards).await?);
+        // -R: ask the server to listen on "localhost", like OpenSSH without
+        // a bind address. A port another client already holds fails quietly.
+        for &port in &self.forwards.remote {
+            let _ = h.tcpip_forward("localhost", port as u32).await;
+        }
+        *self.current.lock().unwrap() = Some(h.clone());
+        Ok(h)
+    }
+}
+
+async fn connect(target: &Target, forwards: &Forwards) -> Result<Handle, String> {
+    let problem = Arc::new(Mutex::new(None));
+    let config = Arc::new(client::Config {
+        // Nagle would hold a keystroke while the previous one is unacked.
+        nodelay: true,
+        // The old app's ServerAliveInterval=1, ServerAliveCountMax=2: a dead
+        // connection is noticed within ~3s.
+        keepalive_interval: Some(Duration::from_secs(1)),
+        keepalive_max: 2,
+        ..Default::default()
+    });
+    let handler = Handler { target: target.clone(), remote_ports: forwards.remote.clone(), problem: problem.clone() };
+    let connect = client::connect(config, (target.host.as_str(), target.port), handler);
+    let mut session = match tokio::time::timeout(Duration::from_secs(4), connect).await {
+        Err(_) => return Err("ssh: connection timed out".into()),
+        Ok(Err(e)) => return Err(problem.lock().unwrap().take().unwrap_or_else(|| format!("ssh: {e}"))),
+        Ok(Ok(s)) => s,
+    };
+    // The user's default keys in OpenSSH's order; passphrase-protected ones are skipped.
+    let home = std::path::PathBuf::from(std::env::var("USERPROFILE").unwrap_or_default());
+    for name in ["id_rsa", "id_ecdsa", "id_ed25519"] {
+        let Ok(key) = load_secret_key(home.join(".ssh").join(name), None) else { continue };
+        let hash = session.best_supported_rsa_hash().await.ok().flatten().flatten();
+        if let Ok(r) = session.authenticate_publickey(&target.user, PrivateKeyWithHashAlg::new(Arc::new(key), hash)).await {
+            if r.success() {
+                return Ok(session);
+            }
+        }
+    }
+    Err("ssh: authentication failed".into())
+}
+
+#[derive(Clone)]
+pub struct Ssh {
+    tx: mpsc::UnboundedSender<Command>,
+}
+
+impl Ssh {
+    pub fn send(&self, cmd: Command) {
+        let _ = self.tx.send(cmd);
+    }
+}
+
+/// Start the connection thread. `exec` runs a command instead of a login
+/// shell in every window (testing).
+pub fn spawn(target: Target, exec: Option<String>, forwards: Forwards) -> Ssh {
     let (tx, mut rx) = mpsc::unbounded_channel::<Command>();
     std::thread::Builder::new()
         .name("ssh".into())
         .spawn(move || {
             let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
             rt.block_on(async move {
-                let wake = Arc::new(wake);
-                let slot: Slot = Arc::new(Mutex::new(None));
+                let conn = Arc::new(Connection { target, forwards: forwards.clone(), current: Mutex::new(None), connecting: tokio::sync::Mutex::new(()) });
                 for &port in &forwards.local {
-                    listen_local(port, slot.clone());
+                    listen_local(port, conn.clone());
                 }
-                let mut size = size;
-                loop {
-                    let reason = session(&target, exec.as_deref(), &forwards, &slot, &mut size, &mut rx, &events, &wake).await;
-                    *slot.lock().unwrap() = None;
-                    let Some(reason) = reason else { return }; // window closed
-                    let _ = events.send(Event::Output(format!("\r\n\x1b[33m[{reason}, reconnecting in 1s...]\x1b[0m\r\n").into_bytes()));
-                    wake();
-                    // Keep the latest size while waiting; input is dropped,
-                    // as it was while ssh.exe was reconnecting.
-                    let until = tokio::time::Instant::now() + Duration::from_secs(1);
-                    while let Ok(cmd) = tokio::time::timeout_at(until, rx.recv()).await {
-                        match cmd {
-                            Some(Command::Resize(c, r)) => size = (c, r),
-                            Some(Command::Upload(_)) => {
-                                let _ = events.send(Event::Uploaded(Err("not connected".into())));
-                                wake();
-                            }
-                            Some(Command::Data(_)) => {}
-                            None => return,
+                let mut windows: HashMap<WindowId, mpsc::UnboundedSender<ShellCommand>> = HashMap::new();
+                while let Some(cmd) = rx.recv().await {
+                    match cmd {
+                        Command::Open { id, size, events, wake } => {
+                            let (wtx, wrx) = mpsc::unbounded_channel();
+                            windows.insert(id, wtx);
+                            tokio::spawn(window_task(conn.clone(), exec.clone(), size, wrx, events, Arc::from(wake)));
+                        }
+                        Command::Data(id, d) => {
+                            windows.get(&id).map(|w| w.send(ShellCommand::Data(d)));
+                        }
+                        Command::Resize(id, c, r) => {
+                            windows.get(&id).map(|w| w.send(ShellCommand::Resize(c, r)));
+                        }
+                        Command::Upload(id, files) => {
+                            windows.get(&id).map(|w| w.send(ShellCommand::Upload(files)));
+                        }
+                        // Dropping the sender ends the window's task.
+                        Command::Close(id) => {
+                            windows.remove(&id);
                         }
                     }
                 }
@@ -170,18 +248,118 @@ pub fn spawn(
     Ssh { tx }
 }
 
+// One window: run its shell, and after it ends say why and start another 1s
+// later, until the window closes.
+async fn window_task(
+    conn: Arc<Connection>,
+    exec: Option<String>,
+    mut size: (u16, u16),
+    mut rx: mpsc::UnboundedReceiver<ShellCommand>,
+    events: std::sync::mpsc::Sender<Event>,
+    wake: Arc<dyn Fn() + Send + Sync>,
+) {
+    loop {
+        let Some(reason) = shell(&conn, exec.as_deref(), &mut size, &mut rx, &events, &wake).await else { return };
+        let _ = events.send(Event::Output(format!("\r\n\x1b[33m[{reason}, reconnecting in 1s...]\x1b[0m\r\n").into_bytes()));
+        wake();
+        // Keep the latest size while waiting; input is dropped, as it was
+        // while ssh.exe was reconnecting.
+        let until = tokio::time::Instant::now() + Duration::from_secs(1);
+        while let Ok(cmd) = tokio::time::timeout_at(until, rx.recv()).await {
+            match cmd {
+                Some(ShellCommand::Resize(c, r)) => size = (c, r),
+                Some(ShellCommand::Upload(_)) => {
+                    let _ = events.send(Event::Uploaded(Err("not connected".into())));
+                    wake();
+                }
+                Some(ShellCommand::Data(_)) => {}
+                None => return,
+            }
+        }
+    }
+}
+
+// One shell. Returns why it ended, or None when the window is gone.
+async fn shell(
+    conn: &Arc<Connection>,
+    exec: Option<&str>,
+    size: &mut (u16, u16),
+    rx: &mut mpsc::UnboundedReceiver<ShellCommand>,
+    events: &std::sync::mpsc::Sender<Event>,
+    wake: &Arc<dyn Fn() + Send + Sync>,
+) -> Option<String> {
+    let handle = match conn.get().await {
+        Ok(h) => h,
+        Err(e) => return Some(e),
+    };
+    let ch = match handle.channel_open_session().await {
+        Ok(ch) => ch,
+        Err(e) => return Some(format!("ssh: {e}")),
+    };
+    if let Err(e) = ch.request_pty(false, "xterm-256color", size.0 as u32, size.1 as u32, 0, 0, &[]).await {
+        return Some(format!("ssh: {e}"));
+    }
+    let started = match exec {
+        Some(cmd) => ch.exec(false, cmd).await,
+        None => ch.request_shell(false).await,
+    };
+    if let Err(e) = started {
+        return Some(format!("ssh: {e}"));
+    }
+    let (mut rd, wr) = ch.split();
+    let mut exit_code = None;
+    loop {
+        tokio::select! {
+            msg = rd.wait() => match msg {
+                Some(ChannelMsg::Data { data }) | Some(ChannelMsg::ExtendedData { data, .. }) => {
+                    let _ = events.send(Event::Output(data.to_vec()));
+                    wake();
+                }
+                Some(ChannelMsg::ExitStatus { exit_status }) => exit_code = Some(exit_status),
+                Some(ChannelMsg::Close) | None => break,
+                _ => {}
+            },
+            cmd = rx.recv() => match cmd {
+                Some(ShellCommand::Data(d)) => {
+                    if wr.data(&d[..]).await.is_err() {
+                        break;
+                    }
+                }
+                Some(ShellCommand::Resize(c, r)) => {
+                    *size = (c, r);
+                    let _ = wr.window_change(c as u32, r as u32, 0, 0).await;
+                }
+                Some(ShellCommand::Upload(files)) => {
+                    let (handle, events, wake) = (handle.clone(), events.clone(), wake.clone());
+                    tokio::spawn(async move {
+                        let _ = events.send(Event::Uploaded(upload(handle, files).await));
+                        wake();
+                    });
+                }
+                None => {
+                    let _ = wr.close().await;
+                    return None;
+                }
+            },
+        }
+    }
+    Some(match exit_code {
+        Some(code) if !handle.is_closed() => format!("shell exited with code {code}"),
+        _ => "connection lost".to_string(),
+    })
+}
+
 // -L: listen on localhost (IPv4 and IPv6, like OpenSSH) for the life of the
 // app; each connection gets a direct-tcpip channel on the current connection.
 // A port that is already taken is skipped, as ssh.exe did.
-fn listen_local(port: u16, slot: Slot) {
+fn listen_local(port: u16, conn: Arc<Connection>) {
     for addr in ["127.0.0.1", "::1"] {
-        let slot = slot.clone();
+        let conn = conn.clone();
         tokio::spawn(async move {
             let Ok(listener) = TcpListener::bind((addr, port)).await else { return };
             loop {
                 let Ok((mut sock, peer)) = listener.accept().await else { continue };
-                let handle = slot.lock().unwrap().clone();
-                let Some(handle) = handle else { continue }; // not connected: drop it
+                let Some(handle) = conn.current() else { continue }; // not connected: drop it
                 tokio::spawn(async move {
                     let _ = sock.set_nodelay(true);
                     if let Ok(ch) = handle.channel_open_direct_tcpip("127.0.0.1", port as u32, peer.ip().to_string(), peer.port() as u32).await {
@@ -234,124 +412,10 @@ async fn upload(handle: Arc<Handle>, files: Vec<(String, Vec<u8>)>) -> Result<Ve
 
 fn rand_u32() -> u32 {
     let mut b = [0u8; 4];
-    let _ = getrandom(&mut b);
-    u32::from_le_bytes(b)
-}
-
-// OS randomness without another dependency.
-fn getrandom(buf: &mut [u8]) -> bool {
     #[link(name = "bcrypt")]
     unsafe extern "system" {
         fn BCryptGenRandom(alg: *mut std::ffi::c_void, buf: *mut u8, len: u32, flags: u32) -> i32;
     }
-    unsafe { BCryptGenRandom(std::ptr::null_mut(), buf.as_mut_ptr(), buf.len() as u32, 2) == 0 }
-}
-
-// One connection and shell. Returns why it ended, or None when the UI is gone.
-#[allow(clippy::too_many_arguments)]
-async fn session(
-    target: &Target,
-    exec: Option<&str>,
-    forwards: &Forwards,
-    slot: &Slot,
-    size: &mut (u16, u16),
-    rx: &mut mpsc::UnboundedReceiver<Command>,
-    events: &std::sync::mpsc::Sender<Event>,
-    wake: &Arc<impl Fn() + Send + Sync + 'static>,
-) -> Option<String> {
-    let problem = Arc::new(Mutex::new(None));
-    let config = Arc::new(client::Config {
-        // Nagle would hold a keystroke while the previous one is unacked.
-        nodelay: true,
-        // The old app's ServerAliveInterval=1, ServerAliveCountMax=2: a dead
-        // connection is noticed within ~3s.
-        keepalive_interval: Some(Duration::from_secs(1)),
-        keepalive_max: 2,
-        ..Default::default()
-    });
-    let handler = Handler { target: target.clone(), remote_ports: forwards.remote.clone(), problem: problem.clone() };
-    let connect = client::connect(config, (target.host.as_str(), target.port), handler);
-    let mut session = match tokio::time::timeout(Duration::from_secs(4), connect).await {
-        Err(_) => return Some("ssh: connection timed out".into()),
-        Ok(Err(e)) => return Some(problem.lock().unwrap().take().unwrap_or_else(|| format!("ssh: {e}"))),
-        Ok(Ok(s)) => s,
-    };
-
-    // The user's default keys in OpenSSH's order; passphrase-protected ones are skipped.
-    let home = std::path::PathBuf::from(std::env::var("USERPROFILE").unwrap_or_default());
-    let mut authed = false;
-    for name in ["id_rsa", "id_ecdsa", "id_ed25519"] {
-        let Ok(key) = load_secret_key(home.join(".ssh").join(name), None) else { continue };
-        let hash = session.best_supported_rsa_hash().await.ok().flatten().flatten();
-        if let Ok(r) = session.authenticate_publickey(&target.user, PrivateKeyWithHashAlg::new(Arc::new(key), hash)).await {
-            if r.success() {
-                authed = true;
-                break;
-            }
-        }
-    }
-    if !authed {
-        return Some("ssh: authentication failed".into());
-    }
-    let session = Arc::new(session);
-    *slot.lock().unwrap() = Some(session.clone());
-
-    // -R: ask the server to listen on "localhost", like OpenSSH without a
-    // bind address. A port another client already holds fails quietly.
-    for &port in &forwards.remote {
-        let _ = session.tcpip_forward("localhost", port as u32).await;
-    }
-
-    let ch = match session.channel_open_session().await {
-        Ok(ch) => ch,
-        Err(e) => return Some(format!("ssh: {e}")),
-    };
-    if let Err(e) = ch.request_pty(false, "xterm-256color", size.0 as u32, size.1 as u32, 0, 0, &[]).await {
-        return Some(format!("ssh: {e}"));
-    }
-    let started = match exec {
-        Some(cmd) => ch.exec(false, cmd).await,
-        None => ch.request_shell(false).await,
-    };
-    if let Err(e) = started {
-        return Some(format!("ssh: {e}"));
-    }
-    let (mut rd, wr) = ch.split();
-    let mut exit_code = None;
-    loop {
-        tokio::select! {
-            msg = rd.wait() => match msg {
-                Some(ChannelMsg::Data { data }) | Some(ChannelMsg::ExtendedData { data, .. }) => {
-                    let _ = events.send(Event::Output(data.to_vec()));
-                    wake();
-                }
-                Some(ChannelMsg::ExitStatus { exit_status }) => exit_code = Some(exit_status),
-                Some(ChannelMsg::Close) | None => break,
-                _ => {}
-            },
-            cmd = rx.recv() => match cmd {
-                Some(Command::Data(d)) => {
-                    if wr.data(&d[..]).await.is_err() {
-                        break;
-                    }
-                }
-                Some(Command::Resize(c, r)) => {
-                    *size = (c, r);
-                    let _ = wr.window_change(c as u32, r as u32, 0, 0).await;
-                }
-                Some(Command::Upload(files)) => {
-                    let (handle, events, wake) = (session.clone(), events.clone(), wake.clone());
-                    tokio::spawn(async move {
-                        let _ = events.send(Event::Uploaded(upload(handle, files).await));
-                        wake();
-                    });
-                }
-                None => return None,
-            },
-        }
-    }
-    Some(match exit_code {
-        Some(code) => format!("shell exited with code {code}"),
-        None => "connection lost".to_string(),
-    })
+    unsafe { BCryptGenRandom(std::ptr::null_mut(), b.as_mut_ptr(), 4, 2) };
+    u32::from_le_bytes(b)
 }
