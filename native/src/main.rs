@@ -31,6 +31,7 @@ use std::sync::mpsc::{Receiver, channel};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::{CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, INFINITE, SetWaitableTimer, TIMER_ALL_ACCESS};
 use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -88,6 +89,12 @@ struct App {
     held: Rc<Cell<bool>>,
     // A WM_APP_OUTPUT is queued: the ssh thread posts at most one.
     wake_pending: Arc<AtomicBool>,
+    // Frame pacing: see request_draw.
+    last_draw: Instant,
+    draw_due: bool,
+    frame: std::time::Duration,
+    monitor: isize,
+    last_input: Instant,
     started: Instant,
     // Where the left button went down, and whether a double/triple click
     // made a selection there: a plain click opens a link on release.
@@ -128,10 +135,38 @@ impl App {
     }
 
     fn draw(&mut self, full: bool) {
+        self.last_draw = Instant::now();
+        self.draw_due = false;
         self.renderer.draw(self.hwnd, &self.term, &mut self.rs, &mut self.fonts, full);
     }
 
+    // Draw new output, at most once per display refresh: a flood would
+    // otherwise draw far more frames than the screen shows (measured: a
+    // pane flooding in a tmux split kept 1-2.4 cores busy). Drawn at once
+    // when nothing was drawn for a frame, or just after a key press (its
+    // echo), so typing latency is untouched; otherwise at the next frame.
+    fn request_draw(&mut self) {
+        let now = Instant::now();
+        let next = self.last_draw + self.frame;
+        if now >= next || now.duration_since(self.last_input) < ECHO_WINDOW {
+            self.draw(false); // also does any draw already scheduled
+        } else if !self.draw_due {
+            self.draw_due = true;
+            pacer_schedule(next);
+        }
+    }
 
+    // The refresh interval of the window's monitor, when it changed monitor.
+    fn update_frame_interval(&mut self) {
+        unsafe {
+            let monitor = MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST);
+            if monitor.0 as isize == self.monitor {
+                return;
+            }
+            self.monitor = monitor.0 as isize;
+            self.frame = refresh_interval(monitor);
+        }
+    }
 
     fn on_output(&mut self) {
         // Output arriving from here on posts a new wake-up.
@@ -153,7 +188,7 @@ impl App {
             }
         }
         if any && !self.held.get() {
-            self.draw(false);
+            self.request_draw();
         }
     }
 
@@ -434,7 +469,19 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
         })
     };
     unsafe {
+        if matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN | WM_CHAR | WM_SYSCHAR | WM_MOUSEWHEEL | WM_LBUTTONDOWN | WM_MBUTTONDOWN | WM_RBUTTONDOWN) {
+            with_app(&mut |app| app.last_input = Instant::now());
+        }
         match msg {
+            WM_MOVE | WM_DISPLAYCHANGE => {
+                with_app(&mut |app| {
+                    if msg == WM_DISPLAYCHANGE {
+                        app.monitor = 0; // the same monitor may have a new rate
+                    }
+                    app.update_frame_interval();
+                });
+                DefWindowProcW(hwnd, msg, wp, lp)
+            }
             WM_APP_OUTPUT => {
                 with_app(&mut |app| app.on_output());
                 LRESULT(0)
@@ -540,6 +587,73 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
     }
 }
 
+// A key press makes the next output draw at once for this long: its echo.
+const ECHO_WINDOW: std::time::Duration = std::time::Duration::from_millis(100);
+
+// One high-resolution waitable timer for the windows' paced draws (a
+// SetTimer is only as fine as the 15.6 ms system tick).
+struct Pacer {
+    timer: HANDLE,
+    deadline: Cell<Option<Instant>>,
+}
+
+thread_local! {
+    static PACER: Pacer = Pacer {
+        timer: unsafe {
+            CreateWaitableTimerExW(None, None, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS.0).unwrap_or_default()
+        },
+        deadline: Cell::new(None),
+    };
+}
+
+fn pacer_schedule(at: Instant) {
+    PACER.with(|p| {
+        if p.deadline.get().is_some_and(|d| d <= at) {
+            return;
+        }
+        p.deadline.set(Some(at));
+        // Relative due time, in 100 ns units.
+        let due = -((at.saturating_duration_since(Instant::now()).as_nanos() / 100).max(1) as i64);
+        unsafe {
+            let _ = SetWaitableTimer(p.timer, &due, 0, None, None, false);
+        }
+    });
+}
+
+// Draw every window whose paced draw is due.
+fn pacer_fire() {
+    PACER.with(|p| p.deadline.set(None));
+    APPS.with(|a| {
+        if let Ok(mut a) = a.try_borrow_mut() {
+            for app in a.values_mut() {
+                if app.held.get() {
+                    // Mid synchronized update: the output that ends it asks
+                    // for a draw again (or the hold timer draws).
+                    app.draw_due = false;
+                } else if app.draw_due {
+                    app.draw(false);
+                }
+            }
+        }
+    });
+}
+
+// The refresh interval of a monitor (60 Hz if it can't be read).
+fn refresh_interval(monitor: HMONITOR) -> std::time::Duration {
+    unsafe {
+        let mut info = MONITORINFOEXW::default();
+        info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+        let mut hz = 60;
+        if GetMonitorInfoW(monitor, &mut info.monitorInfo as *mut MONITORINFO).as_bool() {
+            let mut mode = DEVMODEW { dmSize: std::mem::size_of::<DEVMODEW>() as u16, ..Default::default() };
+            if EnumDisplaySettingsW(PCWSTR(info.szDevice.as_ptr()), ENUM_CURRENT_SETTINGS, &mut mode).as_bool() && mode.dmDisplayFrequency > 1 {
+                hz = mode.dmDisplayFrequency;
+            }
+        }
+        std::time::Duration::from_secs(1) / hz
+    }
+}
+
 fn fatal(text: &str) -> ! {
     unsafe {
         MessageBoxW(None, &HSTRING::from(text), w!("svanterm"), MB_ICONERROR);
@@ -637,6 +751,11 @@ fn open_window() -> bool {
                     reporting: false,
                     held,
                     wake_pending,
+                    last_draw: Instant::now(),
+                    draw_due: false,
+                    frame: refresh_interval(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)),
+                    monitor: MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST).0 as isize,
+                    last_input: Instant::now(),
                     started: Instant::now(),
                     press_cell: None,
                     press_selected: false,
@@ -719,11 +838,24 @@ fn main() {
         // keystroke would wait behind output. The key range also takes the
         // WM_CHAR that TranslateMessage just posted for a keystroke.
         let mut msg = MSG::default();
+        let timer = PACER.with(|p| p.timer);
         loop {
+            // A flood keeps the queue busy, so a due draw can't wait for the
+            // queue to empty: check the deadline every time round.
+            if PACER.with(|p| p.deadline.get()).is_some_and(|d| d <= Instant::now()) {
+                pacer_fire();
+            }
             let input = PeekMessageW(&mut msg, None, 0, 0, PEEK_MESSAGE_REMOVE_TYPE(PM_REMOVE.0 | PM_QS_INPUT.0)).as_bool()
                 || PeekMessageW(&mut msg, None, WM_KEYFIRST, WM_KEYLAST, PM_REMOVE).as_bool();
-            if !input && !GetMessageW(&mut msg, None, 0, 0).as_bool() {
-                break;
+            if !input {
+                if !PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    // Nothing queued: sleep until a message or the pacing timer.
+                    let r = MsgWaitForMultipleObjectsEx(Some(&[timer]), INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+                    if r == WAIT_OBJECT_0 {
+                        pacer_fire();
+                    }
+                    continue;
+                }
             }
             // PeekMessage returns WM_QUIT whatever its filter, so the input
             // peeks above can be the ones that get it.
