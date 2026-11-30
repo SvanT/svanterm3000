@@ -1,0 +1,31 @@
+[package]
+name = "svanterm"
+version = "0.1.0"
+edition = "2024"
+description = "Native svanterm: Win32 + CPU rendering + libghostty-vt + russh"
+
+[dependencies]
+base64 = "0.22"
+hmac = "0.12"
+russh = { version = "0.65", default-features = false, features = ["ring"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha1 = "0.10"
+tokio = { version = "1", features = ["rt", "macros", "time", "net", "sync"] }
+
+[dependencies.windows]
+version = "0.58"
+features = [
+  "Win32_Foundation",
+  "Win32_Graphics_DirectWrite",
+  "Win32_Graphics_Gdi",
+  "Win32_System_LibraryLoader",
+  "Win32_UI_HiDpi",
+  "Win32_UI_Input_KeyboardAndMouse",
+  "Win32_UI_WindowsAndMessaging",
+]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
