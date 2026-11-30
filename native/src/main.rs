@@ -192,6 +192,14 @@ impl App {
         while let Ok(event) = self.events.try_recv() {
             match event {
                 ssh::Event::Output(chunk) => {
+                    // Bench builds: SVDUMP=<file> records the raw output.
+                    #[cfg(feature = "bench")]
+                    if let Ok(path) = std::env::var("SVDUMP") {
+                        use std::io::Write;
+                        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+                            let _ = f.write_all(&chunk);
+                        }
+                    }
                     self.term.write(&chunk);
                     any = true;
                 }
@@ -859,6 +867,11 @@ fn main() {
     #[cfg(feature = "bench")]
     if args.iter().any(|a| a == "--bench-render") {
         bench::run(&arg("--bench-render").unwrap_or_else(|| "bench.txt".into()));
+        return;
+    }
+    #[cfg(feature = "bench")]
+    if args.iter().any(|a| a == "--bench-widths") {
+        bench::widths(&arg("--bench-widths").unwrap_or_else(|| "widths.txt".into()));
         return;
     }
     #[cfg(feature = "bench")]

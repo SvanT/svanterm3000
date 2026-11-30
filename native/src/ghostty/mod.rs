@@ -118,6 +118,13 @@ impl Terminal {
             // tmux keeps the history; like the old app (scrollback: 0), keep none.
             let zero: usize = 0;
             set(GhosttyTerminalOption_GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_BYTES, &zero as *const usize as *const c_void);
+            // Grapheme clustering (mode 2027) on, and kept on across resets:
+            // an emoji with VS16, a skin tone, a ZWJ sequence or a flag is
+            // one cell of width 2, as tmux 3.8 lays them out
+            // (variation-selector-always-wide is on by default). Without it
+            // the widths disagree with tmux and lines after such emoji shift.
+            let grapheme = GhosttyTerminalModeConfig { mode: 2027, value: true }; // DEC private mode 2027
+            set(GhosttyTerminalOption_GHOSTTY_TERMINAL_OPT_MODE_DEFAULT, &grapheme as *const GhosttyTerminalModeConfig as *const c_void);
             let t = Terminal { raw, _effects: effects };
             t.set_xterm_js_colors();
             t

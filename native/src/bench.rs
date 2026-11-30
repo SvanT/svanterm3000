@@ -401,3 +401,53 @@ pub fn fonts(out: &str) {
         let _ = std::fs::write(out, report);
     }
 }
+
+// How far libghostty moves the cursor for strings whose width terminals
+// disagree on, with grapheme clustering (mode 2027) off and on, to compare
+// with tmux's. --bench-widths [results.txt]
+pub fn widths(out: &str) {
+    use crate::ghostty::bindings::*;
+    const CASES: &[(&str, &[u32])] = &[
+        ("ascii a", &[0x61]),
+        ("e acute precomposed", &[0xE9]),
+        ("e + combining acute", &[0x65, 0x301]),
+        ("CJK", &[0x4E2D]),
+        ("thumbs up", &[0x1F44D]),
+        ("grinning", &[0x1F600]),
+        ("heart (text)", &[0x2764]),
+        ("heart + VS16", &[0x2764, 0xFE0F]),
+        ("check + VS16", &[0x2714, 0xFE0F]),
+        ("smile + VS16", &[0x263A, 0xFE0F]),
+        ("heart + VS15", &[0x2764, 0xFE0E]),
+        ("skin tone", &[0x1F44D, 0x1F3FD]),
+        ("ZWJ family", &[0x1F468, 0x200D, 0x1F469, 0x200D, 0x1F467]),
+        ("rainbow flag", &[0x1F3F3, 0xFE0F, 0x200D, 0x1F308]),
+        ("flag SE", &[0x1F1F8, 0x1F1EA]),
+        ("record (Claude Code)", &[0x23FA]),
+        ("asterisk (Claude Code)", &[0x273B]),
+        ("corner (Claude Code)", &[0x23BF]),
+        ("check box", &[0x2705]),
+        ("zap", &[0x26A1]),
+    ];
+    // "default" is a fresh terminal as svanterm makes it; "after RIS" checks
+    // the default survives a full reset (ESC c).
+    let mut report = format!("{:<24} {:>10} {:>10} {:>10} {:>10}\n", "case", "2027 off", "2027 on", "default", "after RIS");
+    for (name, cps) in CASES {
+        let s: String = cps.iter().filter_map(|&c| char::from_u32(c)).collect();
+        let mut xs = Vec::new();
+        for mode in ["\x1b[?2027l", "\x1b[?2027h", "", "\x1bc"] {
+            let mut term = ghostty::Terminal::new(80, 5, ghostty::Effects { reply: Box::new(|_| {}), clipboard_write: Box::new(|_| {}), clipboard_read: Box::new(|| None), render_hold: Box::new(|_| {}) });
+            term.write(format!("{mode}\x1b[H{s}").as_bytes());
+            let rs = ghostty::RenderState::new();
+            unsafe {
+                ghostty_render_state_update(rs.raw, term.raw());
+                let mut cursor: GhosttyRenderStateCursor = std::mem::zeroed();
+                cursor.size = std::mem::size_of::<GhosttyRenderStateCursor>();
+                rs.get(GhosttyRenderStateData_GHOSTTY_RENDER_STATE_DATA_CURSOR, &mut cursor);
+                xs.push(cursor.viewport_x);
+            }
+        }
+        let _ = writeln!(report, "{:<24} {:>10} {:>10} {:>10} {:>10}", name, xs[0], xs[1], xs[2], xs[3]);
+    }
+    let _ = std::fs::write(out, report);
+}

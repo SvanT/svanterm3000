@@ -50,12 +50,14 @@ window a unique title for test tools.
 ## Benchmark the renderer
 
 A bench build adds per-stage timers (they compile to nothing otherwise) and
-two measuring modes; neither needs a connection:
+measuring modes; none needs a connection:
 
 ```
 cargo build --release --features bench
 target\release\svanterm3000.exe --bench-render results.txt
 target\release\svanterm3000.exe --bench-present present.txt
+target\release\svanterm3000.exe --bench-widths widths.txt
+target\release\svanterm3000.exe --bench-fonts fonts.txt
 ```
 
 `--bench-render` opens a maximized window and times each stage of a frame
@@ -65,3 +67,9 @@ scroll, a scrolling tmux pane and typing. After each it reads the window back
 and compares it with a full redraw, which must differ by 0 pixels.
 `--bench-present` times the pieces of showing a frame: copying it to the
 window on one or several threads, scrolling the window, moving the DIB.
+`--bench-widths` prints how many cells the terminal gives emoji and other
+strings whose width terminals disagree on (grapheme clustering off, on, as
+created, and after a reset), to compare with tmux's (`#{cursor_x}` after
+printing the same string in a pane). `--bench-fonts` prints each monitor's
+ClearType settings and the cost of building fonts. In a bench build,
+`SVDUMP=<file>` also records everything the server sends.
