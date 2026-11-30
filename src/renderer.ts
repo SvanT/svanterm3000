@@ -256,7 +256,7 @@ window.api.resizeTerminal(terminal.cols, terminal.rows);
 window.api.startTerminal();
 
 // Listen to terminal output. Ack parsed output so the main process can pause
-// the pty when we fall behind (flow control, see main.ts). Acking every 16K
+// the SSH channel when we fall behind (flow control, see main.ts). Acking every 16K
 // units keeps IPC cheap; the remainder stays well under the low watermark.
 const ACK_STEP = 16 * 1024;
 let outputProcessed = 0;

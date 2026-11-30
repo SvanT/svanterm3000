@@ -29,9 +29,6 @@
     "email": "svante.boberg@gmail.com"
   },
   "license": "MIT",
-  "resolutions": {
-    "node-abi": "4.43.0"
-  },
   "packageManager": "yarn@1.22.22+sha512.a6b2f7906b721bba3d67d4aff083df04dad64c399707841b7acf00f6b133b7ac24255f2652fa22ae3534329dc6180534e98d17432037ff6fd140556e2bb3137e",
   "dependencies": {
     "@xterm/addon-clipboard": "0.3.0-beta.338",
@@ -41,7 +38,6 @@
     "@xterm/addon-webgl": "0.20.0-beta.333",
     "@xterm/xterm": "6.1.0-beta.340",
     "electron-squirrel-startup": "1.0.1",
-    "node-pty": "1.2.0-beta.18",
     "open": "11.0.4",
     "ssh2": "1.17.0"
   }

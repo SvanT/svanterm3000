@@ -1,5 +1,5 @@
 import { execFileSync } from "child_process";
-import { copyFile, mkdir, readdir, rm } from "fs/promises";
+import { rm } from "fs/promises";
 import path from "path";
 import { MakerSquirrel } from "@electron-forge/maker-squirrel";
 import { VitePlugin } from "@electron-forge/plugin-vite";
@@ -9,16 +9,14 @@ import type { ForgeConfig } from "@electron-forge/shared-types";
 const allowedPaths = [
   /^\/\.vite/, // Built app bundles
   /^\/assets/, // Icons
-  /^\/node_modules/, // Native dependencies (node-pty)
+  /^\/node_modules/, // Runtime dependencies Vite leaves external (ssh2)
   /^\/package\.json$/, // Required by Electron
   /^\/config\.json$/, // SSH configuration
 ];
 
 // Exclude unnecessary files even from allowed paths
-// Note: node-pty/deps is needed for native rebuild during packaging
 const excludedPaths = [
   /^\/node_modules\/\.vite/, // Vite's dev dependency cache (3MB)
-  /^\/node_modules\/node-pty\/prebuilds\/(?!win32-x64)/, // Other platform prebuilds (28MB)
   /^\/node_modules\/.*\.map$/, // Source maps from npm packages (5MB)
   // ssh2's optional native parts (it loads each in a try/catch): its crypto
   // binding is built for Node, not Electron, so it never loads there, and
@@ -28,47 +26,16 @@ const excludedPaths = [
   /^\/node_modules\/(cpu-features|nan|buildcheck)(\/|$)/,
 ];
 
-// Copy conpty.dll to build/Release/conpty/ so the native module can find it.
-// electron-rebuild wipes build/Release/ and doesn't run post-install.js,
-// so we must copy from third_party/ before cleaning it up.
-async function copyConptyDll(appPath: string) {
-  const thirdParty = path.join(appPath, "node_modules/node-pty/third_party/conpty");
-  const versions = await readdir(thirdParty);
-  const src = path.join(thirdParty, versions[0], "win10-x64");
-  const dest = path.join(appPath, "node_modules/node-pty/build/Release/conpty");
-  await mkdir(dest, { recursive: true });
-  for (const file of ["conpty.dll", "OpenConsole.exe"]) {
-    await copyFile(path.join(src, file), path.join(dest, file));
-  }
-}
-
-// Clean up build artifacts after native rebuild (created during packaging)
+// Remove what the packaged app doesn't need at runtime.
 async function cleanupBuildArtifacts(appPath: string) {
-  await copyConptyDll(appPath);
-
-  // Remove directories not needed at runtime
-  const dirsToRemove = [
-    "node_modules/node-pty/deps",
-    "node_modules/node-pty/src",
-    "node_modules/node-pty/scripts",
-    "node_modules/node-pty/third_party",
-    "node_modules/@xterm", // Bundled by Vite
-  ];
-  for (const dir of dirsToRemove) {
-    await rm(path.join(appPath, dir), { recursive: true, force: true });
-  }
-
-  // Clean node-pty/build - keep only Release/
-  const buildDir = path.join(appPath, "node_modules/node-pty/build");
-  const entries = await readdir(buildDir);
-  for (const entry of entries) {
-    if (entry !== "Release") {
-      await rm(path.join(buildDir, entry), { recursive: true, force: true });
-    }
-  }
+  await rm(path.join(appPath, "node_modules/@xterm"), { recursive: true, force: true }); // Bundled by Vite
 }
 
 const config: ForgeConfig = {
+  // No native modules to rebuild for Electron: ssh2 runs on its JavaScript
+  // fallbacks (its optional native parts are left out, see excludedPaths),
+  // so packaging needs no C++ toolchain.
+  rebuildConfig: { onlyModules: [] },
   packagerConfig: {
     icon: path.join(__dirname, "assets", "icon.ico"),
     ignore: (filePath: string) => {

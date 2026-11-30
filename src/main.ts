@@ -1,39 +1,10 @@
-import { exec } from "node:child_process";
-import { existsSync, promises as fs } from "node:fs";
-import os from "node:os";
+import { promises as fs } from "node:fs";
 import path from "node:path";
-import { promisify } from "node:util";
 import { BrowserWindow, app, clipboard, ipcMain } from "electron";
 import started from "electron-squirrel-startup";
 import open from "open";
 import type { ClientChannel } from "ssh2";
 import { SshConnection, parseSshTarget } from "./ssh";
-
-const execAsync = promisify(exec);
-
-// Always use Windows' own OpenSSH, not whatever `ssh.exe` comes first on the
-// PATH. Started from Git Bash, the PATH puts Git's MSYS ssh.exe first, which
-// made every keystroke echo ~10 ms slower (15.6 vs 4.8 ms through ConPTY)
-// and capped output floods at ~0.5 MB/s. Falls back to the PATH if Windows'
-// OpenSSH isn't installed.
-const openSshDir = path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "OpenSSH");
-const windowsOpenSsh = (exe: string): string => {
-  const full = path.join(openSshDir, exe);
-  return existsSync(full) ? full : exe;
-};
-const sshExe = windowsOpenSsh("ssh.exe");
-const scpExe = windowsOpenSsh("scp.exe");
-
-// Handle uncaught exceptions from node-pty resize race conditions
-process.on("uncaughtException", (error) => {
-  if (error.message?.includes("Cannot resize a pty that has already exited")) {
-    // Ignore this specific error - it's a race condition in node-pty
-    // that can occur when resize events arrive after the process exits
-    return;
-  }
-  // Re-throw other errors to maintain default behavior
-  throw error;
-});
 
 const configPath = path.join(__dirname, "..", "..", "config.json");
 // Start reading config immediately, in parallel with Electron init
@@ -42,8 +13,6 @@ let config: {
   sshHost: string;
   forwardPorts?: number[];
   reverseForwardPorts?: number[];
-  // "builtin" (default): src/ssh.ts. "openssh": ssh.exe in ConPTY.
-  sshClient?: "builtin" | "openssh";
 };
 
 // ssh starts as soon as a window is created, before the renderer has measured
@@ -132,14 +101,11 @@ app.on("ready", async () => {
 });
 
 app.on("window-all-closed", () => {
-  // Quick and dirty fix to avoid some node-pty error when closing the last window without exiting the shell
-  setTimeout(() => {
-    app.quit();
-  }, 1000);
+  app.quit();
 });
 
-// A window's live connection to the server: ssh.exe in ConPTY, or a shell
-// channel on the built-in client's shared connection (src/ssh.ts).
+// A window's live connection to the server: a shell channel on the SSH
+// connection all windows share (src/ssh.ts).
 interface Transport {
   write(data: string): void;
   resize(cols: number, rows: number): void;
@@ -164,7 +130,7 @@ const getSharedSsh = (): SshConnection => {
   return sharedSsh;
 };
 
-function startBuiltinSsh(cols: number, rows: number, events: TransportEvents): Transport {
+function startShell(cols: number, rows: number, events: TransportEvents): Transport {
   const ssh = getSharedSsh();
   let channel: ClientChannel | null = null;
   let closed = false;
@@ -172,8 +138,7 @@ function startBuiltinSsh(cols: number, rows: number, events: TransportEvents): T
   let paused = false;
   let size = { cols, rows };
   // Input that arrives before the shell is open (keys typed while
-  // connecting, xterm.js answering the server) is sent once it is, as
-  // ConPTY's input buffer did for ssh.exe.
+  // connecting, xterm.js answering the server) is sent once it is.
   let queued: string[] = [];
 
   const end = (reason: string): void => {
@@ -254,82 +219,6 @@ function startBuiltinSsh(cols: number, rows: number, events: TransportEvents): T
   };
 }
 
-function startOpenSsh(cols: number, rows: number, events: TransportEvents): Transport {
-  // Lazy load node-pty only when it's used
-  const pty: typeof import("node-pty") = require("node-pty");
-  let exited = false;
-  const proc = pty.spawn(sshExe, [
-    '-o', 'ConnectTimeout=2',
-    '-o', 'ServerAliveInterval=1',
-    '-o', 'ServerAliveCountMax=2',
-    '-o', 'TCPKeepAlive=no',
-    '-o', 'LogLevel=ERROR',
-    // OpenSSH 9.5+ holds keystrokes and sends them on a 20ms tick to hide
-    // typing rhythm from network observers. That made every keypress echo
-    // in 23-35ms instead of ~6ms on an idle session. IgnoreUnknown keeps
-    // an older ssh.exe from rejecting the option.
-    '-o', 'IgnoreUnknown=ObscureKeystrokeTiming',
-    '-o', 'ObscureKeystrokeTiming=no',
-    ...(config.forwardPorts ?? []).flatMap(port => ['-L', `${port}:127.0.0.1:${port}`]),
-    ...(config.reverseForwardPorts ?? []).flatMap(port => ['-R', `${port}:127.0.0.1:${port}`]),
-    config.sshHost
-  ], {
-    cols,
-    rows,
-    useConptyDll: true,
-  });
-
-  // node-pty writes input through a socket on the ConPTY input pipe and
-  // never listens for its errors. Input written while ssh exits (a
-  // keystroke, or xterm.js answering tmux's queries during a reconnect)
-  // fails with EAGAIN, and with no listener that became an uncaught
-  // exception, which crashes the app. Reproduced 6/6 by writing every 5ms
-  // into a session that ends. The socket is unusable afterwards, so kill
-  // the pty if it hasn't exited yet; onExit then reconnects as usual.
-  const inSocket = (proc as unknown as { _agent?: { inSocket?: NodeJS.EventEmitter } })._agent?.inSocket;
-  inSocket?.on("error", (error: NodeJS.ErrnoException) => {
-    console.error(`pty input error (${error.code ?? error.message})`);
-    if (!exited) {
-      try {
-        proc.kill();
-      } catch {
-        // already exited
-      }
-    }
-  });
-
-  try {
-    proc.resize(cols, rows);
-  } catch {
-    // pty may have already exited
-  }
-
-  proc.onData(events.onData);
-  proc.onExit(({ exitCode }) => {
-    exited = true;
-    events.onEnd(`ssh exited with code ${exitCode}`);
-  });
-
-  return {
-    write: (data) => {
-      if (!exited) proc.write(data);
-    },
-    resize: (newCols, newRows) => {
-      if (exited) return;
-      try {
-        proc.resize(newCols, newRows);
-      } catch {
-        // pty may have already exited
-      }
-    },
-    pause: () => proc.pause(),
-    resume: () => proc.resume(),
-    close: () => {
-      if (!exited) proc.kill();
-    },
-  };
-}
-
 function startTerminalSession(window: BrowserWindow): void {
   const contents = window.webContents;
 
@@ -344,8 +233,9 @@ function startTerminalSession(window: BrowserWindow): void {
   let pending: string[] = [];
 
   // Flow control. The renderer acks how much output xterm.js has parsed, and
-  // we stop reading the pty while too much is unparsed. Without this, a pane
-  // spamming output in a top/bottom tmux split (tmux forwards every scrolled
+  // we stop reading the shell channel while too much is unparsed (the server
+  // then stops sending: SSH flow control). Without this, a pane spamming
+  // output in a top/bottom tmux split (tmux forwards every scrolled
   // line, xterm.js parses that at ~14 MB/s) queued up to ~720 MB in the
   // renderer and typed keys took ~3.4s to appear. With it: ~110ms, ~0.3 MB.
   // Backpressure reaches tmux, which then skips frames. Counts are UTF-16
@@ -389,8 +279,7 @@ function startTerminalSession(window: BrowserWindow): void {
   const connect = (): void => {
     if (isWindowClosing || window.isDestroyed()) return;
     outputPaused = false;
-    const start = config.sshClient === "openssh" ? startOpenSsh : startBuiltinSsh;
-    const current: Transport = start(currentCols, currentRows, {
+    const current: Transport = startShell(currentCols, currentRows, {
       // Listen to terminal output and send to renderer
       onData: (data) => {
         if (transport !== current || window.isDestroyed()) return;
@@ -482,23 +371,7 @@ ipcMain.handle(
       if (/^\.*$/.test(safeFileName)) safeFileName = "file"; // "", ".", ".."
       const buffer = Buffer.from(fileData);
 
-      if (config.sshClient !== "openssh") {
-        return await getSharedSsh().uploadToTmp(safeFileName, buffer);
-      }
-
-      const baseTempDir = path.join(os.tmpdir(), "svanterm3000-uploads");
-      await fs.mkdir(baseTempDir, { recursive: true });
-
-      // Put the file in a unique folder so it keeps its original name
-      const uniqueDir = await fs.mkdtemp(path.join(baseTempDir, "upload-"));
-      const localFilePath = path.join(uniqueDir, safeFileName);
-      await fs.writeFile(localFilePath, buffer);
-
-      // scp -r copies the folder, creating /tmp/<unique>/<filename> on the remote
-      const folderName = path.basename(uniqueDir);
-      await execAsync(`"${scpExe}" -r "${uniqueDir}" ${config.sshHost}:/tmp/`);
-
-      return `/tmp/${folderName}/${safeFileName}`;
+      return await getSharedSsh().uploadToTmp(safeFileName, buffer);
     } catch (error) {
       console.error("Error uploading file:", error);
       throw error;

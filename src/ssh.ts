@@ -1,6 +1,6 @@
 // The built-in SSH client: one connection to the server, shared by every
-// window, each window a shell channel on it. Compared with ssh.exe in ConPTY
-// per window (packaged build, dev.svant.se):
+// window, each window a shell channel on it. Compared with the ssh.exe in ConPTY
+// per window it replaced (packaged build, dev.svant.se):
 // - tmux on screen ~425 ms after launch instead of ~650 ms. tmux's screen
 //   arrives at ~300 ms, so the renderer is now what we wait for; ConPTY held
 //   all output until xterm.js had loaded and answered its cursor query.
@@ -18,8 +18,7 @@
 // It covers what this app used from OpenSSH: the user's private keys, host
 // keys checked against known_hosts, keepalives, -L/-R port forwards, and
 // (instead of scp.exe) uploads of pasted and dropped files.
-// Passphrase-protected keys and ssh_config are not supported; set
-// "sshClient": "openssh" in config.json to use ssh.exe instead.
+// Not supported: ssh-agent, passphrase-protected keys, ssh_config.
 import { createHmac, randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
 import net from "node:net";
@@ -216,7 +215,7 @@ export class SshConnection {
           if (revoked.has(blob)) {
             hostKeyProblem = `the host key of ${this.target.host} is marked @revoked in known_hosts`;
           } else if (trusted.size === 0) {
-            hostKeyProblem = `${this.target.host} is not in ~/.ssh/known_hosts; connect once with ssh.exe to add it`;
+            hostKeyProblem = `${this.target.host} is not in ~/.ssh/known_hosts; connect once with ssh to add it`;
           } else if (!trusted.has(blob)) {
             hostKeyProblem = `HOST KEY MISMATCH for ${this.target.host}: it doesn't match ~/.ssh/known_hosts. Refusing to connect`;
           }

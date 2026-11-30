@@ -430,7 +430,7 @@
   dependencies:
     undici-types "~7.16.0"
 
-"@types/ssh2@^1.15.6":
+"@types/ssh2@1.15.6":
   version "1.15.6"
   resolved "https://registry.yarnpkg.com/@types/ssh2/-/ssh2-1.15.6.tgz#2481573c48c5d42e24d931e6e47d3a67d3d38162"
   integrity sha512-oGdxhBqcRTwSTKFm+9EiKzkNVYRLEFkcW44lhguvBalGJbWfGnDt/ezwSUZc+SF9m9bMc3VyklNAtp7zICjS5w==
@@ -1160,11 +1160,6 @@ node-abi@4.43.0, node-abi@^4.2.0:
   dependencies:
     semver "^7.6.3"
 
-node-addon-api@^7.1.0:
-  version "7.1.1"
-  resolved "https://registry.yarnpkg.com/node-addon-api/-/node-addon-api-7.1.1.tgz#1aba6693b0f255258a049d621329329322aad558"
-  integrity sha512-5m3bsyrjFWE1xf7nz7YXdN4udnVtXK6/Yfgn5qnahL6bCkf2yKt4k3nuTKAtT4r3IG8JNR2ncsIMdZuAzJjHQQ==
-
 node-api-version@^0.2.1:
   version "0.2.1"
   resolved "https://registry.yarnpkg.com/node-api-version/-/node-api-version-0.2.1.tgz#19bad54f6d65628cbee4e607a325e4488ace2de9"
@@ -1187,13 +1182,6 @@ node-gyp@^12.2.0:
     tinyglobby "^0.2.12"
     undici "^6.25.0"
     which "^6.0.0"
-
-node-pty@1.2.0-beta.18:
-  version "1.2.0-beta.18"
-  resolved "https://registry.yarnpkg.com/node-pty/-/node-pty-1.2.0-beta.18.tgz#c3f2913a7339cf060de6a7b37f25cf703163a0a4"
-  integrity sha512-3Rej3788OnasAwoSmTZhlCeUraJ9CQldtL5b571b9+3Nv47+PaxA5VPIGOOs+16OYQePTrC1Lrs8a9/df5WPRg==
-  dependencies:
-    node-addon-api "^7.1.0"
 
 nopt@^9.0.0:
   version "9.0.0"
