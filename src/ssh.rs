@@ -166,16 +166,40 @@ impl Connection {
 async fn connect(target: &Target, forwards: &Forwards) -> Result<Handle, String> {
     let problem = Arc::new(Mutex::new(None));
     let config = Arc::new(client::Config {
-        // Nagle would hold a keystroke while the previous one is unacked.
-        nodelay: true,
         // The old app's ServerAliveInterval=1, ServerAliveCountMax=2: a dead
         // connection is noticed within ~3s.
         keepalive_interval: Some(Duration::from_secs(1)),
         keepalive_max: 2,
+        // AES-256-GCM first (russh prefers ChaCha20-Poly1305): with AES
+        // instructions it costs less per packet, and floods come as many
+        // small packets. Measured at ~80 MB/s with no tmux: this thread
+        // 0.32% of a core per MB/s against 0.44%. Both are OpenSSH defaults.
+        preferred: russh::Preferred {
+            cipher: std::borrow::Cow::Borrowed(&[
+                russh::cipher::AES_256_GCM,
+                russh::cipher::CHACHA20_POLY1305,
+                russh::cipher::AES_256_CTR,
+                russh::cipher::AES_192_CTR,
+                russh::cipher::AES_128_CTR,
+            ]),
+            ..Default::default()
+        },
         ..Default::default()
     });
     let handler = Handler { target: target.clone(), remote_ports: forwards.remote.clone(), problem: problem.clone() };
-    let connect = client::connect(config, (target.host.as_str(), target.port), handler);
+    let connect = async {
+        let socket = TcpStream::connect((target.host.as_str(), target.port)).await?;
+        // Nagle would hold a keystroke while the previous one is unacked.
+        let _ = socket.set_nodelay(true);
+        // russh reads each packet with two exact reads (its length, then the
+        // rest), straight from the socket. In a flood the server sends small
+        // packets (~336 bytes with no tmux), so that was ~540k recv calls a
+        // second and most of this thread's time (sampled). Buffered, one recv
+        // takes whatever has arrived; it never waits for more. Writes go
+        // straight through. Measured at ~80 MB/s with no tmux, CPU per MB/s:
+        // unbuffered 1.58% of a core, 16 KB 1.12%, 64 KB 1.10%, 256 KB 1.05%.
+        client::connect_stream(config, tokio::io::BufReader::with_capacity(64 * 1024, socket), handler).await
+    };
     let mut session = match tokio::time::timeout(Duration::from_secs(4), connect).await {
         Err(_) => return Err("ssh: connection timed out".into()),
         Ok(Err(e)) => return Err(problem.lock().unwrap().take().unwrap_or_else(|| format!("ssh: {e}"))),
@@ -213,6 +237,8 @@ pub fn spawn(target: Target, exec: Option<String>, forwards: Forwards) -> Ssh {
     std::thread::Builder::new()
         .name("ssh".into())
         .spawn(move || {
+            #[cfg(feature = "bench")]
+            crate::sampler::register_current_thread();
             let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
             rt.block_on(async move {
                 let conn = Arc::new(Connection { target, forwards: forwards.clone(), current: Mutex::new(None), connecting: tokio::sync::Mutex::new(()) });

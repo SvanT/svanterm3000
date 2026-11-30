@@ -22,6 +22,8 @@ mod shape;
 mod ssh;
 #[cfg(feature = "bench")]
 mod trace;
+#[cfg(feature = "bench")]
+mod sampler;
 
 use ghostty::bindings::*;
 use std::cell::{Cell, RefCell};
@@ -691,6 +693,8 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 });
                 if left == 0 {
                     trace!(dump());
+                    #[cfg(feature = "bench")]
+                    sampler::dump();
                     PostQuitMessage(0);
                 }
                 LRESULT(0)

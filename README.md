@@ -88,8 +88,11 @@ ClearType settings and the cost of building fonts. In a bench build,
 `SVDUMP=<file>` also records everything the server sends, and
 `SVTRACE=<folder>` writes a file per run when the window closes: for each
 `,` typed (the latency probe's key), how long its echo took to arrive and
-then to be drawn, and counts of how draws came about. Set it before running
-`tools\latency\ab.ps1` on bench builds.
+then to be drawn, and counts of how draws came about, plus MB parsed, parse
+and draw time. Set it before running `tools\latency\ab.ps1` on bench builds.
+`SVPROFILE=<file>` samples the SSH thread's stack ~1000 times a second
+(no admin rights needed, unlike ETW profilers) and writes each function's
+share of samples, self and total, resolved with the `.pdb` next to the exe.
 
 ## History
 
