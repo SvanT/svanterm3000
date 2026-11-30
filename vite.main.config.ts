@@ -29,7 +29,8 @@ export default defineConfig({
     rollupOptions: {
       // node-pty loads a .node binding via relative paths, so it must not be
       // bundled — leave it as a runtime require of the installed package.
-      external: ["node-pty"],
+      // ssh2 likewise tries to load an optional native crypto binding.
+      external: ["node-pty", "ssh2"],
     },
   },
 });

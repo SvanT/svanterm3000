@@ -5,8 +5,9 @@ import path from "node:path";
 import { promisify } from "node:util";
 import { BrowserWindow, app, clipboard, ipcMain } from "electron";
 import started from "electron-squirrel-startup";
-import type { IPty } from "node-pty";
 import open from "open";
+import type { ClientChannel } from "ssh2";
+import { SshConnection, parseSshTarget } from "./ssh";
 
 const execAsync = promisify(exec);
 
@@ -37,7 +38,13 @@ process.on("uncaughtException", (error) => {
 const configPath = path.join(__dirname, "..", "..", "config.json");
 // Start reading config immediately, in parallel with Electron init
 const configPromise = fs.readFile(configPath, "utf-8").then(JSON.parse);
-let config: { sshHost: string; forwardPorts?: number[]; reverseForwardPorts?: number[] };
+let config: {
+  sshHost: string;
+  forwardPorts?: number[];
+  reverseForwardPorts?: number[];
+  // "builtin" (default): src/ssh.ts. "openssh": ssh.exe in ConPTY.
+  sshClient?: "builtin" | "openssh";
+};
 
 // ssh starts as soon as a window is created, before the renderer has measured
 // the terminal, so start it at the last size we saw. Windows are always
@@ -131,13 +138,198 @@ app.on("window-all-closed", () => {
   }, 1000);
 });
 
+// A window's live connection to the server: ssh.exe in ConPTY, or a shell
+// channel on the built-in client's shared connection (src/ssh.ts).
+interface Transport {
+  write(data: string): void;
+  resize(cols: number, rows: number): void;
+  pause(): void;
+  resume(): void;
+  close(): void;
+}
+type TransportEvents = {
+  onData(data: string): void;
+  // The connection is gone; `reason` goes into the reconnect message.
+  onEnd(reason: string): void;
+};
+
+let sharedSsh: SshConnection | undefined;
+app.on("will-quit", () => sharedSsh?.end());
+
+function startBuiltinSsh(cols: number, rows: number, events: TransportEvents): Transport {
+  sharedSsh ??= new SshConnection(parseSshTarget(config.sshHost), {
+    forwardPorts: config.forwardPorts ?? [],
+    reverseForwardPorts: config.reverseForwardPorts ?? [],
+  });
+  const ssh = sharedSsh;
+  let channel: ClientChannel | null = null;
+  let closed = false;
+  let ended = false;
+  let paused = false;
+  let size = { cols, rows };
+  // Input that arrives before the shell is open (keys typed while
+  // connecting, xterm.js answering the server) is sent once it is, as
+  // ConPTY's input buffer did for ssh.exe.
+  let queued: string[] = [];
+
+  const end = (reason: string): void => {
+    if (ended || closed) return;
+    ended = true;
+    events.onEnd(reason);
+  };
+
+  ssh.connect().then(
+    (client) => {
+      if (closed) return;
+      // The connection can drop before the shell opens.
+      const lostBeforeOpen = (): void => end(`connection lost: ${ssh.failure}`);
+      client.once("close", lostBeforeOpen);
+      const requested = size;
+      client.shell({ term: "xterm-256color", cols: requested.cols, rows: requested.rows }, (error, stream) => {
+        client.removeListener("close", lostBeforeOpen);
+        if (error) {
+          end(`ssh: ${error.message}`);
+          return;
+        }
+        if (closed) {
+          stream.close();
+          return;
+        }
+        channel = stream;
+        let exitCode: number | null | undefined;
+        stream.on("exit", (code: number | null) => {
+          exitCode = code;
+        });
+        stream.setEncoding("utf8");
+        stream.on("data", (data: string) => events.onData(data));
+        stream.stderr.setEncoding("utf8");
+        stream.stderr.on("data", (data: string) => events.onData(data));
+        stream.on("error", (streamError: Error) => console.error("ssh channel error:", streamError.message));
+        stream.on("close", () => {
+          channel = null;
+          // Let the connection's own close land first, so a dropped
+          // connection reports why.
+          setImmediate(() => {
+            if (exitCode !== undefined) {
+              end(`shell exited with code ${exitCode ?? "?"}`);
+            } else {
+              end(ssh.isCurrent(client) ? "shell closed" : `connection lost: ${ssh.failure}`);
+            }
+          });
+        });
+        if (size !== requested) stream.setWindow(size.rows, size.cols, 0, 0);
+        if (paused) stream.pause();
+        for (const data of queued) stream.write(data);
+        queued = [];
+      });
+    },
+    (error: Error) => end(`ssh: ${error.message}`),
+  );
+
+  return {
+    write: (data) => {
+      if (channel) channel.write(data);
+      else if (!closed && !ended) queued.push(data);
+    },
+    resize: (newCols, newRows) => {
+      size = { cols: newCols, rows: newRows };
+      channel?.setWindow(newRows, newCols, 0, 0);
+    },
+    pause: () => {
+      paused = true;
+      channel?.pause();
+    },
+    resume: () => {
+      paused = false;
+      channel?.resume();
+    },
+    close: () => {
+      closed = true;
+      channel?.close();
+    },
+  };
+}
+
+function startOpenSsh(cols: number, rows: number, events: TransportEvents): Transport {
+  // Lazy load node-pty only when it's used
+  const pty: typeof import("node-pty") = require("node-pty");
+  let exited = false;
+  const proc = pty.spawn(sshExe, [
+    '-o', 'ConnectTimeout=2',
+    '-o', 'ServerAliveInterval=1',
+    '-o', 'ServerAliveCountMax=2',
+    '-o', 'TCPKeepAlive=no',
+    '-o', 'LogLevel=ERROR',
+    // OpenSSH 9.5+ holds keystrokes and sends them on a 20ms tick to hide
+    // typing rhythm from network observers. That made every keypress echo
+    // in 23-35ms instead of ~6ms on an idle session. IgnoreUnknown keeps
+    // an older ssh.exe from rejecting the option.
+    '-o', 'IgnoreUnknown=ObscureKeystrokeTiming',
+    '-o', 'ObscureKeystrokeTiming=no',
+    ...(config.forwardPorts ?? []).flatMap(port => ['-L', `${port}:127.0.0.1:${port}`]),
+    ...(config.reverseForwardPorts ?? []).flatMap(port => ['-R', `${port}:127.0.0.1:${port}`]),
+    config.sshHost
+  ], {
+    cols,
+    rows,
+    useConptyDll: true,
+  });
+
+  // node-pty writes input through a socket on the ConPTY input pipe and
+  // never listens for its errors. Input written while ssh exits (a
+  // keystroke, or xterm.js answering tmux's queries during a reconnect)
+  // fails with EAGAIN, and with no listener that became an uncaught
+  // exception, which crashes the app. Reproduced 6/6 by writing every 5ms
+  // into a session that ends. The socket is unusable afterwards, so kill
+  // the pty if it hasn't exited yet; onExit then reconnects as usual.
+  const inSocket = (proc as unknown as { _agent?: { inSocket?: NodeJS.EventEmitter } })._agent?.inSocket;
+  inSocket?.on("error", (error: NodeJS.ErrnoException) => {
+    console.error(`pty input error (${error.code ?? error.message})`);
+    if (!exited) {
+      try {
+        proc.kill();
+      } catch {
+        // already exited
+      }
+    }
+  });
+
+  try {
+    proc.resize(cols, rows);
+  } catch {
+    // pty may have already exited
+  }
+
+  proc.onData(events.onData);
+  proc.onExit(({ exitCode }) => {
+    exited = true;
+    events.onEnd(`ssh exited with code ${exitCode}`);
+  });
+
+  return {
+    write: (data) => {
+      if (!exited) proc.write(data);
+    },
+    resize: (newCols, newRows) => {
+      if (exited) return;
+      try {
+        proc.resize(newCols, newRows);
+      } catch {
+        // pty may have already exited
+      }
+    },
+    pause: () => proc.pause(),
+    resume: () => proc.resume(),
+    close: () => {
+      if (!exited) proc.kill();
+    },
+  };
+}
+
 function startTerminalSession(window: BrowserWindow): void {
   const contents = window.webContents;
 
-  // Lazy load node-pty only when terminal is started
-  const pty: typeof import("node-pty") = require("node-pty");
-
-  let ptyProcess: IPty | null = null;
+  let transport: Transport | null = null;
   let isWindowClosing = false;
   let currentCols = lastSize.cols;
   let currentRows = lastSize.rows;
@@ -185,88 +377,43 @@ function startTerminalSession(window: BrowserWindow): void {
     }
     if (outputPaused && outputSent - outputAcked < FLOW_LOW_WATERMARK) {
       outputPaused = false;
-      ptyProcess?.resume();
+      transport?.resume();
     }
   };
   ipcMain.on("start-terminal", startHandler);
 
-  const spawnSsh = (): void => {
+  const connect = (): void => {
     if (isWindowClosing || window.isDestroyed()) return;
-
-    ptyProcess = pty.spawn(sshExe, [
-      '-o', 'ConnectTimeout=2',
-      '-o', 'ServerAliveInterval=1',
-      '-o', 'ServerAliveCountMax=2',
-      '-o', 'TCPKeepAlive=no',
-      '-o', 'LogLevel=ERROR',
-      // OpenSSH 9.5+ holds keystrokes and sends them on a 20ms tick to hide
-      // typing rhythm from network observers. That made every keypress echo
-      // in 23-35ms instead of ~6ms on an idle session. IgnoreUnknown keeps
-      // an older ssh.exe from rejecting the option.
-      '-o', 'IgnoreUnknown=ObscureKeystrokeTiming',
-      '-o', 'ObscureKeystrokeTiming=no',
-      ...(config.forwardPorts ?? []).flatMap(port => ['-L', `${port}:127.0.0.1:${port}`]),
-      ...(config.reverseForwardPorts ?? []).flatMap(port => ['-R', `${port}:127.0.0.1:${port}`]),
-      config.sshHost
-    ], {
-      cols: currentCols,
-      rows: currentRows,
-      useConptyDll: true,
-    });
     outputPaused = false;
-
-    // node-pty writes input through a socket on the ConPTY input pipe and
-    // never listens for its errors. Input written while ssh exits (a
-    // keystroke, or xterm.js answering tmux's queries during a reconnect)
-    // fails with EAGAIN, and with no listener that became an uncaught
-    // exception, which crashes the app. Reproduced 6/6 by writing every 5ms
-    // into a session that ends. The socket is unusable afterwards, so kill
-    // the pty if it is still the current one; onExit then reconnects as usual.
-    const proc: IPty = ptyProcess;
-    const inSocket = (proc as unknown as { _agent?: { inSocket?: NodeJS.EventEmitter } })._agent?.inSocket;
-    inSocket?.on("error", (error: NodeJS.ErrnoException) => {
-      console.error(`pty input error (${error.code ?? error.message})`);
-      if (ptyProcess === proc) {
-        try {
-          proc.kill();
-        } catch {
-          // already exited
-        }
-      }
-    });
-
-    try {
-      proc.resize(currentCols, currentRows);
-    } catch {
-      // pty may have already exited
-    }
-
-    // Listen to terminal output and send to renderer
-    proc.onData((data: string) => {
-      if (!window.isDestroyed()) {
+    const start = config.sshClient === "openssh" ? startOpenSsh : startBuiltinSsh;
+    const current: Transport = start(currentCols, currentRows, {
+      // Listen to terminal output and send to renderer
+      onData: (data) => {
+        if (transport !== current || window.isDestroyed()) return;
         sendOutput(data);
         if (!outputPaused && outputSent - outputAcked > FLOW_HIGH_WATERMARK) {
           outputPaused = true;
-          ptyProcess?.pause();
+          current.pause();
         }
-      }
+      },
+      onEnd: (reason) => {
+        if (transport !== current) return;
+        transport = null;
+        if (!isWindowClosing && !window.isDestroyed()) {
+          sendOutput(`\r\n\x1b[33m[${reason}, reconnecting in 1s...]\x1b[0m\r\n`);
+          setTimeout(connect, 1000);
+        }
+      },
     });
-
-    proc.onExit(({ exitCode }) => {
-      ptyProcess = null;
-      if (!isWindowClosing && !window.isDestroyed()) {
-        sendOutput(`\r\n\x1b[33m[ssh exited with code ${exitCode}, reconnecting in 1s...]\x1b[0m\r\n`);
-        setTimeout(spawnSsh, 1000);
-      }
-    });
+    transport = current;
   };
 
-  spawnSsh();
+  connect();
 
   // Listen to input from renderer
   const inputHandler = (e: Electron.IpcMainEvent, input: string): void => {
-    if (e.sender === contents && ptyProcess) {
-      ptyProcess.write(input);
+    if (e.sender === contents) {
+      transport?.write(input);
     }
   };
   ipcMain.on("terminal-input", inputHandler);
@@ -277,7 +424,7 @@ function startTerminalSession(window: BrowserWindow): void {
     outputAcked = processed;
     if (outputPaused && outputSent - outputAcked < FLOW_LOW_WATERMARK) {
       outputPaused = false;
-      ptyProcess?.resume();
+      transport?.resume();
     }
   };
   ipcMain.on("terminal-output-ack", ackHandler);
@@ -292,13 +439,7 @@ function startTerminalSession(window: BrowserWindow): void {
       currentCols = cols;
       currentRows = rows;
       saveSize(cols, rows);
-      if (ptyProcess) {
-        try {
-          ptyProcess.resize(cols, rows);
-        } catch {
-          // pty may have already exited
-        }
-      }
+      transport?.resize(cols, rows);
     }
   };
   ipcMain.on("resize-terminal", resizeHandler);
@@ -310,9 +451,7 @@ function startTerminalSession(window: BrowserWindow): void {
     ipcMain.removeListener("resize-terminal", resizeHandler);
     ipcMain.removeListener("terminal-output-ack", ackHandler);
     ipcMain.removeListener("start-terminal", startHandler);
-    if (ptyProcess) {
-      ptyProcess.kill();
-    }
+    transport?.close();
   });
 }
 

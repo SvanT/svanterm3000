@@ -20,6 +20,12 @@ const excludedPaths = [
   /^\/node_modules\/\.vite/, // Vite's dev dependency cache (3MB)
   /^\/node_modules\/node-pty\/prebuilds\/(?!win32-x64)/, // Other platform prebuilds (28MB)
   /^\/node_modules\/.*\.map$/, // Source maps from npm packages (5MB)
+  // ssh2's optional native parts (it loads each in a try/catch): its crypto
+  // binding is built for Node, not Electron, so it never loads there, and
+  // cpu-features (12MB) only orders ciphers, which src/ssh.ts sets itself.
+  // nan and buildcheck are only needed to build those.
+  /^\/node_modules\/ssh2\/lib\/protocol\/crypto\/(build|src)(\/|$)/,
+  /^\/node_modules\/(cpu-features|nan|buildcheck)(\/|$)/,
 ];
 
 // Copy conpty.dll to build/Release/conpty/ so the native module can find it.
@@ -113,6 +119,7 @@ const config: ForgeConfig = {
     //   apply to the installed xterm.js and behave exactly like stock, so an
     //   xterm.js upgrade that changes its internals fails here instead of
     //   silently shipping without them.
+    // - the built-in SSH client must match known_hosts entries like OpenSSH.
     prePackage: async () => {
       execFileSync(
         process.execPath,
@@ -122,7 +129,7 @@ const config: ForgeConfig = {
       );
       execFileSync(
         process.execPath,
-        ["--disable-warning=MODULE_TYPELESS_PACKAGE_JSON", "--test", "test/xtermPerf.test.mts"],
+        ["--disable-warning=MODULE_TYPELESS_PACKAGE_JSON", "--test", "test/xtermPerf.test.mts", "test/ssh.test.mts"],
         { cwd: __dirname, stdio: "inherit" },
       );
     },
