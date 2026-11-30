@@ -36,6 +36,23 @@ What the probe can and can't tell:
 `probe.ps1 -Title <title>` probes a window that's already showing an echo
 pane.
 
+## Network drops: `drop.ps1`
+
+```
+.\drop.ps1 -Exe ..\..\target\release\svanterm3000.exe -Drops 3, 10, 30
+```
+
+Needs a bench build. The window connects through a relay on 127.0.0.1
+(`SVCONNECT`; the real host key is still checked), and the relay silently
+stops passing data both ways for each drop's length, as a dead Wi-Fi link
+would. A throwaway tmux pane prints `,` every 250 ms; the trace's
+wall-clock marks give when the app said the connection was lost and when
+output came back. It doesn't type, and needs no admin rights or server
+changes. Measured 2026-11-30: lost noticed after ~3.0 s (keepalives every
+1 s, 2 missed), output back 0.2 s after the link returns (1.1 s for drops
+shorter than the 1 s reconnect wait plus connect). During a long drop it
+retries every 5 s (4 s connect timeout, 1 s wait), with a message each time.
+
 ## Memory: `mem.ps1`, `regions.ps1`
 
 ```

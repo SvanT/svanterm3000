@@ -188,6 +188,14 @@ async fn connect(target: &Target, forwards: &Forwards) -> Result<Handle, String>
     });
     let handler = Handler { target: target.clone(), remote_ports: forwards.remote.clone(), problem: problem.clone() };
     let connect = async {
+        // Bench builds: SVCONNECT=<addr:port> connects there instead (a test
+        // relay), still checking the real host's key.
+        #[cfg(feature = "bench")]
+        let socket = match std::env::var("SVCONNECT") {
+            Ok(addr) => TcpStream::connect(addr).await?,
+            Err(_) => TcpStream::connect((target.host.as_str(), target.port)).await?,
+        };
+        #[cfg(not(feature = "bench"))]
         let socket = TcpStream::connect((target.host.as_str(), target.port)).await?;
         // Nagle would hold a keystroke while the previous one is unacked.
         let _ = socket.set_nodelay(true);

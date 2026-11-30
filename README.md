@@ -90,7 +90,9 @@ ClearType settings and the cost of building fonts. In a bench build,
 `,` typed (the latency probe's key), how long its echo took to arrive and
 then to be drawn, and counts of how draws came about, plus MB parsed, parse
 and draw time. Set it before running `tools\latency\ab.ps1` on bench builds.
-`SVPROFILE=<file>` samples the SSH thread's stack ~1000 times a second
+`SVCONNECT=<addr:port>` connects through a test relay instead of the
+server (the server's host key is still checked; see
+`tools\latency\drop.ps1`). `SVPROFILE=<file>` samples the SSH thread's stack ~1000 times a second
 (no admin rights needed, unlike ETW profilers) and writes each function's
 share of samples, self and total, resolved with the `.pdb` next to the exe.
 

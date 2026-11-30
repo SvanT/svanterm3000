@@ -21,6 +21,13 @@ struct Trace {
     span: Option<(Instant, Instant)>,
     draw: Duration,
     stages: Option<crate::render::Stats>,
+    // Wall-clock (Unix ms) timeline for connection tests: each chunk with a
+    // ',' and each reconnect message, to line up with a test script's times.
+    marks: Vec<(u128, String)>,
+}
+
+fn unix_ms() -> u128 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0)
 }
 
 pub const DRAW: usize = 0;
@@ -45,9 +52,17 @@ pub fn key() {
 }
 
 // A chunk of output: does it carry the last key's echo? A ',' that no key
-// asked for (a test script printing them) is timed from its arrival.
+// asked for (a test script printing them) is timed from its arrival. The
+// app's own yellow messages (reconnecting) are marked as such instead.
 pub fn output(chunk: &[u8]) {
+    if let Some(i) = chunk.windows(5).position(|w| w == b"\x1b[33m") {
+        let text = String::from_utf8_lossy(&chunk[i + 5..]);
+        let text = text.split('\x1b').next().unwrap_or("").to_string();
+        T.with(|t| t.borrow_mut().marks.push((unix_ms(), format!("message {text}"))));
+        return;
+    }
     if chunk.contains(&b',') {
+        T.with(|t| t.borrow_mut().marks.push((unix_ms(), "tick".into())));
         let now = Instant::now();
         T.with(|t| {
             let keys = &mut t.borrow_mut().keys;
@@ -115,6 +130,9 @@ pub fn dump() {
         }
         if let Some(s) = t.stages {
             out.push_str(&format!("# render stages since start: {s:?}\n"));
+        }
+        for (ms, what) in &t.marks {
+            out.push_str(&format!("# mark {ms} {what}\n"));
         }
         out.push_str("# key_to_arrive_ms arrive_to_draw_ms\n");
         for (k, a, d) in &t.keys {
