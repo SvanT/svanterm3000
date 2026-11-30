@@ -2,11 +2,11 @@
 // svanterm, native: Win32 window, CPU rendering (render.rs), libghostty-vt
 // terminal core (ghostty/), russh connection (ssh.rs).
 //
-//   svanterm.exe                   login shell on config.json's sshHost
-//   svanterm.exe --exec "<cmd>"    run a command instead of a login shell
+//   svanterm3000.exe                   login shell on config.json's sshHost
+//   svanterm3000.exe --exec "<cmd>"    run a command instead of a login shell
 //                                  (testing: never touches the user's tmux)
-//   svanterm.exe --title "<text>"  window title (testing: a unique title)
-//   svanterm.exe --startup-check   load config, fonts and libghostty-vt, then
+//   svanterm3000.exe --title "<text>"  window title (testing: a unique title)
+//   svanterm3000.exe --startup-check   load config, fonts and libghostty-vt, then
 //                                  exit 0 (build.ps1 runs it before installing)
 #[cfg(feature = "bench")]
 mod bench;
@@ -64,7 +64,7 @@ fn load_config() -> std::result::Result<Config, String> {
             return serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()));
         }
     }
-    Err("config.json not found next to svanterm.exe or in the working directory".into())
+    Err("config.json not found next to svanterm3000.exe or in the working directory".into())
 }
 
 struct App {
@@ -711,7 +711,7 @@ fn refresh_interval(monitor: HMONITOR) -> std::time::Duration {
 
 fn fatal(text: &str) -> ! {
     unsafe {
-        MessageBoxW(None, &HSTRING::from(text), w!("svanterm"), MB_ICONERROR);
+        MessageBoxW(None, &HSTRING::from(text), w!("svanterm3000"), MB_ICONERROR);
     }
     std::process::exit(1);
 }
@@ -852,7 +852,7 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let arg = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1).cloned());
     let exec = arg("--exec");
-    let title = HSTRING::from(arg("--title").unwrap_or_else(|| "svanterm".into()));
+    let title = HSTRING::from(arg("--title").unwrap_or_else(|| "svanterm3000".into()));
     if args.iter().any(|a| a == "--startup-check") {
         std::process::exit(startup_check());
     }
@@ -878,12 +878,22 @@ fn main() {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let hinst: HINSTANCE = GetModuleHandleW(None).unwrap().into();
-        RegisterClassW(&WNDCLASSW {
+        // The icon linked in by build.rs (resource 1), at the sizes Windows
+        // asks for: title bar and taskbar.
+        let icon = |metric_w, metric_h| {
+            LoadImageW(hinst, PCWSTR(1 as *const u16), IMAGE_ICON, GetSystemMetrics(metric_w), GetSystemMetrics(metric_h), LR_DEFAULTCOLOR)
+                .map(|h| HICON(h.0))
+                .unwrap_or_default()
+        };
+        RegisterClassExW(&WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
             lpfnWndProc: Some(wndproc),
             hInstance: hinst,
             lpszClassName: w!("svanterm"),
             hCursor: LoadCursorW(None, IDC_IBEAM).unwrap_or_default(),
             hbrBackground: HBRUSH(GetStockObject(BLACK_BRUSH).0),
+            hIcon: icon(SM_CXICON, SM_CYICON),
+            hIconSm: icon(SM_CXSMICON, SM_CYSMICON),
             ..Default::default()
         });
         // Connecting starts with the first window's Open, right below.

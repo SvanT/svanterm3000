@@ -4,6 +4,11 @@ version = "0.1.0"
 edition = "2024"
 description = "Native svanterm: Win32 + CPU rendering + libghostty-vt + russh"
 
+# The exe is svanterm3000.exe, the old app's name (its window title too).
+[[bin]]
+name = "svanterm3000"
+path = "src/main.rs"
+
 [dependencies]
 base64 = "0.22"
 hmac = "0.12"

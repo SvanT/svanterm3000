@@ -23,12 +23,12 @@ Run `build.cmd`. It:
    pinned SHA-256) into `vendor\` if it's missing;
 2. builds the release binary;
 3. stages it with `ghostty-vt.dll` and your `config.json`;
-4. runs `svanterm.exe --startup-check` (config, fonts, libghostty-vt; no
+4. runs `svanterm3000.exe --startup-check` (config, fonts, libghostty-vt; no
    window, no connection);
-5. only then installs it at `bin\release\svanterm.exe`.
+5. only then installs it at `bin\release\svanterm3000.exe`.
 
 That is the copy to use day to day (pin it to the taskbar). Experiments run
-from `target\` and never touch it. Close svanterm before building: a running
+from `target\` and never touch it. Close svanterm3000 before building: a running
 installed copy is never stopped, and the build refuses instead. The two
 previous builds are kept under `bin\previous-build-*`; older ones are
 removed.
@@ -41,7 +41,7 @@ matching, URL detection, box drawing geometry and the worker pool.
 For trying a build against the server without touching a real tmux session:
 
 ```
-target\release\svanterm.exe --exec "sh /tmp/some-test.sh" --title SVTEST-x
+target\release\svanterm3000.exe --exec "sh /tmp/some-test.sh" --title SVTEST-x
 ```
 
 `--exec` runs that command instead of a login shell, and `--title` gives the
@@ -54,8 +54,8 @@ two measuring modes; neither needs a connection:
 
 ```
 cargo build --release --features bench
-target\release\svanterm.exe --bench-render results.txt
-target\release\svanterm.exe --bench-present present.txt
+target\release\svanterm3000.exe --bench-render results.txt
+target\release\svanterm3000.exe --bench-present present.txt
 ```
 
 `--bench-render` opens a maximized window and times each stage of a frame

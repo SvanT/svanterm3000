@@ -1,7 +1,7 @@
 // Render pipeline benchmarks, in bench builds only:
 //   cargo build --release --features bench
-//   target\release\svanterm.exe --bench-render [results.txt]
-//   target\release\svanterm.exe --bench-present [results.txt]
+//   target\release\svanterm3000.exe --bench-render [results.txt]
+//   target\release\svanterm3000.exe --bench-present [results.txt]
 // Opens a maximized window (no SSH) and times each stage of a frame for a
 // few typical and worst-case screens: parsing the output, snapshotting the
 // terminal, reading cells and filling backgrounds, drawing text, and the

@@ -22,4 +22,71 @@ fn main() {
     let profile = std::env::var("PROFILE").unwrap();
     let profile_dir = out.ancestors().find(|p| p.file_name().is_some_and(|n| n == profile.as_str())).expect("profile dir").to_path_buf();
     std::fs::copy(&dll, profile_dir.join("ghostty-vt.dll")).expect("copy ghostty-vt.dll");
+
+    resources(&root, &out);
+}
+
+// The icon (the old app's assets/icon.ico, which its installer used) and a
+// version block, compiled with the Windows SDK's rc.exe and linked into the
+// exe: Explorer, shortcuts and the taskbar show it. Without rc.exe the build
+// goes on without them.
+fn resources(root: &std::path::Path, out: &std::path::Path) {
+    let icon = root.join("..").join("assets").join("icon.ico");
+    println!("cargo:rerun-if-changed={}", icon.display());
+    println!("cargo:rerun-if-env-changed=RC");
+    let Some(rc) = find_rc() else {
+        println!("cargo:warning=rc.exe (Windows SDK) not found: building without the icon");
+        return;
+    };
+    let version = std::env::var("CARGO_PKG_VERSION").unwrap();
+    let mut parts: Vec<u32> = version.split('.').map(|p| p.parse().unwrap_or(0)).collect();
+    parts.resize(4, 0);
+    let numeric = parts.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(",");
+    let script = format!(
+        r#"1 ICON "{icon}"
+1 VERSIONINFO
+FILEVERSION {numeric}
+PRODUCTVERSION {numeric}
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904b0"
+    BEGIN
+      VALUE "FileDescription", "svanterm3000"
+      VALUE "ProductName", "svanterm3000"
+      VALUE "FileVersion", "{version}"
+      VALUE "ProductVersion", "{version}"
+      VALUE "OriginalFilename", "svanterm3000.exe"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x409, 1200
+  END
+END
+"#,
+        icon = icon.display().to_string().replace('\\', "/"),
+    );
+    let rc_file = out.join("svanterm.rc");
+    let res_file = out.join("svanterm.res");
+    std::fs::write(&rc_file, script).expect("write svanterm.rc");
+    let status = std::process::Command::new(&rc)
+        .args(["/nologo", "/fo"])
+        .arg(&res_file)
+        .arg(&rc_file)
+        .status()
+        .expect("run rc.exe");
+    assert!(status.success(), "rc.exe failed on {}", rc_file.display());
+    println!("cargo:rustc-link-arg-bins={}", res_file.display());
+}
+
+// $RC, or the newest x64 rc.exe in the Windows 10/11 SDK.
+fn find_rc() -> Option<PathBuf> {
+    if let Ok(rc) = std::env::var("RC") {
+        return Some(PathBuf::from(rc));
+    }
+    let bin = PathBuf::from(r"C:\Program Files (x86)\Windows Kits\10\bin");
+    let mut versions: Vec<PathBuf> = std::fs::read_dir(&bin).ok()?.filter_map(|e| e.ok()).map(|e| e.path().join("x64").join("rc.exe")).filter(|p| p.exists()).collect();
+    versions.sort();
+    versions.pop()
 }

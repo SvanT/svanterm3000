@@ -10,10 +10,10 @@ $stage = Join-Path $binRoot ('stage-' + [Guid]::NewGuid().ToString('N'))
 $backup = Join-Path $binRoot ('previous-build-' + [Guid]::NewGuid().ToString('N'))
 
 function Assert-TerminalStopped {
-    $running = Get-Process svanterm -ErrorAction SilentlyContinue | Where-Object {
+    $running = Get-Process svanterm3000 -ErrorAction SilentlyContinue | Where-Object {
         $_.Path -and $_.Path.StartsWith($installed + '\', [StringComparison]::OrdinalIgnoreCase)
     }
-    if ($running) { throw 'Close svanterm (bin\release) before running build.cmd. No running svanterm will be stopped.' }
+    if ($running) { throw 'Close svanterm3000 (bin\release) before running build.cmd. No running copy will be stopped.' }
 }
 
 if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
@@ -32,11 +32,11 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 $built = Join-Path $root 'target\release'
 [IO.Directory]::CreateDirectory($stage) | Out-Null
-Copy-Item -LiteralPath (Join-Path $built 'svanterm.exe'), (Join-Path $built 'svanterm.pdb'), (Join-Path $built 'ghostty-vt.dll') -Destination $stage
+Copy-Item -LiteralPath (Join-Path $built 'svanterm3000.exe'), (Join-Path $built 'svanterm3000.pdb'), (Join-Path $built 'ghostty-vt.dll') -Destination $stage
 Copy-Item -LiteralPath $config -Destination (Join-Path $stage 'config.json')
 # Exercises the real dependencies (config, libghostty-vt, DirectWrite fonts)
 # before the installed svanterm is replaced. No window, no connection.
-$check = Start-Process -FilePath (Join-Path $stage 'svanterm.exe') -ArgumentList '--startup-check' -WindowStyle Hidden -PassThru
+$check = Start-Process -FilePath (Join-Path $stage 'svanterm3000.exe') -ArgumentList '--startup-check' -WindowStyle Hidden -PassThru
 if (-not $check.WaitForExit(30000)) {
     $check.Kill()
     throw 'Startup check timed out. Existing svanterm was not replaced.'
@@ -57,7 +57,7 @@ catch {
     }
     throw
 }
-Write-Host "Built and startup-checked: $(Join-Path $installed 'svanterm.exe')"
+Write-Host "Built and startup-checked: $(Join-Path $installed 'svanterm3000.exe')"
 if (Test-Path -LiteralPath $backup) { Write-Host "Previous output retained at: $backup" }
 
 # Keep the two newest retained builds; remove older ones and any staging
