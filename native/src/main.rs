@@ -18,6 +18,7 @@ mod known_hosts;
 mod links;
 mod pool;
 mod render;
+mod shape;
 mod ssh;
 
 use ghostty::bindings::*;
@@ -39,6 +40,8 @@ use windows::core::*;
 
 const WM_APP_OUTPUT: u32 = WM_APP + 1;
 const WM_APP_NEW_WINDOW: u32 = WM_APP + 2;
+// Not in the windows crate's WindowsAndMessaging module.
+const WM_MOUSELEAVE: u32 = 0x02A3;
 // Fires if a program holds the screen (synchronized output) for too long.
 const HOLD_TIMER: usize = 1;
 const HOLD_TIMEOUT_MS: u32 = 1000;
@@ -166,6 +169,20 @@ impl App {
             self.monitor = monitor.0 as isize;
             self.frame = refresh_interval(monitor);
         }
+        self.refresh_fonts();
+    }
+
+    // The monitor's ClearType settings or the system's text settings may
+    // have changed: rebuild the fonts, and repaint if text would look
+    // different. Cheap when nothing changed (no glyphs are made).
+    fn refresh_fonts(&mut self) {
+        let monitor = HMONITOR(self.monitor as *mut _);
+        let Ok(fonts) = font::Fonts::new(unsafe { GetDpiForWindow(self.hwnd) }, Some(monitor)) else { return };
+        if !fonts.same_rendering(&self.fonts) {
+            self.fonts = fonts;
+            self.renderer.fonts_changed();
+            self.draw(true);
+        }
     }
 
     fn on_output(&mut self) {
@@ -211,8 +228,10 @@ impl App {
     // Moved to a monitor with a different DPI: new font sizes; the resize
     // that follows recomputes columns and rows.
     fn on_dpi(&mut self, dpi: u32) {
-        if let Ok(fonts) = font::Fonts::new(dpi) {
+        let monitor = unsafe { MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST) };
+        if let Ok(fonts) = font::Fonts::new(dpi, Some(monitor)) {
             self.fonts = fonts;
+            self.renderer.fonts_changed();
             self.cols = 0; // force the resize below to apply
             let (w, h) = (self.renderer.w, self.renderer.h);
             self.on_size(w, h);
@@ -393,7 +412,28 @@ impl App {
         }
     }
 
+    // Underline the link under the mouse, as xterm.js does, when a click
+    // would open it (not while a program has the mouse, not mid-drag).
+    fn update_hover(&mut self, x: i32, y: i32) {
+        let hover = if self.buttons == 0 && !self.term.mouse_tracking() && x >= 0 && y >= 0 {
+            let (col, row) = self.cell_at(x, y);
+            self.term.link_span(col, row, self.cols).map(|(_, a, b)| (row, a, b))
+        } else {
+            None
+        };
+        if hover != self.renderer.hover {
+            self.renderer.hover = hover;
+            self.draw(false);
+        }
+        if hover.is_some() {
+            // Hear about the mouse leaving, to drop the underline.
+            let mut tme = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: self.hwnd, dwHoverTime: 0 };
+            let _ = unsafe { TrackMouseEvent(&mut tme) };
+        }
+    }
+
     fn on_move(&mut self, x: i32, y: i32) {
+        self.update_hover(x, y);
         if self.reporting && self.term.mouse_tracking() {
             let held = [GhosttyMouseButton_GHOSTTY_MOUSE_BUTTON_LEFT, GhosttyMouseButton_GHOSTTY_MOUSE_BUTTON_MIDDLE, GhosttyMouseButton_GHOSTTY_MOUSE_BUTTON_RIGHT]
                 .into_iter()
@@ -473,6 +513,11 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             with_app(&mut |app| app.last_input = Instant::now());
         }
         match msg {
+            // Font smoothing or ClearType changed in Windows' settings.
+            WM_SETTINGCHANGE => {
+                with_app(&mut |app| app.refresh_fonts());
+                DefWindowProcW(hwnd, msg, wp, lp)
+            }
             WM_MOVE | WM_DISPLAYCHANGE => {
                 with_app(&mut |app| {
                     if msg == WM_DISPLAYCHANGE {
@@ -528,6 +573,16 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 };
                 with_app(&mut |app| app.on_button(bit, down, x, y));
                 LRESULT(0)
+            }
+            WM_MOUSELEAVE => {
+                with_app(&mut |app| app.update_hover(-1, -1));
+                LRESULT(0)
+            }
+            WM_SETCURSOR if (lp.0 & 0xffff) as u32 == HTCLIENT => {
+                let mut on_link = false;
+                with_app(&mut |app| on_link = app.renderer.hover.is_some());
+                SetCursor(LoadCursorW(None, if on_link { IDC_HAND } else { IDC_IBEAM }).unwrap_or_default());
+                LRESULT(1)
             }
             WM_MOUSEMOVE => {
                 let (x, y) = (lp.0 as i16 as i32, (lp.0 >> 16) as i16 as i32);
@@ -677,7 +732,7 @@ fn open_window() -> bool {
             return false;
         };
         let _ = ShowWindow(hwnd, SW_MAXIMIZE);
-        let Ok(fonts) = font::Fonts::new(GetDpiForWindow(hwnd)) else {
+        let Ok(fonts) = font::Fonts::new(GetDpiForWindow(hwnd), Some(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST))) else {
             let _ = DestroyWindow(hwnd);
             return false;
         };
@@ -772,7 +827,7 @@ fn startup_check() -> i32 {
     if load_config().is_err() {
         return 2;
     }
-    if font::Fonts::new(96).is_err() {
+    if font::Fonts::new(96, None).is_err() {
         return 3;
     }
     let ok = std::panic::catch_unwind(|| {
@@ -804,6 +859,11 @@ fn main() {
     #[cfg(feature = "bench")]
     if args.iter().any(|a| a == "--bench-render") {
         bench::run(&arg("--bench-render").unwrap_or_else(|| "bench.txt".into()));
+        return;
+    }
+    #[cfg(feature = "bench")]
+    if args.iter().any(|a| a == "--bench-fonts") {
+        bench::fonts(&arg("--bench-fonts").unwrap_or_else(|| "fonts.txt".into()));
         return;
     }
     #[cfg(feature = "bench")]

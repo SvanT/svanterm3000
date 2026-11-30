@@ -22,6 +22,9 @@ pub struct Renderer {
     pub h: i32,
     prev_cursor: Option<(u16, u16)>,
     pub focused: bool,
+    /// The link under the mouse (row, first and last column), underlined.
+    pub hover: Option<(u16, u16, u16)>,
+    prev_hover: Option<(u16, u16, u16)>,
     // The rows of the frame being drawn (kept for their allocations).
     frame: Vec<RowData>,
     // The fingerprint of what each row of the window shows, if known.
@@ -82,6 +85,9 @@ macro_rules! add {
 struct CellDraw {
     // Looked up just before drawing (null: nothing to draw).
     glyph: *const Glyph,
+    // The whole grapheme when it's more than one character and a variation
+    // selector (combining marks, emoji sequences): shaped as one.
+    cluster: Option<Box<[u32]>>,
     px: i32,
     span: i32,
     fg: Rgb,
@@ -117,6 +123,8 @@ impl Renderer {
                 h: 0,
                 prev_cursor: None,
                 focused: true,
+                hover: None,
+                prev_hover: None,
                 frame: Vec::new(),
                 on_screen: Vec::new(),
                 at: HashMap::new(),
@@ -129,6 +137,13 @@ impl Renderer {
                 stats: Stats::default(),
             }
         }
+    }
+
+    /// New fonts or ClearType settings: the blend tables and everything on
+    /// screen are stale.
+    pub fn fonts_changed(&mut self) {
+        self.luts.clear();
+        self.on_screen.clear();
     }
 
     pub fn resize(&mut self, w: i32, h: i32) {
@@ -167,7 +182,7 @@ impl Renderer {
             rs.get(GhosttyRenderStateData_GHOSTTY_RENDER_STATE_DATA_CURSOR, &mut cursor);
             let cur = (cursor.visible && cursor.viewport_has_value).then_some((cursor.viewport_x, cursor.viewport_y));
             let full = full || dirty == GhosttyRenderStateDirty_GHOSTTY_RENDER_STATE_DIRTY_FULL;
-            if !full && dirty == GhosttyRenderStateDirty_GHOSTTY_RENDER_STATE_DIRTY_FALSE && cur == self.prev_cursor {
+            if !full && dirty == GhosttyRenderStateDirty_GHOSTTY_RENDER_STATE_DIRTY_FALSE && cur == self.prev_cursor && self.hover == self.prev_hover {
                 return;
             }
             if full {
@@ -212,7 +227,8 @@ impl Renderer {
                 let mut row_dirty = false;
                 ghostty_render_state_row_get(rs.rows, GhosttyRenderStateRowData_GHOSTTY_RENDER_STATE_ROW_DATA_DIRTY, &mut row_dirty as *mut bool as *mut c_void);
                 let cursor_row = cur.map(|c| c.1) == Some(y) || self.prev_cursor.map(|c| c.1) == Some(y);
-                if !(full || row_dirty || cursor_row) {
+                let hover_row = self.hover.map(|h| h.0) == Some(y) || self.prev_hover.map(|h| h.0) == Some(y);
+                if !(full || row_dirty || cursor_row || hover_row) {
                     y += 1;
                     continue;
                 }
@@ -283,22 +299,26 @@ impl Renderer {
                     let mut len: u32 = 0;
                     ghostty_render_state_row_cells_get(rs.cells, GhosttyRenderStateRowCellsData_GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_LEN, &mut len as *mut _ as *mut c_void);
                     let mut cp = None;
+                    let mut cluster = None;
                     let mut emoji = false;
                     if len > 0 && flags & (1 << 5) == 0 {
                         let mut cps = [0u32; 16];
                         let mut buf = GhosttyCodepointBuffer { ptr: cps.as_mut_ptr(), cap: cps.len(), len: 0 };
                         ghostty_render_state_row_cells_get(rs.cells, GhosttyRenderStateRowCellsData_GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_BUF, &mut buf as *mut _ as *mut c_void);
-                        // First codepoint only for now; combining marks come with shaping.
                         let n = (buf.len as usize).min(cps.len());
                         emoji = crate::font::emoji_presentation(cps[0]) || cps[1..n].contains(&0xFE0F);
                         cp = Some(cps[0]);
+                        if cps[1..n].iter().any(|&c| c != 0xFE0E && c != 0xFE0F) {
+                            cluster = Some(Box::<[u32]>::from(&cps[..n]));
+                        }
                         shade |= crate::boxdraw::is_shade(cps[0]);
                     }
-                    let underline = (style.flags >> 8) & 7 != 0;
+                    let hovered = self.hover.is_some_and(|(r, a, b)| r == y && x >= a && x <= b);
+                    let underline = (style.flags >> 8) & 7 != 0 || hovered;
                     let strike = flags & (1 << 6) != 0;
                     let hollow_cursor = is_cursor && !self.focused;
                     if cp.is_some() || underline || strike || hollow_cursor {
-                        rd.cells.push(CellDraw { glyph: std::ptr::null(), px, span, fg, cp, bold, emoji, underline, strike, hollow_cursor });
+                        rd.cells.push(CellDraw { glyph: std::ptr::null(), cluster, px, span, fg, cp, bold, emoji, underline, strike, hollow_cursor });
                     }
                     x += span as u16;
                 }
@@ -402,7 +422,11 @@ impl Renderer {
                 let py = yi as i32 * ch;
                 for d in rd.cells.iter_mut() {
                     let variant = (d.px & 1 | (py & 1) << 1) as u8;
-                    d.glyph = d.cp.and_then(|cp| fonts.glyph(cp, d.bold, d.emoji, d.span as u8, variant)).map_or(std::ptr::null(), |g| g as *const Glyph);
+                    let g = match &d.cluster {
+                        Some(c) => fonts.cluster(c, d.bold, d.emoji, d.span as u8),
+                        None => d.cp.and_then(|cp| fonts.glyph(cp, d.bold, d.emoji, d.span as u8, variant)),
+                    };
+                    d.glyph = g.map_or(std::ptr::null(), |g| g as *const Glyph);
                     if let Some(g) = d.glyph.as_ref() {
                         for l in g.layers.iter().filter(|l| !l.linear) {
                             let color = l.color.unwrap_or(d.fg.0);
@@ -446,6 +470,7 @@ impl Renderer {
             }
             ghostty_render_state_clean(rs.raw);
             self.prev_cursor = cur;
+            self.prev_hover = self.hover;
             self.frame = frame;
             add!(self.text, t_text);
         }
@@ -481,6 +506,9 @@ fn fingerprint(rd: &RowData, phase: Option<i32>) -> u64 {
         let flags = d.span as u64 | (d.bold as u64) << 2 | (d.emoji as u64) << 3 | (d.underline as u64) << 4 | (d.strike as u64) << 5 | (d.hollow_cursor as u64) << 6;
         h = mix(h, (d.px as u64) << 40 | flags << 32 | d.fg.0 as u64);
         h = mix(h, d.cp.map_or(u64::MAX, |c| c as u64));
+        for &c in d.cluster.iter().flatten() {
+            h = mix(h, c as u64);
+        }
     }
     h
 }

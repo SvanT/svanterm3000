@@ -145,7 +145,7 @@ pub fn run(out: &str) {
         let hwnd = CreateWindowExW(WINDOW_EX_STYLE(0), w!("svbench"), w!("SVTEST-bench"), WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, 1200, 800, None, None, hinst, None).unwrap();
         let _ = ShowWindow(hwnd, SW_MAXIMIZE);
         pump();
-        let mut fonts = font::Fonts::new(GetDpiForWindow(hwnd)).unwrap();
+        let mut fonts = font::Fonts::new(GetDpiForWindow(hwnd), None).unwrap();
         let mut rc = RECT::default();
         let _ = GetClientRect(hwnd, &mut rc);
         let (cols, rows) = ((rc.right / fonts.cell_w) as u16, (rc.bottom / fonts.cell_h) as u16);
@@ -350,6 +350,54 @@ pub fn present(out: &str) {
         });
         ReleaseDC(hwnd, dc);
         let _ = DestroyWindow(hwnd);
+        let _ = std::fs::write(out, report);
+    }
+}
+
+// Per-monitor text settings and the cost of building fonts:
+// --bench-fonts [results.txt]
+pub fn fonts(out: &str) {
+    use windows::Win32::Graphics::DirectWrite::*;
+    use windows::Win32::Graphics::Gdi::*;
+    use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let mut monitors: Vec<HMONITOR> = Vec::new();
+        unsafe extern "system" fn each(m: HMONITOR, _: HDC, _: *mut RECT, data: LPARAM) -> BOOL {
+            unsafe { (*(data.0 as *mut Vec<HMONITOR>)).push(m) };
+            BOOL(1)
+        }
+        let _ = EnumDisplayMonitors(None, None, Some(each), LPARAM(&mut monitors as *mut _ as isize));
+        let factory: IDWriteFactory2 = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).unwrap();
+        let mut report = String::new();
+        for m in &monitors {
+            let mut info = MONITORINFOEXW::default();
+            info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+            let _ = GetMonitorInfoW(*m, &mut info.monitorInfo as *mut MONITORINFO);
+            let (mut dx, mut dy) = (0, 0);
+            let _ = GetDpiForMonitor(*m, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
+            let p = factory.CreateMonitorRenderingParams(*m).unwrap();
+            let r = info.monitorInfo.rcMonitor;
+            let _ = writeln!(
+                report,
+                "{} {}x{} dpi {}: gamma {:.2}, contrast {:.2}, cleartype level {:.2}, geometry {}",
+                String::from_utf16_lossy(&info.szDevice).trim_end_matches('\0'),
+                r.right - r.left,
+                r.bottom - r.top,
+                dx,
+                p.GetGamma(),
+                p.GetEnhancedContrast(),
+                p.GetClearTypeLevel(),
+                p.GetPixelGeometry().0
+            );
+        }
+        let mut v: Vec<Duration> = Vec::new();
+        for _ in 0..30 {
+            let t = Instant::now();
+            let _ = font::Fonts::new(144, monitors.first().copied()).unwrap();
+            v.push(t.elapsed());
+        }
+        let _ = writeln!(report, "Fonts::new: p50 {} us, p90 {} us", pct(&mut v, 50), pct(&mut v, 90));
         let _ = std::fs::write(out, report);
     }
 }

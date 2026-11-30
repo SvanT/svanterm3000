@@ -193,6 +193,11 @@ impl Terminal {
     /// The link at a cell: its OSC 8 hyperlink, or a URL in the row's text
     /// (like xterm.js's WebLinksAddon).
     pub fn link_at(&self, col: u16, row: u16, cols: u16) -> Option<String> {
+        self.link_span(col, row, cols).map(|l| l.0)
+    }
+
+    // The OSC 8 hyperlink at a cell, if any.
+    fn hyperlink(&self, col: u16, row: u16) -> Option<String> {
         unsafe {
             let r = self.grid_ref(col, row)?;
             let mut len = 0usize;
@@ -202,6 +207,24 @@ impl Terminal {
                     return Some(String::from_utf8_lossy(&buf[..len]).into_owned());
                 }
             }
+            None
+        }
+    }
+
+    /// The link at a cell (an OSC 8 hyperlink, or a URL in the text) and the
+    /// columns it covers on that row, inclusive.
+    pub fn link_span(&self, col: u16, row: u16, cols: u16) -> Option<(String, u16, u16)> {
+        if let Some(uri) = self.hyperlink(col, row) {
+            let (mut a, mut b) = (col, col);
+            while a > 0 && self.hyperlink(a - 1, row).as_ref() == Some(&uri) {
+                a -= 1;
+            }
+            while b + 1 < cols && self.hyperlink(b + 1, row).as_ref() == Some(&uri) {
+                b += 1;
+            }
+            return Some((uri, a, b));
+        }
+        unsafe {
             let mut cells = Vec::with_capacity(cols as usize);
             for x in 0..cols {
                 let Some(r) = self.grid_ref(x, row) else { cells.push(Some(' ')); continue };
@@ -218,7 +241,7 @@ impl Terminal {
                 ghostty_grid_ref_graphemes(&r, cp.as_mut_ptr(), cp.len(), &mut n);
                 cells.push(Some(if n == 0 { ' ' } else { char::from_u32(cp[0]).unwrap_or(' ') }));
             }
-            crate::links::url_at(&cells, col as usize).map(|u| u.0)
+            crate::links::url_at(&cells, col as usize).map(|(url, a, b)| (url, a as u16, b as u16))
         }
     }
 

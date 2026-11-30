@@ -49,7 +49,7 @@ pub struct Layer {
 
 /// How DirectWrite itself blends text (and so Notepad, Windows Terminal and
 /// Chromium, which the old app used): from the system's ClearType settings.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub struct BlendParams {
     ratios: [f32; 4],
     cleartype_contrast: f32,
@@ -157,6 +157,11 @@ pub struct Fonts {
     // Boxed so a glyph never moves: the renderer keeps pointers to them
     // while drawing rows on several threads.
     cache: HashMap<u64, Option<Box<Glyph>>, BuildHasherDefault<IdHasher>>,
+    // Graphemes of several codepoints, shaped (made on first use).
+    clusters: HashMap<(Box<[u32]>, bool, u8), Option<Box<Glyph>>>,
+    collection: IDWriteFontCollection,
+    family_name: &'static str,
+    shaper: Option<crate::shape::Shaper>,
 }
 
 // The glyph cache's keys are already unique u64s (codepoint and flags), so
@@ -182,7 +187,10 @@ unsafe fn face(family: &IDWriteFontFamily, weight: i32) -> Result<IDWriteFontFac
 }
 
 impl Fonts {
-    pub fn new(dpi: u32) -> Result<Fonts> {
+    /// Fonts at `dpi`, rendered with the ClearType settings of `monitor`
+    /// (the "Adjust ClearType text" tuner keeps them per display), or the
+    /// system's defaults.
+    pub fn new(dpi: u32, monitor: Option<windows::Win32::Graphics::Gdi::HMONITOR>) -> Result<Fonts> {
         unsafe {
             let factory: IDWriteFactory2 = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
             let mut coll = None;
@@ -193,11 +201,11 @@ impl Fonts {
                 let (mut index, mut exists) = (0u32, Default::default());
                 coll.FindFamilyName(&HSTRING::from(name), &mut index, &mut exists)?;
                 if exists.as_bool() {
-                    family = Some(coll.GetFontFamily(index)?);
+                    family = Some((coll.GetFontFamily(index)?, name));
                     break;
                 }
             }
-            let family = family.ok_or_else(|| Error::new(HRESULT(-1), "no monospace font found"))?;
+            let (family, family_name) = family.ok_or_else(|| Error::new(HRESULT(-1), "no monospace font found"))?;
             let regular = face(&family, 400)?;
             let bold = face(&family, 700)?;
             let mut fallbacks = Vec::new();
@@ -224,7 +232,10 @@ impl Fonts {
             // The system's text settings ("Adjust ClearType text"), as
             // Chromium reads them: ClearType only when font smoothing is
             // ClearType and the panel has RGB or BGR subpixels.
-            let params = factory.CreateRenderingParams()?;
+            let params = match monitor {
+                Some(m) => factory.CreateMonitorRenderingParams(m)?,
+                None => factory.CreateRenderingParams()?,
+            };
             let grayscale_contrast = params.cast::<IDWriteRenderingParams1>().map_or(1.0, |p| p.GetGrayscaleEnhancedContrast());
             let blend = BlendParams { ratios: gamma_ratios(params.GetGamma()), cleartype_contrast: params.GetEnhancedContrast(), grayscale_contrast };
             let mut smoothing = 0u32;
@@ -232,7 +243,23 @@ impl Fonts {
             let geometry = params.GetPixelGeometry();
             let cleartype = (smoothing == FE_FONTSMOOTHINGCLEARTYPE && params.GetClearTypeLevel() > 0.0 && geometry != DWRITE_PIXEL_GEOMETRY_FLAT)
                 .then_some(geometry == DWRITE_PIXEL_GEOMETRY_BGR);
-            Ok(Fonts { factory, regular, bold, fallbacks, em, cleartype, blend, cell_w, cell_h, baseline, cache: HashMap::default() })
+            Ok(Fonts {
+                factory,
+                regular,
+                bold,
+                fallbacks,
+                em,
+                cleartype,
+                blend,
+                cell_w,
+                cell_h,
+                baseline,
+                cache: HashMap::default(),
+                clusters: HashMap::new(),
+                collection: coll,
+                family_name,
+                shaper: None,
+            })
         }
     }
 
@@ -275,6 +302,47 @@ impl Fonts {
         self.cache.get(&key).unwrap().as_deref()
     }
 
+    /// Whether `other` draws text the same: same size, same ClearType
+    /// settings.
+    pub fn same_rendering(&self, other: &Fonts) -> bool {
+        self.em == other.em && self.cleartype == other.cleartype && self.blend == other.blend
+    }
+
+    /// A grapheme of several codepoints (a letter and combining marks, an
+    /// emoji ZWJ sequence or skin tone, a flag), shaped as one: see shape.rs.
+    pub fn cluster(&mut self, cps: &[u32], bold: bool, emoji: bool, span: u8) -> Option<&Glyph> {
+        let key = (Box::<[u32]>::from(cps), bold, span);
+        if !self.clusters.contains_key(&key) {
+            let mut g = unsafe { self.shaped(cps, bold, 1.0).ok().flatten() };
+            // An emoji wider than its cells is shrunk to fit, as single
+            // emoji are; text overflows, as in xterm.js.
+            if let Some(width) = g.as_ref().filter(|_| emoji).map(|g| g.width()) {
+                let room = (self.cell_w * span as i32) as f32;
+                if width as f32 > room * 1.05 {
+                    g = unsafe { self.shaped(cps, bold, room / width as f32).ok().flatten() };
+                }
+            }
+            self.clusters.insert(key.clone(), g.map(Box::new));
+        }
+        self.clusters.get(&key).unwrap().as_deref()
+    }
+
+    unsafe fn shaped(&mut self, cps: &[u32], bold: bool, scale: f32) -> Result<Option<Glyph>> {
+        if self.shaper.is_none() {
+            self.shaper = Some(crate::shape::Shaper::new(&self.factory, &self.collection, self.family_name)?);
+        }
+        let segments = self.shaper.as_ref().unwrap().shape(cps, bold, self.em * scale)?;
+        // Each font's segment after the one before.
+        let (mut layers, mut x) = (Vec::new(), 0.0f32);
+        for s in &segments {
+            if let Some(g) = unsafe { self.run_layers(&s.face, &s.indices, &s.advances, Some(&s.offsets), self.em * scale * s.scale, x)? } {
+                layers.extend(g.layers);
+            }
+            x += s.advances.iter().sum::<f32>();
+        }
+        Ok((!layers.is_empty()).then_some(Glyph { layers }))
+    }
+
     // The first font in the chain that has the character.
     unsafe fn face_for(&mut self, cp: u32, bold: bool, emoji: bool) -> Result<(IDWriteFontFace, u16)> {
         unsafe {
@@ -310,21 +378,27 @@ impl Fonts {
     unsafe fn rasterize(&mut self, cp: u32, bold: bool, emoji: bool, scale: f32) -> Result<Option<Glyph>> {
         unsafe {
             let (face, glyph) = self.face_for(cp, bold, emoji)?;
-            let idx = [glyph];
-            let advance = [0f32];
+            self.run_layers(&face, &[glyph], &[0.0], None, self.em * scale, 0.0)
+        }
+    }
+
+    // A glyph run starting at the cell's origin, as layers: one coverage
+    // mask, or one per color layer for a color (COLR) glyph.
+    unsafe fn run_layers(&self, face: &IDWriteFontFace, indices: &[u16], advances: &[f32], offsets: Option<&[DWRITE_GLYPH_OFFSET]>, em: f32, x: f32) -> Result<Option<Glyph>> {
+        unsafe {
             let run = DWRITE_GLYPH_RUN {
                 fontFace: ManuallyDrop::new(Some(face.clone())),
-                fontEmSize: self.em * scale,
-                glyphCount: 1,
-                glyphIndices: idx.as_ptr(),
-                glyphAdvances: advance.as_ptr(),
-                glyphOffsets: std::ptr::null(),
+                fontEmSize: em,
+                glyphCount: indices.len() as u32,
+                glyphIndices: indices.as_ptr(),
+                glyphAdvances: advances.as_ptr(),
+                glyphOffsets: offsets.map_or(std::ptr::null(), |o| o.as_ptr()),
                 isSideways: false.into(),
                 bidiLevel: 0,
             };
             let mut layers = Vec::new();
             // Color fonts (COLR): one run per colored layer.
-            if let Ok(color_runs) = self.factory.TranslateColorGlyphRun(0.0, self.baseline, &run, None, DWRITE_MEASURING_MODE_NATURAL, None, 0) {
+            if let Ok(color_runs) = self.factory.TranslateColorGlyphRun(x, self.baseline, &run, None, DWRITE_MEASURING_MODE_NATURAL, None, 0) {
                 while color_runs.MoveNext().is_ok_and(|more| more.as_bool()) {
                     let Ok(cr) = color_runs.GetCurrentRun() else { break };
                     let cr = &*cr;
@@ -340,7 +414,7 @@ impl Fonts {
                 }
             }
             if layers.is_empty() {
-                if let Some(layer) = self.layer(&run, 0.0, self.baseline, self.cleartype)? {
+                if let Some(layer) = self.layer(&run, x, self.baseline, self.cleartype)? {
                     layers.push(layer);
                 }
             }
