@@ -4,12 +4,12 @@
 # stopped by their own process only. Server-side, only the throwaway tmux
 # servers svbench-* are ever started or killed.
 $ErrorActionPreference = 'Stop'
-$Native = Split-Path (Split-Path $PSScriptRoot)
+$Root = Split-Path (Split-Path $PSScriptRoot)
 
-# The ssh host from config.json (the repo root's, or native\'s), as build.ps1 finds it.
+# The ssh host from the repo root's config.json, the one build.ps1 installs.
 function Get-SshHost {
-    $config = @((Join-Path $Native '..\config.json'), (Join-Path $Native 'config.json')) | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
-    if (-not $config) { throw 'No config.json at the repo root or in native\.' }
+    $config = Join-Path $Root 'config.json'
+    if (-not (Test-Path -LiteralPath $config)) { throw 'No config.json at the repo root.' }
     (Get-Content -LiteralPath $config -Raw | ConvertFrom-Json).sshHost
 }
 

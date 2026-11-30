@@ -48,4 +48,4 @@ objects idle, after ~5 s of dense full-screen redraws, and during a pane
 flood. It doesn't type, so the machine can be in use. `regions.ps1` breaks
 a running process's memory down by region type and the files behind it.
 
-For the renderer's own timings, see `--bench-render` in `native\README.md`.
+For the renderer's own timings, see `--bench-render` in the main README.

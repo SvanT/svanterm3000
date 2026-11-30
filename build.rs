@@ -9,7 +9,7 @@ fn main() {
     let dll = vt.join("bin").join("ghostty-vt.dll");
     if !dll.exists() {
         panic!(
-            "libghostty-vt is missing: run `pwsh native/scripts/fetch-ghostty-vt.ps1` first (expected {})",
+            "libghostty-vt is missing: run `pwsh scripts/fetch-ghostty-vt.ps1` first (expected {})",
             dll.display()
         );
     }
@@ -26,12 +26,12 @@ fn main() {
     resources(&root, &out);
 }
 
-// The icon (the old app's assets/icon.ico, which its installer used) and a
-// version block, compiled with the Windows SDK's rc.exe and linked into the
-// exe: Explorer, shortcuts and the taskbar show it. Without rc.exe the build
-// goes on without them.
+// The icon (assets/icon.ico, drawn from assets/icon.svg; the old Electron
+// app's) and a version block, compiled with the Windows SDK's rc.exe and
+// linked into the exe: Explorer, shortcuts and the taskbar show it. Without
+// rc.exe the build goes on without them.
 fn resources(root: &std::path::Path, out: &std::path::Path) {
-    let icon = root.join("..").join("assets").join("icon.ico");
+    let icon = root.join("assets").join("icon.ico");
     println!("cargo:rerun-if-changed={}", icon.display());
     println!("cargo:rerun-if-env-changed=RC");
     let Some(rc) = find_rc() else {

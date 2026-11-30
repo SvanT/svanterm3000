@@ -19,10 +19,9 @@ function Assert-TerminalStopped {
 if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
     throw 'Rust is not installed: run "winget install Rustlang.Rustup", then open a new terminal.'
 }
-# The same config.json the Electron app reads, at the repo root; or one in
-# native\ for a different setup.
-$config = @((Join-Path $root '..\config.json'), (Join-Path $root 'config.json')) | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
-if (-not $config) { throw 'No config.json at the repo root or in native\ (it needs at least {"sshHost": "user@host"}).' }
+# config.json at the repo root, copied next to the installed exe.
+$config = Join-Path $root 'config.json'
+if (-not (Test-Path -LiteralPath $config)) { throw 'No config.json at the repo root (it needs at least {"sshHost": "user@host"}).' }
 
 Assert-TerminalStopped
 & (Join-Path $root 'scripts\fetch-ghostty-vt.ps1')
