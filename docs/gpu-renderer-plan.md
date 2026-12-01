@@ -163,6 +163,27 @@ Done 2026-12-01 except one device for all windows (deferred: memory only):
 
 ### 4. Correctness
 
+Done 2026-12-01. `--bench-features` (bench builds) draws 13 screens (color
+emoji, ZWJ sequences, skin tones, flags and combining marks; wide CJK
+including at the last column; box drawing, shades and braille across a
+scroll that changes their row parity; bold, italic, dim, single, double and
+curly underline, colored underline, strikethrough, inverse, hidden, 256 and
+truecolor, erased-cell backgrounds; wide symbols and powerline glyphs; 1500
+truecolor foregrounds, past the blend tables; block, underline, bar, hidden
+and unfocused cursors; selection; link hover) in full and after two
+incremental changes each, comparing the frame the window got with a full
+CPU redraw, with the system's text rendering and forced grayscale,
+ClearType RGB and ClearType BGR: 0 pixels differ in all 156 comparisons on
+D3D12, D3D11, WARP and GDI. (A focus change draws everything again, as the
+app does.) Fixed behaviours from `git log` on the GPU path: the echo drawn
+at once and one draw per refresh (typing and flood runs), synchronized
+updates held (flood runs), shaped graphemes, emoji widths, box drawing,
+ClearType, wide-symbol overflow, erased backgrounds, link hover, selection
+and focus (the screens above), several windows on one connection (two GPU
+windows: both draw, ~90% of presents direct, D3D12 371 MB / D3D11 246 MB
+private for the pair), and whole frames (tear.ps1: 0 torn in 48 switches on
+D3D12, D3D11 and GDI). Untested: DPI changes (both screens share a scale).
+
 - Extend `--bench-render` with screens that check every feature against the
   CPU renderer, pixel for pixel, on the presented frame: color emoji and
   ZWJ sequences, box drawing and shades, wide CJK, bold, underline and

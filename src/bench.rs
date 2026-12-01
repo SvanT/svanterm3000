@@ -475,3 +475,184 @@ pub fn widths(out: &str) {
     }
     let _ = std::fs::write(out, report);
 }
+
+// --bench-features [results.txt]: every feature drawn by the GPU renderer
+// (SVRENDERER) and by the CPU renderer, pixel for pixel. Each screen is
+// drawn in full, then changed twice and drawn incrementally (the swap chain
+// alternates two buffers, so a partial-redraw bug can show on either); after
+// each, the frame the window really got is compared with a full redraw by
+// the CPU renderer. Everything runs with the system's text rendering, then
+// forced grayscale, ClearType RGB and ClearType BGR.
+struct Feature {
+    name: &'static str,
+    setup: String,
+    changes: [String; 2],
+    // Renderer state before the full draw and before each change: hover
+    // (row, first, last column), focused, selection (x0, y0, x1, y1).
+    state: [(Option<(u16, u16, u16)>, bool, Option<(u16, u16, u16, u16)>); 3],
+}
+
+fn features(cols: usize) -> Vec<Feature> {
+    let plain = (None, true, None);
+    let same = [plain, plain, plain];
+    let rows = |lines: &[&str]| -> String { lines.iter().enumerate().map(|(i, l)| format!("\x1b[{};1H{l}", i + 2)).collect() };
+    let mut many_colors = String::new();
+    for i in 0..1500u32 {
+        let _ = write!(many_colors, "\x1b[38;2;{};{};{}m#", (i * 37) % 256, (i * 91) % 256, (i * 13) % 256);
+        if i % 100 == 99 {
+            many_colors.push_str("\r\n");
+        }
+    }
+    let shade_block: String = (0..6).map(|y| format!("\x1b[{};1H{}", y + 2, "░▒▓█▀▄▌▐ ⣿⡇⠿ ─│┼═║╬╭╮╯╰ ".repeat(3))).collect();
+    vec![
+        Feature {
+            name: "emoji and clusters",
+            setup: rows(&["smile 😀 thumbs 👍🏽 family 👨‍👩‍👧 flag 🇸🇪 heart ❤️ check ✅ party 🎉 end", "e\u{301}\u{302} a\u{308} n\u{303} combining marks", "🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉"]),
+            changes: ["\x1b[2;7H😎".into(), "\x1b[4;1H🚀🚀🚀\x1b[K".into()],
+            state: same,
+        },
+        Feature {
+            name: "wide CJK",
+            setup: format!("{}\x1b[5;{}H漢字", rows(&["漢字テスト 한국어 中文字符 ｆｕｌｌｗｉｄｔｈ abc", "かなカナ混じりの行です 1234"]), cols - 1),
+            changes: ["\x1b[2;3H\x1b[@字".into(), "\x1b[3;1H\x1b[2K行行行行".into()],
+            state: same,
+        },
+        Feature {
+            name: "box drawing and shades",
+            setup: format!("\x1b[1;8r{shade_block}\x1b[8;1H"),
+            // A line feed in the scroll region moves the shades to rows of
+            // the other parity (their pattern follows the screen).
+            changes: ["\n".into(), "\n\x1b[r".into()],
+            state: same,
+        },
+        Feature {
+            name: "styles and colors",
+            setup: rows(&[
+                "\x1b[1mbold\x1b[0m \x1b[3mitalic\x1b[0m \x1b[2mdim\x1b[0m \x1b[4munder\x1b[0m \x1b[4:2mdouble\x1b[0m \x1b[4:3mcurly\x1b[0m \x1b[9mstrike\x1b[0m \x1b[7minverse\x1b[0m \x1b[8mhidden\x1b[0m",
+                "\x1b[38;5;208m256 orange\x1b[0m \x1b[38;2;10;200;120mtruecolor\x1b[0m \x1b[48;2;60;0;90m on purple \x1b[0m \x1b[58;2;255;0;0m\x1b[4mred underline\x1b[0m",
+                "\x1b[41m\x1b[Kerased with red to the end",
+                "\x1b[1;4;9;38;2;250;250;0;48;2;0;0;160mall at once\x1b[0m",
+            ]),
+            changes: ["\x1b[2;1H\x1b[0;1;31mBOLD".into(), "\x1b[4;1H\x1b[0;44m\x1b[2K\x1b[0m".into()],
+            state: same,
+        },
+        Feature {
+            name: "wide symbols overflowing",
+            setup: rows(&["⚠ warning ⚡ power ☕ tea ⌛ time ★ star ⏻ ✓ ✗ → ⇒", "\u{E0B0}\u{E0B2} powerline \u{F013} \u{F07B} icons"]),
+            changes: ["\x1b[2;1H★".into(), "\x1b[2;3H\x1b[K".into()],
+            state: same,
+        },
+        Feature {
+            name: "many colors (> blend tables)",
+            setup: format!("\x1b[2;1H{many_colors}\x1b[0m"),
+            changes: ["\x1b[2;1H\x1b[38;2;1;2;3mX".into(), "\x1b[3;5H\x1b[38;2;4;5;6mY".into()],
+            state: same,
+        },
+        Feature { name: "cursor block", setup: format!("{}\x1b[2 q\x1b[?25h\x1b[3;10H", rows(&["cursor lines", "under here"])), changes: ["\x1b[3;12H".into(), "\x1b[4;1H".into()], state: same },
+        Feature { name: "cursor underline", setup: format!("{}\x1b[4 q\x1b[?25h\x1b[3;10H", rows(&["cursor lines", "under here"])), changes: ["\x1b[3;12H".into(), "\x1b[4;1H".into()], state: same },
+        Feature { name: "cursor bar", setup: format!("{}\x1b[6 q\x1b[?25h\x1b[3;10H", rows(&["cursor lines", "under here"])), changes: ["\x1b[3;12H".into(), "\x1b[4;1H".into()], state: same },
+        Feature { name: "cursor hidden", setup: format!("{}\x1b[?25l\x1b[3;10H", rows(&["cursor lines", "under here"])), changes: ["\x1b[?25h".into(), "\x1b[?25l".into()], state: same },
+        Feature {
+            name: "cursor unfocused",
+            setup: format!("{}\x1b[2 q\x1b[?25h\x1b[3;5H", rows(&["cursor lines", "unfocused window"])),
+            changes: [String::new(), String::new()],
+            state: [(None, false, None), (None, true, None), (None, false, None)],
+        },
+        Feature {
+            name: "selection",
+            setup: rows(&["select some of this line", "and all of this one", "and the start of this"]),
+            changes: [String::new(), String::new()],
+            state: [(None, true, Some((7, 1, 9, 3))), (None, true, Some((0, 2, 30, 2))), (None, true, None)],
+        },
+        Feature {
+            name: "link hover",
+            setup: rows(&["see https://example.com/some/path for more", "and a second line"]),
+            changes: [String::new(), String::new()],
+            state: [(Some((1, 4, 31)), true, None), (None, true, None), (Some((1, 4, 31)), true, None)],
+        },
+    ]
+}
+
+pub fn features_check(out: &str) {
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let hinst: HINSTANCE = GetModuleHandleW(None).unwrap().into();
+        extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+            unsafe { DefWindowProcW(h, m, w, l) }
+        }
+        RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(proc), hInstance: hinst, lpszClassName: w!("svbench"), ..Default::default() });
+        let hwnd = crate::create_window(w!("svbench"), w!("SVTEST-bench-features"), hinst).unwrap();
+        pump();
+        let mut fonts = font::Fonts::new(GetDpiForWindow(hwnd), None).unwrap();
+        let mut rc = RECT::default();
+        let _ = GetClientRect(hwnd, &mut rc);
+        let (cols, rows) = ((rc.right / fonts.cell_w) as u16, (rc.bottom / fonts.cell_h) as u16);
+        let mut term = ghostty::Terminal::new(
+            cols,
+            rows,
+            ghostty::Effects { reply: Box::new(|_| {}), clipboard_write: Box::new(|_| {}), clipboard_read: Box::new(|| None), render_hold: Box::new(|_| {}) },
+        );
+        let mut rs = ghostty::RenderState::new();
+        let mut renderer = render::Renderer::new(hwnd);
+        renderer.wait_gpu();
+        renderer.resize(rc.right, rc.bottom);
+        let mut reference = render::Renderer::in_memory();
+        reference.resize(rc.right, rc.bottom);
+        let mut report = format!("{}x{} px, {cols}x{rows} cells; px differing from the CPU renderer: full draw / after change 1 / after change 2\n\n", rc.right, rc.bottom);
+        let mut bad = 0;
+        for (mode, forced) in [("system", None), ("grayscale", Some(None)), ("ClearType RGB", Some(Some(false))), ("ClearType BGR", Some(Some(true)))] {
+            if let Some(ct) = forced {
+                fonts.force_cleartype(ct);
+            }
+            renderer.fonts_changed();
+            reference.fonts_changed();
+            let _ = writeln!(report, "== text: {mode}");
+            for f in features(cols as usize) {
+                let select = |term: &mut ghostty::Terminal, sel: Option<(u16, u16, u16, u16)>| {
+                    let s = sel.and_then(|(x0, y0, x1, y1)| Some(ghostty::bindings::GhosttySelection { start: term.grid_ref(x0, y0)?, end: term.grid_ref(x1, y1)?, rectangle: false }));
+                    term.set_selection(s.as_ref());
+                };
+                let apply = |r: &mut render::Renderer, reference: &mut render::Renderer, st: (Option<(u16, u16, u16)>, bool, Option<(u16, u16, u16, u16)>)| {
+                    r.hover = st.0;
+                    reference.hover = st.0;
+                    r.focused = st.1;
+                    reference.focused = st.1;
+                };
+                term.write(b"\x1b[r\x1b[0m\x1b[2J\x1b[H\x1b[0 q\x1b[?25h");
+                term.write(f.setup.as_bytes());
+                apply(&mut renderer, &mut reference, f.state[0]);
+                select(&mut term, f.state[0].2);
+                renderer.capture(true);
+                renderer.draw(&term, &mut rs, &mut fonts, true);
+                renderer.sync();
+                let mut diffs = Vec::new();
+                let mut compare = |renderer: &mut render::Renderer, reference: &mut render::Renderer, term: &ghostty::Terminal, rs: &mut ghostty::RenderState, fonts: &mut font::Fonts| {
+                    let shown = renderer.read_presented().unwrap_or_else(|| read_window(hwnd, rc.right, rc.bottom));
+                    reference.draw(term, rs, fonts, true);
+                    let cpu = reference.read().unwrap();
+                    diffs.push(shown.iter().zip(&cpu).filter(|(a, b)| (*a & 0xffffff) != (**b & 0xffffff)).count());
+                };
+                compare(&mut renderer, &mut reference, &term, &mut rs, &mut fonts);
+                for (i, change) in f.changes.iter().enumerate() {
+                    term.write(change.as_bytes());
+                    // The app draws everything again when focus changes.
+                    let refocused = f.state[i + 1].1 != f.state[i].1;
+                    apply(&mut renderer, &mut reference, f.state[i + 1]);
+                    select(&mut term, f.state[i + 1].2);
+                    renderer.capture(true);
+                    renderer.draw(&term, &mut rs, &mut fonts, refocused);
+                    renderer.sync();
+                    pump();
+                    compare(&mut renderer, &mut reference, &term, &mut rs, &mut fonts);
+                }
+                renderer.capture(false);
+                bad += diffs.iter().filter(|&&d| d > 0).count();
+                let _ = writeln!(report, "{:<30} {:>7} / {:>7} / {:>7}", f.name, diffs[0], diffs[1], diffs[2]);
+            }
+            let _ = writeln!(report);
+        }
+        let _ = writeln!(report, "{} comparison(s) differ", bad);
+        let _ = DestroyWindow(hwnd);
+        let _ = std::fs::write(out, report);
+    }
+}

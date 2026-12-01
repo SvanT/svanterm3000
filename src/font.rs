@@ -314,6 +314,16 @@ impl Fonts {
         self.cache.get(&key).unwrap().as_deref()
     }
 
+    /// Bench: text rendering forced to grayscale (None) or ClearType with
+    /// RGB (Some(false)) or BGR (Some(true)) subpixels; every glyph is made
+    /// again.
+    #[cfg(feature = "bench")]
+    pub fn force_cleartype(&mut self, cleartype: Option<bool>) {
+        self.cleartype = cleartype;
+        self.cache.clear();
+        self.clusters.clear();
+    }
+
     /// Whether `other` draws text the same: same size, same ClearType
     /// settings.
     pub fn same_rendering(&self, other: &Fonts) -> bool {

@@ -48,6 +48,10 @@ mod imp {
     /// Opens the log if SVPRESENTLOG is set and starts logging the vblanks of
     /// the window's monitor.
     pub fn start(hwnd: HWND) {
+        // Once per process: a second window logs into the same file.
+        if enabled() {
+            return;
+        }
         let Some(path) = std::env::var_os("SVPRESENTLOG") else { return };
         let Ok(f) = std::fs::File::create(path) else { return };
         *LOG.lock().unwrap() = Some(f);

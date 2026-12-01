@@ -77,6 +77,7 @@ measuring modes; none needs a connection:
 ```
 cargo build --release --features bench
 target\release\svanterm3000.exe --bench-render results.txt
+target\release\svanterm3000.exe --bench-features features.txt
 target\release\svanterm3000.exe --bench-present present.txt
 target\release\svanterm3000.exe --bench-widths widths.txt
 target\release\svanterm3000.exe --bench-fonts fonts.txt
@@ -87,6 +88,11 @@ target\release\svanterm3000.exe --bench-fonts fonts.txt
 window) for a full screen of dense text, a full screen of code, a one-line
 scroll, a scrolling tmux pane and typing. After each it reads the window back
 and compares it with a full redraw, which must differ by 0 pixels.
+`--bench-features` checks the renderer (`SVRENDERER`) against the CPU
+renderer, pixel for pixel, on screens of emoji, CJK, box drawing, every text
+style, cursors, selection and link hover, each drawn in full and changed
+twice, with the system's text rendering and forced grayscale, ClearType RGB
+and BGR.
 `--bench-present` times the pieces of showing a frame: copying it to the
 window on one or several threads, scrolling the window, moving the DIB.
 `--bench-widths` prints how many cells the terminal gives emoji and other

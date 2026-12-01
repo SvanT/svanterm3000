@@ -1221,6 +1221,11 @@ fn main() {
         return;
     }
     #[cfg(feature = "bench")]
+    if args.iter().any(|a| a == "--bench-features") {
+        bench::features_check(&arg("--bench-features").unwrap_or_else(|| "features.txt".into()));
+        return;
+    }
+    #[cfg(feature = "bench")]
     if args.iter().any(|a| a == "--bench-widths") {
         bench::widths(&arg("--bench-widths").unwrap_or_else(|| "widths.txt".into()));
         return;
