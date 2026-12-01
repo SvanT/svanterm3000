@@ -198,6 +198,27 @@ D3D12, D3D11 and GDI). Untested: DPI changes (both screens share a scale).
 
 ### 5. Latency and power
 
+Done 2026-12-01, on the 240 Hz panel (the 60 Hz 4K screen gains nothing:
+DWM composes at the panel's rhythm). Keypress to screen (`screen.ps1`, 2
+rounds of 40, mean ms):
+
+| | idle | flood | frame -> screen |
+|---|---|---|---|
+| GDI | 11.0 / 12.0 | 14.2 / 16.3 | 4.5-5.7 |
+| D3D12 | 9.0 / 8.7 | 15.1 / 13.8 | 2.3-2.9 |
+| D3D11 | 9.3 / 9.2 | 12.1 / 14.2 | 2.8-3.1 |
+
+Every GPU echo was shown directly. The renderer's own part (frame handed
+over -> scan-out) is ~2.5 ms shorter on the GPU in every run; the flood
+totals vary with when the echo arrives in the flood (no slow draws, ~240
+frames/s in all). Keys posted to a test window 5 times a second for 10 s
+(`PostMessage`, no focus): at rest a window presents nothing (1 present in
+6 s), presents stop 2.8 s after the last key; typing costs 345-350 presents
+against GDI's 50 draws, 0.5-0.8 s CPU against 0.08 s, and ~+1 W on the GPU
+(16.1-16.6 against 15.3-15.5 W): the keep-alive. Startup: GDI's first frame
+at ~45 ms in all three, the GPU takes over at ~220 ms (D3D11) / ~290 ms
+(D3D12). Private memory: GDI 24, D3D11 144, D3D12 222 MB.
+
 - Keypress to screen (`screen.ps1`), idle and flood, GDI against the new
   default, on both monitors.
 - **Keep-alive cost:** while typing the app presents an unchanged frame
