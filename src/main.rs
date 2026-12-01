@@ -51,6 +51,18 @@ const HOLD_TIMER: usize = 1;
 const HOLD_TIMEOUT_MS: u32 = 1000;
 // Gives the renderer's frame buffer back when no big frame came for a while.
 const TRIM_TIMER: usize = 2;
+// Make the glyphs of printable ASCII, letters and digits first, regular then
+// bold, in batches right after the window first draws, while it connects
+// (output arrived ~175 ms after the window opened): a glyph takes ~0.1 ms
+// to make (DirectWrite), and the first frame showing a new set of
+// characters (base64's alphabet, a first screen of code) made 47-71 of them
+// at once, a 6.5-11 ms draw (measured with SVPRESENTLOG's SLOW lines).
+const PREWARM_TIMER: usize = 4;
+const PREWARM_FIRST_MS: u32 = 1;
+const PREWARM_EVERY_MS: u32 = 10;
+const PREWARM_BATCH: u32 = 48;
+const PREWARM_ORDER: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 !\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~";
+const PREWARM_GLYPHS: u32 = PREWARM_ORDER.len() as u32 * 2;
 const TRIM_AFTER_MS: u32 = 1000;
 
 // trace!(f(..)) calls trace::f(..) in bench builds (echo timing, trace.rs)
@@ -106,6 +118,12 @@ struct App {
     reporting: bool,
     // A program holds the screen (mode 2026): don't draw half a frame.
     held: Rc<Cell<bool>>,
+    // When the current hold began, and whether HOLD_TIMER is running. The
+    // timer stays armed across holds and checks the hold's age when it
+    // fires: arming and killing it for every hold was two system calls per
+    // tmux redraw (~6% of the UI thread's samples in a flood).
+    hold_since: Rc<Cell<Option<Instant>>>,
+    hold_armed: Rc<Cell<bool>>,
     // A WM_APP_OUTPUT is queued: the ssh thread posts at most one.
     wake_pending: Arc<AtomicBool>,
     // Frame pacing: see request_draw.
@@ -114,6 +132,8 @@ struct App {
     frame: std::time::Duration,
     monitor: isize,
     last_input: Instant,
+    // The next glyph to make ahead of use (see PREWARM_TIMER).
+    prewarm: u32,
     // Where the cursor was at the last key press, until its echo is drawn.
     echo_from: Option<(u16, u16)>,
     // Where the cursor was when output last ended outside a synchronized
@@ -227,6 +247,8 @@ impl App {
             self.fonts = fonts;
             self.renderer.fonts_changed();
             self.draw(true);
+            self.prewarm = 0;
+            unsafe { SetTimer(self.hwnd, PREWARM_TIMER, PREWARM_FIRST_MS, None) };
         }
     }
 
@@ -671,10 +693,45 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 LRESULT(0)
             }
             WM_TIMER if wp.0 == HOLD_TIMER => {
-                let _ = KillTimer(hwnd, HOLD_TIMER);
                 with_app(&mut |app| {
-                    app.held.set(false);
-                    app.draw(false);
+                    // A hold that began later than the timer: wait out the rest.
+                    let left = app.hold_since.get().filter(|_| app.held.get()).map(|t| std::time::Duration::from_millis(HOLD_TIMEOUT_MS as u64).saturating_sub(t.elapsed()));
+                    match left {
+                        Some(left) if !left.is_zero() => {
+                            SetTimer(hwnd, HOLD_TIMER, (left.as_millis() as u32).max(1), None);
+                        }
+                        // The hold lasted the whole timeout: draw anyway.
+                        Some(_) => {
+                            let _ = KillTimer(hwnd, HOLD_TIMER);
+                            app.hold_armed.set(false);
+                            app.held.set(false);
+                            app.hold_since.set(None);
+                            app.draw(false);
+                        }
+                        None => {
+                            let _ = KillTimer(hwnd, HOLD_TIMER);
+                            app.hold_armed.set(false);
+                        }
+                    }
+                });
+                LRESULT(0)
+            }
+            WM_TIMER if wp.0 == PREWARM_TIMER => {
+                with_app(&mut |app| {
+                    for _ in 0..PREWARM_BATCH {
+                        if app.prewarm >= PREWARM_GLYPHS {
+                            break;
+                        }
+                        let i = app.prewarm as usize;
+                        app.prewarm += 1;
+                        let n = PREWARM_ORDER.len();
+                        app.fonts.glyph(PREWARM_ORDER[i % n] as u32, i >= n, false, 1, 0);
+                    }
+                    if app.prewarm >= PREWARM_GLYPHS {
+                        let _ = KillTimer(hwnd, PREWARM_TIMER);
+                    } else {
+                        SetTimer(hwnd, PREWARM_TIMER, PREWARM_EVERY_MS, None);
+                    }
                 });
                 LRESULT(0)
             }
@@ -841,6 +898,9 @@ fn open_window() -> bool {
         let reply_ssh = ssh.clone();
         let held = Rc::new(Cell::new(false));
         let held_cb = held.clone();
+        let hold_since = Rc::new(Cell::new(None));
+        let hold_armed = Rc::new(Cell::new(false));
+        let (since_cb, armed_cb) = (hold_since.clone(), hold_armed.clone());
         let term = ghostty::Terminal::new(
             cols,
             rows,
@@ -850,11 +910,9 @@ fn open_window() -> bool {
                 clipboard_read: Box::new(move || clipboard::get_text(HWND(h as *mut _))),
                 render_hold: Box::new(move |on: bool| {
                     held_cb.set(on);
-                    let hwnd = HWND(h as *mut _);
-                    if on {
-                        SetTimer(hwnd, HOLD_TIMER, HOLD_TIMEOUT_MS, None);
-                    } else {
-                        let _ = KillTimer(hwnd, HOLD_TIMER);
+                    since_cb.set(on.then(Instant::now));
+                    if on && !armed_cb.replace(true) {
+                        SetTimer(HWND(h as *mut _), HOLD_TIMER, HOLD_TIMEOUT_MS, None);
                     }
                 }),
             },
@@ -883,12 +941,15 @@ fn open_window() -> bool {
                     buttons: 0,
                     reporting: false,
                     held,
+                    hold_since,
+                    hold_armed,
                     wake_pending,
                     last_draw: Instant::now(),
                     draw_due: false,
                     frame: refresh_interval(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)),
                     monitor: MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST).0 as isize,
                     last_input: Instant::now(),
+                    prewarm: 0,
                     echo_from: None,
                     settled: (0, 0),
                     started: Instant::now(),
@@ -898,6 +959,7 @@ fn open_window() -> bool {
             )
         });
         let _ = InvalidateRect(hwnd, None, false);
+        SetTimer(hwnd, PREWARM_TIMER, PREWARM_FIRST_MS, None);
     }
     true
 }
