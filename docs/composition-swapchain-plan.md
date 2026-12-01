@@ -174,6 +174,24 @@ method) holds; `SVPRESENTER=dxgi|comp` to compare.
 Done when pixel-exact on both backends (window read back) and the bench
 present log has every frame's shown time from the API's statistics.
 
+Done 2026-12-01 on D3D11 (`Comp` in `src/gpu/present11.rs`, opt-in with
+`SVPRESENTER=comp`; the device then drops the driver's threading): 3
+displayable buffers, the free one drawn most recently is drawn next; the
+statistics give the present log its S lines (QPC) and `direct()`; lost
+manager -> lost device; dropping the presenter takes the visual off the
+window. Two things the probe didn't show: the buffer must be unbound as
+the render target and the context flushed before `Present` (else the
+present waits for the next draw, which waits for a free buffer: the real
+app stalled after 3 frames). `--bench-features`: 0 of 156 differ; 4K
+`--bench-render` pixel-exact, frames until the GPU is done like DXGI
+without driver threads (code 1152-1168 vs DXGI 1446-1522 µs, typing
+259 vs 470-491); resizing through sizes, maximize and 20 quick resizes
+fine (142 MB). Keys posted after pauses of 0.3-20 s (2 rounds, the
+display kept awake): composition **without any keep-alive or promotion**
+157/160 echoes direct, every first key after every pause direct, process
+CPU 1.36-1.58 s / 67 s; DXGI with today's aids 130/160, composed after
+pauses of 6 s or more, 1064-1140 keep-alive presents, CPU 1.75-2.95 s.
+
 ### 3. Latency aids
 
 With the composition presenter: no keep-alive, no promotion bursts (keep

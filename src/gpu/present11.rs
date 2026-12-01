@@ -3,6 +3,8 @@
 // to show. A presenter also says how old that buffer's pixels are, so only
 // the rows changed since then are drawn again.
 //
+// Comp (below): the composition swapchain API.
+//
 // Dxgi: a flip-sequential DXGI swap chain with two buffers (each keeps its
 // pixels, and the one being drawn is two frames old), presented with
 // Present1 and the changed rows as dirty rects, Present(0): the app paces
@@ -12,10 +14,16 @@
 // free, instead of blocking in Present until the next vblank (measured:
 // 2-7 ms, on ~0.5% of frames in a flood).
 use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::CompositionSwapchain::*;
 use windows::Win32::Graphics::Direct3D11::*;
+use windows::Win32::Graphics::DirectComposition::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
+use windows::Win32::System::Threading::{WaitForMultipleObjects, WaitForSingleObject};
 use windows::core::*;
+
+// COMPOSITIONOBJECT_ALL_ACCESS (read | write).
+const COMPOSITION_ALL_ACCESS: u32 = 3;
 
 pub(super) trait Presenter {
     /// Buffers of a new size. False if they couldn't be made.
@@ -33,6 +41,10 @@ pub(super) trait Presenter {
     fn ready(&mut self) -> bool;
     /// Whether the last present went straight to the screen (None: unknown).
     fn direct(&mut self, frame_ms: f64) -> Option<bool>;
+    /// The presenter can't show anything any more (make it again).
+    fn lost(&mut self) -> bool {
+        false
+    }
     /// Let go of the views into the buffers (before the context's state is
     /// cleared, on resize and when the backend goes away).
     fn release(&mut self);
@@ -118,7 +130,7 @@ impl Presenter for Dxgi {
             // Callers that didn't ask ready() (the bench, a full redraw)
             // wait here for the buffer.
             if !self.ticket {
-                let _ = windows::Win32::System::Threading::WaitForSingleObject(self.waitable, 1000);
+                let _ = WaitForSingleObject(self.waitable, 1000);
             }
             // A skipped keep-alive keeps its ticket.
             match self.sc.Present1(0, flags, &params).ok() {
@@ -138,7 +150,7 @@ impl Presenter for Dxgi {
 
     fn ready(&mut self) -> bool {
         if !self.ticket {
-            self.ticket = unsafe { windows::Win32::System::Threading::WaitForSingleObject(self.waitable, 0) } == WAIT_OBJECT_0;
+            self.ticket = unsafe { WaitForSingleObject(self.waitable, 0) } == WAIT_OBJECT_0;
         }
         self.ticket
     }
@@ -149,5 +161,261 @@ impl Presenter for Dxgi {
 
     fn release(&mut self) {
         self.rtv = None;
+    }
+}
+
+// Comp: the composition swapchain API (presentation.h). Our own buffers,
+// shown through a DirectComposition visual on the window; Windows keeps a
+// maximized window on the direct path after it was covered or idle, which
+// a DXGI swap chain doesn't (docs/composition-swapchain-plan.md). The D3D11
+// device should be made without driver threads (see d3d11.rs).
+pub(super) struct Comp {
+    dev: ID3D11Device,
+    ctx: ID3D11DeviceContext,
+    mgr: IPresentationManager,
+    surf: IPresentationSurface,
+    // The visual on the window, kept while the presenter lives.
+    dcomp: Option<(IDCompositionDevice, IDCompositionTarget, IDCompositionVisual)>,
+    // The composition surface's handle (closed when dropped).
+    handle: HANDLE,
+    bufs: Vec<CompBuf>,
+    // The buffer target() handed out, to present next.
+    current: Option<usize>,
+    // Frames presented (the next frame is frames + 1).
+    frames: u64,
+    lost_event: HANDLE,
+    // The newest present Windows reported on: shown directly or composed.
+    last_seen: Option<(u64, bool)>,
+}
+
+struct CompBuf {
+    tex: ID3D11Texture2D,
+    rtv: ID3D11RenderTargetView,
+    buf: IPresentationBuffer,
+    // Signalled while the buffer is free (ours to close).
+    available: HANDLE,
+    // The frame it holds (None: never drawn).
+    frame: Option<u64>,
+}
+
+impl Drop for CompBuf {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseHandle(self.available);
+        }
+    }
+}
+
+// Buffers per window: one shown, one queued, one to draw into.
+const COMP_BUFFERS: usize = 3;
+
+impl Comp {
+    /// None when the system can't show it directly (no WDDM 3.0, an older
+    /// Windows): then a DXGI swap chain does as well.
+    pub(super) fn new(dev: &ID3D11Device, hwnd: HWND) -> Option<Comp> {
+        unsafe {
+            let mut ptr = std::ptr::null_mut();
+            CreatePresentationFactory(dev, &IPresentationFactory::IID, &mut ptr).ok()?;
+            let factory = IPresentationFactory::from_raw(ptr);
+            if factory.IsPresentationSupportedWithIndependentFlip() == 0 {
+                return None;
+            }
+            let mgr = factory.CreatePresentationManager().ok()?;
+            let handle = DCompositionCreateSurfaceHandle(COMPOSITION_ALL_ACCESS, None).ok()?;
+            let surf = mgr.CreatePresentationSurface(handle);
+            let dcomp = (|| -> Result<_> {
+                let dc: IDCompositionDevice = DCompositionCreateDevice(&dev.cast::<IDXGIDevice>()?)?;
+                let target = dc.CreateTargetForHwnd(hwnd, true)?;
+                let visual = dc.CreateVisual()?;
+                visual.SetContent(&dc.CreateSurfaceFromHandle(handle)?)?;
+                target.SetRoot(&visual)?;
+                dc.Commit()?;
+                Ok((dc, target, visual))
+            })();
+            let (surf, dcomp) = match (surf, dcomp) {
+                (Ok(s), Ok(d)) => (s, d),
+                _ => {
+                    let _ = CloseHandle(handle);
+                    return None;
+                }
+            };
+            surf.SetAlphaMode(DXGI_ALPHA_MODE_IGNORE).ok()?;
+            surf.SetColorSpace(DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709).ok()?;
+            mgr.EnablePresentStatisticsKind(PresentStatisticsKind_IndependentFlipFrame, 1).ok()?;
+            mgr.EnablePresentStatisticsKind(PresentStatisticsKind_CompositionFrame, 1).ok()?;
+            mgr.EnablePresentStatisticsKind(PresentStatisticsKind_PresentStatus, 1).ok()?;
+            let lost_event = mgr.GetLostEvent().ok()?;
+            let ctx = dev.GetImmediateContext().ok()?;
+            Some(Comp { dev: dev.clone(), ctx, mgr, surf, dcomp: Some(dcomp), handle, bufs: Vec::new(), current: None, frames: 0, lost_event, last_seen: None })
+        }
+    }
+
+    fn make_buffer(&self, w: u32, h: u32) -> Result<CompBuf> {
+        unsafe {
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: w,
+                Height: h,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+                CPUAccessFlags: 0,
+                // Displayable: without it Windows only ever composes it.
+                MiscFlags: (D3D11_RESOURCE_MISC_SHARED.0 | D3D11_RESOURCE_MISC_SHARED_NTHANDLE.0 | D3D11_RESOURCE_MISC_SHARED_DISPLAYABLE.0) as u32,
+            };
+            let mut tex = None;
+            self.dev.CreateTexture2D(&desc, None, Some(&mut tex))?;
+            let tex = tex.unwrap();
+            let mut rtv = None;
+            self.dev.CreateRenderTargetView(&tex, None, Some(&mut rtv))?;
+            let buf = self.mgr.AddBufferFromResource(&tex)?;
+            let available = buf.GetAvailableEvent()?;
+            Ok(CompBuf { tex, rtv: rtv.unwrap(), buf, available, frame: None })
+        }
+    }
+
+    fn available(&self, i: usize) -> bool {
+        unsafe { self.bufs[i].buf.IsAvailable() }.is_ok_and(|a| a != 0)
+    }
+
+    // The free buffer to draw next: the one drawn most recently (fewest
+    // rows to bring up to date).
+    fn free(&self) -> Option<usize> {
+        (0..self.bufs.len()).filter(|&i| self.available(i)).max_by_key(|&i| self.bufs[i].frame.map_or(0, |f| f + 1))
+    }
+
+    // What Windows reported about the presents so far: S lines for the
+    // present log, and whether the newest one was shown directly.
+    fn statistics(&mut self) {
+        unsafe {
+            while let Ok(st) = self.mgr.GetNextPresentStatistics() {
+                let id = st.GetPresentId();
+                let kind = st.GetKind();
+                if kind == PresentStatisticsKind_IndependentFlipFrame {
+                    if let Ok(s) = st.cast::<IIndependentFlipFramePresentStatistics>() {
+                        // In QPC ticks (measured), like the present log.
+                        crate::presentlog::shown(id, s.GetDisplayedTime().value as i64);
+                    }
+                    if self.last_seen.is_none_or(|(n, _)| id >= n) {
+                        self.last_seen = Some((id, true));
+                    }
+                } else if kind == PresentStatisticsKind_CompositionFrame {
+                    crate::presentlog::mark_n("composed", id);
+                    if self.last_seen.is_none_or(|(n, _)| id > n) {
+                        self.last_seen = Some((id, false));
+                    }
+                } else if kind == PresentStatisticsKind_PresentStatus {
+                    if let Ok(s) = st.cast::<IPresentStatusPresentStatistics>() {
+                        crate::presentlog::mark_n(&format!("status{}", s.GetPresentStatus().0), id);
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl Presenter for Comp {
+    fn resize(&mut self, w: u32, h: u32) -> bool {
+        self.bufs.clear();
+        self.current = None;
+        for _ in 0..COMP_BUFFERS {
+            match self.make_buffer(w, h) {
+                Ok(b) => self.bufs.push(b),
+                Err(_) => {
+                    self.bufs.clear();
+                    return false;
+                }
+            }
+        }
+        unsafe { self.surf.SetSourceRect(&RECT { left: 0, top: 0, right: w as i32, bottom: h as i32 }) }.is_ok()
+    }
+
+    fn target(&mut self) -> Option<(ID3D11RenderTargetView, Option<u32>)> {
+        if self.bufs.is_empty() {
+            return None;
+        }
+        // Callers that didn't ask ready() (the bench, a full redraw) wait
+        // here for a buffer, as in Present with a swap chain.
+        let mut i = self.free();
+        if i.is_none() {
+            let events: Vec<HANDLE> = self.bufs.iter().map(|b| b.available).collect();
+            unsafe { WaitForMultipleObjects(&events, false, 1000) };
+            i = self.free();
+        }
+        let i = i?;
+        self.current = Some(i);
+        let age = self.bufs[i].frame.map(|f| (self.frames + 1 - f) as u32);
+        Some((self.bufs[i].rtv.clone(), age))
+    }
+
+    fn texture(&mut self) -> Option<ID3D11Texture2D> {
+        Some(self.bufs[self.current?].tex.clone())
+    }
+
+    fn present(&mut self, _rects: &mut [RECT], _no_wait: bool) -> bool {
+        let Some(i) = self.current.take() else { return true };
+        crate::presentlog::mark("present-call");
+        let ok = unsafe {
+            // The buffer can't be shown while it's still bound as the render
+            // target; and a present is shown once the GPU work before it is
+            // done, which (unlike a swap chain's Present) this doesn't send to
+            // the GPU itself.
+            self.ctx.OMSetRenderTargets(None, None);
+            self.ctx.Flush();
+            let id = self.mgr.GetNextPresentId();
+            let r = self.surf.SetBuffer(&self.bufs[i].buf).and_then(|_| self.mgr.Present());
+            if r.is_ok() {
+                crate::presentlog::present_numbered(crate::presentlog::now(), id);
+            }
+            r
+        };
+        crate::presentlog::mark("present-done");
+        self.frames += 1;
+        self.bufs[i].frame = Some(self.frames);
+        self.statistics();
+        // A lost presentation manager is made again, like a lost device.
+        ok.is_ok() && !self.lost()
+    }
+
+    fn ready(&mut self) -> bool {
+        self.statistics();
+        let free = self.free().is_some();
+        if !free && crate::presentlog::enabled() {
+            let state: Vec<String> = self.bufs.iter().enumerate().map(|(i, b)| format!("{i}:{:?}/{:?}", unsafe { b.buf.IsAvailable() }.ok(), b.frame)).collect();
+            crate::presentlog::mark(&format!("no-free-buffer[{}]", state.join(",")));
+        }
+        free
+    }
+
+    fn direct(&mut self, _frame_ms: f64) -> Option<bool> {
+        self.statistics();
+        self.last_seen.map(|(_, d)| d)
+    }
+
+    fn lost(&mut self) -> bool {
+        unsafe { WaitForSingleObject(self.lost_event, 0) == WAIT_OBJECT_0 }
+    }
+
+    fn release(&mut self) {
+        self.current = None;
+        self.bufs.clear();
+    }
+}
+
+impl Drop for Comp {
+    fn drop(&mut self) {
+        // Take the visual off the window: GDI can draw it again.
+        if let Some((dc, target, _)) = self.dcomp.take() {
+            unsafe {
+                let _ = target.SetRoot(None);
+                let _ = dc.Commit();
+            }
+        }
+        unsafe {
+            let _ = CloseHandle(self.lost_event);
+            let _ = CloseHandle(self.handle);
+        }
     }
 }

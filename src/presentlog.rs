@@ -87,6 +87,13 @@ mod imp {
         }
     }
 
+    /// M <name> <qpc> <n>: a named step about present `n`.
+    pub fn mark_n(name: &str, n: u64) {
+        if enabled() {
+            line(format_args!("M {name} {} {n}", qpc()));
+        }
+    }
+
     /// A frame was handed over.
     pub fn frame() {
         if enabled() {
@@ -164,8 +171,17 @@ mod imp {
     use windows::Win32::Graphics::Dxgi::IDXGISwapChain;
     pub fn keep_alive(_: bool) {}
     pub fn mark(_: &str) {}
+    pub fn mark_n(_: &str, _: u64) {}
+    pub fn enabled() -> bool {
+        false
+    }
     pub fn frame() {}
     pub fn presented(_: &IDXGISwapChain) {}
+    pub fn present_numbered(_: i64, _: u64) {}
+    pub fn shown(_: u64, _: i64) {}
+    pub fn now() -> i64 {
+        0
+    }
     pub struct Watch;
     pub fn watch(_: &IDXGISwapChain) -> Watch {
         Watch

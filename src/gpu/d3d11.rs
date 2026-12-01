@@ -1,11 +1,12 @@
-// The grid pass on D3D11, shown by a presenter (present11.rs: a DXGI swap
-// chain).
+// The grid pass on D3D11, shown by a presenter (present11.rs): a DXGI swap
+// chain, or with SVPRESENTER=comp the composition swapchain API where the
+// system can show it directly.
 //
 // Only changed rows are drawn: each buffer keeps its pixels, and the
 // presenter says how many frames ago the one to draw was drawn; a frame
 // draws the rows that changed since then (scissored) and tells the
 // presenter which rows changed in it.
-use super::present11::{Dxgi, Presenter};
+use super::present11::{Comp, Dxgi, Presenter};
 use super::{ATLAS, Backend, Frame, MAX_LAYERS, MAX_LUTS};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct3D::Fxc::*;
@@ -152,16 +153,24 @@ impl D3d11 {
                 (false, false) => D3D_DRIVER_TYPE_HARDWARE,
             };
             let (mut dev, mut ctx) = (None, None);
-            // Bench: SVD3D11NOTHREADS=1 also turns off the driver's internal
-            // threading, as the composition swapchain API asks for.
+            // The composition swapchain API asks for a device without the
+            // driver's internal threading (measured: frames reach the screen
+            // ~1 ms sooner, less CPU). Bench: SVD3D11NOTHREADS=1 for DXGI too.
+            let comp = !warp && std::env::var_os("SVPRESENTER").is_some_and(|v| v == "comp");
             let mut flags = D3D11_CREATE_DEVICE_SINGLETHREADED;
-            if cfg!(feature = "bench") && std::env::var_os("SVD3D11NOTHREADS").is_some_and(|v| v == "1") {
+            if comp || (cfg!(feature = "bench") && std::env::var_os("SVD3D11NOTHREADS").is_some_and(|v| v == "1")) {
                 flags |= D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS;
             }
             D3D11CreateDevice(adapter.as_ref(), driver, HMODULE::default(), flags, None, D3D11_SDK_VERSION, Some(&mut dev), None, Some(&mut ctx))?;
             let (dev, ctx): (ID3D11Device, ID3D11DeviceContext) = (dev.unwrap(), ctx.unwrap());
             dev.cast::<IDXGIDevice1>()?.SetMaximumFrameLatency(1)?;
-            let out: Box<dyn Presenter> = Box::new(Dxgi::new(&dev, hwnd)?);
+            let out: Box<dyn Presenter> = match comp.then(|| Comp::new(&dev, hwnd)).flatten() {
+                Some(c) => {
+                    crate::presentlog::mark("presenter-comp");
+                    Box::new(c)
+                }
+                None => Box::new(Dxgi::new(&dev, hwnd)?),
+            };
             let rd = D3D11_RASTERIZER_DESC { FillMode: D3D11_FILL_SOLID, CullMode: D3D11_CULL_NONE, DepthClipEnable: true.into(), ScissorEnable: true.into(), ..Default::default() };
             let mut raster = None;
             dev.CreateRasterizerState(&rd, Some(&mut raster))?;
@@ -346,7 +355,7 @@ impl Backend for D3d11 {
     }
 
     fn lost(&mut self) -> bool {
-        self.lost |= unsafe { self.dev.GetDeviceRemovedReason() }.is_err();
+        self.lost |= unsafe { self.dev.GetDeviceRemovedReason() }.is_err() || self.out.lost();
         self.lost
     }
 
