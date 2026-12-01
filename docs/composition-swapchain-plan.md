@@ -223,6 +223,29 @@ daily use; no video playing unless noted.
   (today: ~350 presents / 10 s, +0.5 s CPU, ~+1 W).
 - Startup to first GPU frame, memory, `--bench-features`, tear test.
 
+Done 2026-12-01 (panel, nothing else running; the display kept awake):
+
+| | GDI | D3D11 DXGI + aids | D3D11 composition | D3D12 DXGI + aids |
+|---|---|---|---|---|
+| typing idle, key -> screen mean / max (ms) | 11.10 / 14.34, 11.05 / 14.67 | 9.03 / 14.71, 8.81 / 10.87 | 8.72 / 10.91, 9.15 / 10.67 | 8.91 / 10.88, 8.75 / 10.98 |
+| frame handed over -> screen mean | 5.40, 5.25 | 2.92, 2.93 | 2.34, 2.62 | 2.58, 2.46 |
+| tmux flood, key -> screen mean / max | 17.46 / 73.3, 15.41 / 27.0 | 13.67 / 36.3, 14.23 / 36.3 | 13.25 / 23.6, 11.58 / 19.4 | 17.54 / 89.7 (5 lost), 11.42 / 19.6 |
+| switch back after 3/10/30 s covered, first 4 echoes | | `...D` every time | `DDDD` (see below) | |
+| presents / CPU while typing 10 s | 50 / 125-453 ms | ~348 / 391-516 ms | 50 / 141-281 ms | ~348 / 406-469 ms |
+| memory, first frame, GPU ready | 24 MB, 40 ms | 144 MB, 41 ms, ~205 ms | 140 MB, 43 ms, ~207 ms | 224 MB, 42 ms, ~283 ms |
+
+(`screen.ps1`, 2 x 40 keypresses each; the probe types without pauses, so
+the DXGI paths' keep-alive keeps them direct there.) Composition hands a
+frame over ~0.3-0.5 ms later (no driver threads, no GPU wake-up) and gets
+it to the screen ~0.3-0.6 ms sooner: even on continuous typing, with the
+tightest maxima idle and in floods. Its gain is after pauses and switching
+back, where DXGI composes the first keys (+~2.5 ms each). Its only
+non-direct echoes were a new window's first presents and, before the
+present log read the statistics on close, a run's last echo (unreported,
+not composed). Tear test: 0 torn of 3778 captures (DXGI 0 of 3600).
+`--bench-features` 0 of 156 differ. GPU power at rest read 16.0-16.1 W vs
+~15.4 W for the others: within the noise seen so far, unconfirmed.
+
 ### 5. Ship
 
 The composition presenter the default where supported, DXGI swap chain

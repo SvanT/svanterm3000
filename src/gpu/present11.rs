@@ -414,6 +414,11 @@ impl Presenter for Comp {
 
 impl Drop for Comp {
     fn drop(&mut self) {
+        // Bench: the last presents' reports into the present log (they're
+        // otherwise read at the next present, which won't come).
+        if crate::presentlog::enabled() {
+            self.statistics();
+        }
         // Take the visual off the window: GDI can draw it again.
         if let Some((dc, target, _)) = self.dcomp.take() {
             unsafe {
