@@ -89,6 +89,36 @@ fn output_for(name: &str) -> (IDXGIAdapter1, IDXGIOutput) {
     panic!("no output for {name}")
 }
 
+// gpuprobe formats <monitor>: which formats and color spaces the monitor's
+// output says it can scan out from an overlay plane.
+pub fn formats(monitor: &str) {
+    unsafe {
+        let (adapter, output) = output_for(monitor);
+        let mut dev = None;
+        D3D11CreateDevice(&adapter, D3D_DRIVER_TYPE_UNKNOWN, HMODULE::default(), D3D11_CREATE_DEVICE_BGRA_SUPPORT, None, D3D11_SDK_VERSION, Some(&mut dev), None, None).unwrap();
+        let dev: ID3D11Device = dev.unwrap();
+        let o2: IDXGIOutput2 = output.cast().unwrap();
+        let o4: IDXGIOutput4 = output.cast().unwrap();
+        let o6: IDXGIOutput6 = output.cast().unwrap();
+        println!("{monitor}: SupportsOverlays {}, hardware composition flags {:?} (1 fullscreen, 2 windowed, 4 cursor stretched)", o2.SupportsOverlays().as_bool(), o6.CheckHardwareCompositionSupport());
+        println!("  overlay support flags: 1 direct, 2 scaling");
+        for (name, f) in [
+            ("B8G8R8A8_UNORM", DXGI_FORMAT_B8G8R8A8_UNORM),
+            ("B8G8R8A8_UNORM_SRGB", DXGI_FORMAT_B8G8R8A8_UNORM_SRGB),
+            ("R8G8B8A8_UNORM", DXGI_FORMAT_R8G8B8A8_UNORM),
+            ("R10G10B10A2_UNORM", DXGI_FORMAT_R10G10B10A2_UNORM),
+            ("R16G16B16A16_FLOAT", DXGI_FORMAT_R16G16B16A16_FLOAT),
+            ("NV12", DXGI_FORMAT_NV12),
+            ("YUY2", DXGI_FORMAT_YUY2),
+            ("AYUV", DXGI_FORMAT_AYUV),
+        ] {
+            let flags = o4.CheckOverlaySupport(f, &dev);
+            let cs = o4.CheckOverlayColorSpaceSupport(f, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, &dev);
+            println!("  {name:<20} {flags:?}  sRGB color space {cs:?}");
+        }
+    }
+}
+
 struct Grab {
     screen: HDC,
     mem: HDC,
@@ -223,16 +253,46 @@ unsafe fn setup(variant: &str, monitor: &str) -> (HWND, Show, IDXGIOutput) {
     let (adapter, output) = output_for(monitor);
     unsafe {
         let hinst: HINSTANCE = GetModuleHandleW(None).unwrap().into();
+        // nc: a normal (captioned, resizable) window whose frame is all
+        // client area, like a custom title bar.
+        static NC: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+            if m == WM_NCCALCSIZE && w.0 != 0 && NC.load(std::sync::atomic::Ordering::Relaxed) {
+                return LRESULT(0);
+            }
             unsafe { DefWindowProcW(h, m, w, l) }
         }
+        NC.store(has("nc"), std::sync::atomic::Ordering::Relaxed);
         RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(proc), hInstance: hinst, lpszClassName: w!("gpuprobe-lat"), ..Default::default() });
         let (whole, work) = monitor_rects(monitor);
-        let (r, style) = if has("fs") { (whole, WS_POPUP) } else { (work, WS_OVERLAPPEDWINDOW) };
+        let (r, style) = if has("fs") { (whole, if has("nc") { WS_OVERLAPPEDWINDOW } else { WS_POPUP }) } else { (work, WS_OVERLAPPEDWINDOW) };
         let ex = if base == "gdi" || has("redir") { WINDOW_EX_STYLE(0) } else { WS_EX_NOREDIRECTIONBITMAP };
         let hwnd = CreateWindowExW(ex, w!("gpuprobe-lat"), w!("SVTEST-gpuprobe-lat"), style, r.left, r.top, r.right - r.left, r.bottom - r.top, None, None, hinst, None).unwrap();
-        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-        pump();
+        // max: a real maximized window; act: brought to the foreground
+        // (Windows treats only a foreground window covering the monitor as
+        // fullscreen, and may put the taskbar behind it).
+        let _ = ShowWindow(hwnd, if has("max") { SW_SHOWMAXIMIZED } else { SW_SHOWNOACTIVATE });
+        if has("act") {
+            SwitchToThisWindow(hwnd, true);
+            let _ = SetForegroundWindow(hwnd);
+        }
+        // mark: tell the taskbar this window isn't fullscreen.
+        if has("mark") {
+            let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
+            let tl: windows::Win32::UI::Shell::ITaskbarList2 = windows::Win32::System::Com::CoCreateInstance(&windows::Win32::UI::Shell::TaskbarList, None, windows::Win32::System::Com::CLSCTX_INPROC_SERVER).unwrap();
+            tl.HrInit().unwrap();
+            tl.MarkFullscreenWindow(hwnd, false).unwrap();
+        }
+        // tbtop: put the taskbar back on top (it is a topmost window).
+        if has("tbtop") {
+            if let Ok(tray) = FindWindowW(w!("Shell_TrayWnd"), None) {
+                let _ = SetWindowPos(tray, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            }
+        }
+        for _ in 0..30 {
+            pump();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         let mut rc = RECT::default();
         let _ = GetClientRect(hwnd, &mut rc);
         let (w, h) = (rc.right as u32, rc.bottom as u32);
@@ -266,6 +326,10 @@ unsafe fn setup(variant: &str, monitor: &str) -> (HWND, Show, IDXGIOutput) {
             desc.Flags = DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.0 as u32;
         }
         let f: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
+        // r10: a 10-bit swap chain (R10G10B10A2) instead of B8G8R8A8.
+        if has("r10") {
+            desc.Format = DXGI_FORMAT_R10G10B10A2_UNORM;
+        }
         let (sc, dcomp) = if base == "dcomp" {
             desc.Scaling = DXGI_SCALING_STRETCH;
             let sc = f.CreateSwapChainForComposition(&dev, &desc, None).unwrap();
@@ -511,17 +575,40 @@ impl Drop for Stop {
 // swap chain directly (DXGI frame statistics keep up with it). Phases, comma
 // separated: "<interval ms>:<presents>" presents a changing frame that often,
 // "idle:<ms>" presents nothing. Prints, per phase, the first present shown
-// directly and how many were.
-pub fn promote(monitor: &str, phases: &str) {
+// directly and how many were. [variant]: the window, as for lat (default
+// d3d11-seq; d3d11-seq-fs covers the whole monitor, borderless).
+pub fn promote(monitor: &str, phases: &str, variant: &str) {
     unsafe {
-        let (hwnd, show, output) = setup("d3d11-seq", monitor);
+        let (hwnd, show, output) = setup(variant, monitor);
         let Show::Swap { sc, .. } = &show else { unreachable!() };
+        // Shown at the next vblank: within a refresh interval (+ a bit) of
+        // the present. GPUPROBE_DIRECT_MS for other rates (default 5: 240 Hz).
+        let direct_ms: f64 = std::env::var("GPUPROBE_DIRECT_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(5.0);
+        println!("  {}", taskbar(hwnd));
         let start = qpc();
         let mut n = 0u32;
         let mut total = 0usize;
         for phase in phases.split(',') {
             let (a, b) = phase.split_once(':').unwrap();
             let count: f64 = b.parse().unwrap();
+            if a == "cover" {
+                // cover:<ms>: another window (a full-size one that keeps
+                // repainting, like an app at work) covers this one, then
+                // this one comes back on top, as when switching back to it.
+                let occ = occluder(monitor);
+                let until = qpc() + (count / qpc_ms(1)) as i64;
+                while qpc() < until {
+                    let _ = InvalidateRect(occ, None, true);
+                    for _ in 0..10 {
+                        pump();
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                }
+                let _ = SetWindowPos(hwnd, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                pump();
+                println!("  covered {count} ms, then back on top: {}", taskbar(hwnd));
+                continue;
+            }
             if a == "idle" {
                 let until = qpc() + (count / qpc_ms(1)) as i64;
                 while qpc() < until {
@@ -544,7 +631,7 @@ pub fn promote(monitor: &str, phases: &str) {
                 if let Some((pi, last, at)) = prev.take() {
                     let mut s = DXGI_FRAME_STATISTICS::default();
                     let ok = sc.GetFrameStatistics(&mut s).is_ok();
-                    if ok && s.PresentCount == last && qpc_ms(s.SyncQPCTime - at) < 5.0 {
+                    if ok && s.PresentCount == last && qpc_ms(s.SyncQPCTime - at) < direct_ms {
                         direct += 1;
                         first.get_or_insert((pi, qpc_ms(qpc() - start)));
                         pattern.push('D');
@@ -571,8 +658,265 @@ pub fn promote(monitor: &str, phases: &str) {
                 None => println!("  every {interval} ms x{count}: none direct ({total} in all)"),
             }
         }
+        println!("  {}", taskbar(hwnd));
         let _ = output;
         let _ = DestroyWindow(hwnd);
+    }
+}
+
+// gpuprobe compswap <monitor> <phases> [variant]: the phases of promote,
+// presented through the composition swapchain API (presentation.h) instead
+// of a DXGI swap chain. Per present, what Windows reports about it: H shown
+// by independent flip, C composed, . nothing reported. Variant: max (a
+// maximized window, the default) or fs-mark (borderless over the whole
+// monitor, the taskbar told it isn't fullscreen).
+pub fn compswap(monitor: &str, phases: &str, variant: &str) {
+    use windows::Win32::Graphics::CompositionSwapchain::*;
+    unsafe {
+        let (adapter, _output) = output_for(monitor);
+        let hinst: HINSTANCE = GetModuleHandleW(None).unwrap().into();
+        extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+            unsafe { DefWindowProcW(h, m, w, l) }
+        }
+        RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(proc), hInstance: hinst, lpszClassName: w!("gpuprobe-cs"), ..Default::default() });
+        let (whole, work) = monitor_rects(monitor);
+        let fs = variant.contains("fs");
+        let r = if fs { whole } else { work };
+        let hwnd = CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP, w!("gpuprobe-cs"), w!("SVTEST-gpuprobe-compswap"), if fs { WS_POPUP } else { WS_OVERLAPPEDWINDOW }, r.left, r.top, r.right - r.left, r.bottom - r.top, None, None, hinst, None).unwrap();
+        let _ = ShowWindow(hwnd, if fs { SW_SHOWNOACTIVATE } else { SW_SHOWMAXIMIZED });
+        if variant.contains("mark") {
+            let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
+            let tl: windows::Win32::UI::Shell::ITaskbarList2 = windows::Win32::System::Com::CoCreateInstance(&windows::Win32::UI::Shell::TaskbarList, None, windows::Win32::System::Com::CLSCTX_INPROC_SERVER).unwrap();
+            tl.HrInit().unwrap();
+            tl.MarkFullscreenWindow(hwnd, false).unwrap();
+        }
+        for _ in 0..30 {
+            pump();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let mut rc = RECT::default();
+        let _ = GetClientRect(hwnd, &mut rc);
+        let (w, h) = (rc.right as u32, rc.bottom as u32);
+        let (mut dev, mut ctx) = (None, None);
+        D3D11CreateDevice(&adapter, D3D_DRIVER_TYPE_UNKNOWN, HMODULE::default(), D3D11_CREATE_DEVICE_BGRA_SUPPORT, None, D3D11_SDK_VERSION, Some(&mut dev), None, Some(&mut ctx)).unwrap();
+        let dev: ID3D11Device = dev.unwrap();
+        let ctx: ID3D11DeviceContext = ctx.unwrap();
+        let mut ptr = std::ptr::null_mut();
+        CreatePresentationFactory(&dev, &IPresentationFactory::IID, &mut ptr).unwrap();
+        let factory = IPresentationFactory::from_raw(ptr);
+        println!("  presentation supported {}, with independent flip {}", factory.IsPresentationSupported(), factory.IsPresentationSupportedWithIndependentFlip());
+        let mgr = factory.CreatePresentationManager().unwrap();
+        let handle = DCompositionCreateSurfaceHandle(3, None).unwrap(); // COMPOSITIONOBJECT_ALL_ACCESS
+        let surf = mgr.CreatePresentationSurface(handle).unwrap();
+        let dxgi: IDXGIDevice = dev.cast().unwrap();
+        let dc: IDCompositionDevice = DCompositionCreateDevice(&dxgi).unwrap();
+        let target = dc.CreateTargetForHwnd(hwnd, true).unwrap();
+        let visual = dc.CreateVisual().unwrap();
+        let content = dc.CreateSurfaceFromHandle(handle).unwrap();
+        visual.SetContent(&content).unwrap();
+        target.SetRoot(&visual).unwrap();
+        dc.Commit().unwrap();
+        surf.SetAlphaMode(DXGI_ALPHA_MODE_IGNORE).unwrap();
+        surf.SetColorSpace(DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709).unwrap();
+        surf.SetSourceRect(&RECT { left: 0, top: 0, right: w as i32, bottom: h as i32 }).unwrap();
+        mgr.EnablePresentStatisticsKind(PresentStatisticsKind_IndependentFlipFrame, 1).unwrap();
+        mgr.EnablePresentStatisticsKind(PresentStatisticsKind_CompositionFrame, 1).unwrap();
+        let mut bufs = Vec::new();
+        for _ in 0..3 {
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: w,
+                Height: h,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+                CPUAccessFlags: 0,
+                MiscFlags: (D3D11_RESOURCE_MISC_SHARED.0 | D3D11_RESOURCE_MISC_SHARED_NTHANDLE.0 | D3D11_RESOURCE_MISC_SHARED_DISPLAYABLE.0) as u32,
+            };
+            let mut tex = None;
+            dev.CreateTexture2D(&desc, None, Some(&mut tex)).unwrap();
+            let tex = tex.unwrap();
+            let mut rtv = None;
+            dev.CreateRenderTargetView(&tex, None, Some(&mut rtv)).unwrap();
+            let pb = mgr.AddBufferFromResource(&tex).unwrap();
+            bufs.push((tex, rtv.unwrap(), pb));
+        }
+        let mut seen: std::collections::HashMap<u64, char> = std::collections::HashMap::new();
+        let drain = |seen: &mut std::collections::HashMap<u64, char>| {
+            while let Ok(st) = mgr.GetNextPresentStatistics() {
+                let id = st.GetPresentId();
+                let k = st.GetKind();
+                if k == PresentStatisticsKind_IndependentFlipFrame {
+                    seen.insert(id, 'H');
+                } else if k == PresentStatisticsKind_CompositionFrame {
+                    seen.entry(id).or_insert('C');
+                }
+            }
+        };
+        let mut n = 0u32;
+        let mut present = || -> u64 {
+            n += 1;
+            let start = qpc();
+            loop {
+                if let Some((_, rtv, pb)) = bufs.iter().find(|b| b.2.IsAvailable().unwrap_or(0) != 0) {
+                    let g = GRAYS[(n % 2) as usize] as f32 / 255.0;
+                    ctx.ClearRenderTargetView(rtv, &[g, g, g, 1.0]);
+                    ctx.Flush();
+                    surf.SetBuffer(pb).unwrap();
+                    let id = mgr.GetNextPresentId();
+                    mgr.Present().unwrap();
+                    return id;
+                }
+                if qpc_ms(qpc() - start) > 100.0 {
+                    println!("  no buffer free for 100 ms");
+                    return 0;
+                }
+                std::thread::sleep(std::time::Duration::from_micros(200));
+            }
+        };
+        present();
+        for phase in phases.split(',') {
+            let (a, b) = phase.split_once(':').unwrap();
+            let count: f64 = b.parse().unwrap();
+            if a == "idle" || a == "cover" {
+                let occ = (a == "cover").then(|| occluder(monitor));
+                let until = qpc() + (count / qpc_ms(1)) as i64;
+                while qpc() < until {
+                    if let Some(o) = occ {
+                        let _ = InvalidateRect(o, None, true);
+                    }
+                    pump();
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                if occ.is_some() {
+                    let _ = SetWindowPos(hwnd, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                    pump();
+                }
+                drain(&mut seen);
+                println!("  {a} {count} ms");
+                continue;
+            }
+            let interval: f64 = a.parse().unwrap();
+            let mut ids = Vec::new();
+            for _ in 0..count as usize {
+                let t = qpc();
+                ids.push(present());
+                let next = t + (interval / qpc_ms(1)) as i64;
+                while qpc() < next {
+                    drain(&mut seen);
+                    pump();
+                    std::thread::sleep(std::time::Duration::from_micros(500));
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            drain(&mut seen);
+            let pattern: String = ids.iter().map(|id| *seen.get(id).unwrap_or(&'.')).collect();
+            println!("    {pattern}");
+        }
+        let _ = DestroyWindow(hwnd);
+    }
+}
+
+// gpuprobe cs12 <monitor>: can the composition swapchain API take a D3D12
+// device or command queue, and a D3D12 texture as a buffer?
+pub fn cs12(monitor: &str) {
+    use windows::Win32::Graphics::CompositionSwapchain::*;
+    use windows::Win32::Graphics::Direct3D12::*;
+    unsafe {
+        let (adapter, _output) = output_for(monitor);
+        let mut dev: Option<ID3D12Device> = None;
+        D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut dev).unwrap();
+        let dev = dev.unwrap();
+        let queue: ID3D12CommandQueue = dev.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() }).unwrap();
+        for (name, unk) in [("device", windows::core::IUnknown::from(dev.clone())), ("command queue", windows::core::IUnknown::from(queue.clone()))] {
+            let mut ptr = std::ptr::null_mut();
+            match CreatePresentationFactory(&unk, &IPresentationFactory::IID, &mut ptr) {
+                Ok(()) => {
+                    let f = IPresentationFactory::from_raw(ptr);
+                    println!("D3D12 {name}: factory made, supported {}, with independent flip {}", f.IsPresentationSupported(), f.IsPresentationSupportedWithIndependentFlip());
+                    let mgr = f.CreatePresentationManager();
+                    println!("  manager: {:?}", mgr.as_ref().map(|_| "ok"));
+                    if let Ok(mgr) = mgr {
+                        let desc = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 256, Height: 256, DepthOrArraySize: 1, MipLevels: 1, Format: DXGI_FORMAT_B8G8R8A8_UNORM, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, ..Default::default() };
+                        for (hname, hflags) in [("shared", D3D12_HEAP_FLAG_SHARED), ("shared + allow display", D3D12_HEAP_FLAG_SHARED | D3D12_HEAP_FLAG_ALLOW_DISPLAY)] {
+                            let mut res: Option<ID3D12Resource> = None;
+                            let made = dev.CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }, hflags, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut res);
+                            match made {
+                                Ok(()) => println!("  buffer from a D3D12 texture ({hname}): {:?}", mgr.AddBufferFromResource(&res.unwrap()).map(|_| "ok")),
+                                Err(e) => println!("  D3D12 texture ({hname}) not made: {e}"),
+                            }
+                        }
+                    }
+                }
+                Err(e) => println!("D3D12 {name}: {e}"),
+            }
+        }
+    }
+}
+
+// A window over the monitor's work area that paints a changing color on
+// every WM_PAINT (one per process, made on first use and shown on top).
+unsafe fn occluder(monitor: &str) -> HWND {
+    static OCC: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+    unsafe {
+        let mut h = HWND(OCC.load(std::sync::atomic::Ordering::Relaxed) as *mut _);
+        if h.0.is_null() {
+            extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+                unsafe {
+                    if m == WM_PAINT {
+                        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let mut ps = PAINTSTRUCT::default();
+                        let dc = BeginPaint(h, &mut ps);
+                        let b = CreateSolidBrush(COLORREF(0x202020 + (n % 8) * 0x080808));
+                        FillRect(dc, &ps.rcPaint, b);
+                        let _ = DeleteObject(b);
+                        let _ = EndPaint(h, &ps);
+                        return LRESULT(0);
+                    }
+                    DefWindowProcW(h, m, w, l)
+                }
+            }
+            let hinst: HINSTANCE = GetModuleHandleW(None).unwrap().into();
+            RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(proc), hInstance: hinst, lpszClassName: w!("gpuprobe-occluder"), ..Default::default() });
+            let (_, work) = monitor_rects(monitor);
+            h = CreateWindowExW(WINDOW_EX_STYLE(0), w!("gpuprobe-occluder"), w!("SVTEST-gpuprobe-occluder"), WS_OVERLAPPEDWINDOW, work.left, work.top, work.right - work.left, work.bottom - work.top, None, None, hinst, None).unwrap();
+            OCC.store(h.0 as isize, std::sync::atomic::Ordering::Relaxed);
+        }
+        let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
+        let _ = SetWindowPos(h, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        h
+    }
+}
+
+// Where the taskbar is: above or below the window in z-order, and whether
+// the window is the foreground window.
+unsafe fn taskbar(hwnd: HWND) -> String {
+    unsafe {
+        let Ok(tray) = FindWindowW(w!("Shell_TrayWnd"), None) else { return "no taskbar".into() };
+        let mut above = false;
+        let mut h = GetWindow(hwnd, GW_HWNDPREV).unwrap_or_default();
+        while !h.0.is_null() {
+            if h == tray {
+                above = true;
+                break;
+            }
+            h = GetWindow(h, GW_HWNDPREV).unwrap_or_default();
+        }
+        let mut r = RECT::default();
+        let _ = GetWindowRect(tray, &mut r);
+        let mut wr = RECT::default();
+        let _ = GetWindowRect(hwnd, &mut wr);
+        format!(
+            "window {}x{} at {},{}; foreground {}; main taskbar {} the window, visible {}, at {},{} {}x{}",
+            wr.right - wr.left, wr.bottom - wr.top, wr.left, wr.top,
+            GetForegroundWindow() == hwnd,
+            if above { "above" } else { "below" },
+            IsWindowVisible(tray).as_bool(),
+            r.left, r.top, r.right - r.left, r.bottom - r.top
+        )
     }
 }
 

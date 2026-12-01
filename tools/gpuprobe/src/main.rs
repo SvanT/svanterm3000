@@ -519,9 +519,23 @@ fn main() {
         lat::handoff(which);
         return;
     }
+    if api == "cs12" {
+        lat::cs12(which);
+        return;
+    }
+    if api == "compswap" {
+        // gpuprobe compswap <monitor> <phases> [variant]: see lat.rs.
+        lat::compswap(which, monitor.unwrap_or("16:60"), args.get(3).map_or("max", |s| s.as_str()));
+        return;
+    }
+    if api == "formats" {
+        // gpuprobe formats <monitor>: see lat.rs.
+        lat::formats(which);
+        return;
+    }
     if api == "promote" {
-        // gpuprobe promote <monitor> <phases>: see lat.rs.
-        lat::promote(which, monitor.unwrap_or("10:300"));
+        // gpuprobe promote <monitor> <phases> [variant]: see lat.rs.
+        lat::promote(which, monitor.unwrap_or("10:300"), args.get(3).map_or("d3d11-seq", |s| s.as_str()));
         return;
     }
     if api == "lat" {
