@@ -321,11 +321,6 @@ impl Renderer {
         }
     }
 
-    /// Whether the GPU draws this window (else GDI).
-    pub fn is_gpu(&self) -> bool {
-        self.gpu.is_some()
-    }
-
     /// Whether a frame can be shown now without waiting for a free buffer
     /// (GPU renderer; GDI always can).
     pub fn ready(&mut self) -> bool {
@@ -343,6 +338,12 @@ impl Renderer {
     /// (see gpu::Backend::direct); None on the CPU renderer or when unknown.
     pub fn direct(&mut self, frame: std::time::Duration) -> Option<bool> {
         self.gpu.as_mut()?.direct(frame.as_secs_f64() * 1000.0)
+    }
+
+    /// GPU renderer: whether keep-alive presents and promotion bursts help
+    /// (see gpu::Backend::latency_aids); false on the CPU renderer.
+    pub fn latency_aids(&self) -> bool {
+        self.gpu.as_ref().is_some_and(|g| g.latency_aids())
     }
 
     /// GPU renderer: present the current frame again. Windows shows a swap

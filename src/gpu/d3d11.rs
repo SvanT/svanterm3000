@@ -383,6 +383,10 @@ impl Backend for D3d11 {
         self.out.direct(frame_ms)
     }
 
+    fn latency_aids(&self) -> bool {
+        self.out.latency_aids()
+    }
+
     fn kick(&mut self) {
         unsafe {
             if self.kick.is_none() {

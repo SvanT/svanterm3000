@@ -736,15 +736,16 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             with_app(&mut |app| {
                 app.last_input = Instant::now();
                 app.echo_from = Some(app.settled);
-                if app.renderer.is_gpu() && latency_aid("SVKEEPALIVE") {
+                if app.renderer.latency_aids() && latency_aid("SVKEEPALIVE") {
                     SetTimer(hwnd, KEEP_TIMER, keep_every_ms(), None);
                     // Quiet for a while: Windows will want its ~100 presents.
                     if app.last_present.elapsed() > std::time::Duration::from_secs(2) && latency_aid("SVPROMOTE") {
                         let _ = app.start_promote();
                     }
                 }
-                // Wake the GPU for the echo.
-                if matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN) && latency_aid("SVKICK") {
+                // Wake the GPU for the echo (a DXGI swap chain's aid: with the
+                // composition swapchain it measured no gain).
+                if matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN) && app.renderer.latency_aids() && latency_aid("SVKICK") {
                     app.renderer.kick();
                 }
             });

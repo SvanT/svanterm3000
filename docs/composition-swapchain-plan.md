@@ -200,6 +200,16 @@ wake-up on keydown if it still measures as a gain. `direct()` and the
 present log's S lines come from the API's statistics; `screen.ps1` keeps
 working.
 
+Done 2026-12-01: `Backend::latency_aids()` (false for the composition
+presenter) gates the keep-alive, promotion and the GPU wake-up. Posted
+keys after 0.3-20 s pauses, 2 rounds each, composition presenter: with
+the wake-up 157/160 direct, key -> shown p50 8.54 / 9.40 ms (one 64 ms
+outlier from the server side: key -> present); without it 156/160,
+key -> shown p50 8.16 / 7.95, present -> shown p50 1.9-2.4 ms either way:
+no gain, so it's off with this presenter. No keep-alive or promotion
+presents at all; process CPU 1.1-1.2 s per 67 s run (DXGI with its aids:
+1.75-2.95 s). Every direct echo has its S line in the present log.
+
 ### 4. Measure
 
 On the panel, and the 4K with permission; all GPU windows maximized like

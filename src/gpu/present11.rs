@@ -45,6 +45,10 @@ pub(super) trait Presenter {
     fn lost(&mut self) -> bool {
         false
     }
+    /// See Backend::latency_aids.
+    fn latency_aids(&self) -> bool {
+        true
+    }
     /// Let go of the views into the buffers (before the context's state is
     /// cleared, on resize and when the backend goes away).
     fn release(&mut self);
@@ -396,6 +400,10 @@ impl Presenter for Comp {
 
     fn lost(&mut self) -> bool {
         unsafe { WaitForSingleObject(self.lost_event, 0) == WAIT_OBJECT_0 }
+    }
+
+    fn latency_aids(&self) -> bool {
+        false
     }
 
     fn release(&mut self) {

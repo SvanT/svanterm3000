@@ -98,6 +98,12 @@ pub trait Backend {
     fn direct(&mut self, _frame_ms: f64) -> Option<bool> {
         None
     }
+    /// Whether the window needs keep-alive presents and promotion bursts to
+    /// stay on the direct path (a DXGI swap chain does; the composition
+    /// swapchain doesn't: measured, plan step 2).
+    fn latency_aids(&self) -> bool {
+        true
+    }
     // The rest is for the bench (--bench-render): checking and timing frames.
     /// Bench: keep a copy of each presented frame (see presented).
     #[cfg_attr(not(feature = "bench"), allow(dead_code))]
@@ -477,6 +483,10 @@ impl Grid {
 
     pub fn direct(&mut self, frame_ms: f64) -> Option<bool> {
         self.backend.direct(frame_ms)
+    }
+
+    pub fn latency_aids(&self) -> bool {
+        self.backend.latency_aids()
     }
 
     /// Present the frame again unchanged (see Renderer::keep_alive).
