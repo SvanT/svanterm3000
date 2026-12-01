@@ -11,7 +11,7 @@ path = "src/main.rs"
 
 [dependencies]
 ash = { version = "0.38", default-features = false, features = ["loaded", "std"], optional = true }
-base64 = "0.22"
+base64 = "0.23"
 hmac = "0.12"
 naga = { version = "30.0.2", features = ["glsl-in", "spv-out"], optional = true }
 png = "0.17"
