@@ -229,6 +229,15 @@ at ~45 ms in all three, the GPU takes over at ~220 ms (D3D11) / ~290 ms
 
 ### 6. Ship
 
+Done 2026-12-01. D3D12 is the default (`gpu::backend_name`); D3D11 when
+D3D12 can't be made (still before the window has a swap chain), then GDI;
+GDI in remote desktop sessions (`SM_REMOTESESSION`) and for
+`SVRENDERER=gdi` or an unknown value. Checked on the panel (bench log's G
+line): no setting -> D3D12; bench `SVFAIL=d3d12` -> D3D11; `gdi`,
+`SVPRESENT=gdi` (the latency tools) and a typo -> GDI. `--bench-features`
+on the default: 0 of 156 comparisons differ. Untested: a real remote
+desktop session.
+
 Make D3D12 the default in `build.cmd`'s installed build, keep
 `SVRENDERER=d3d11|gdi` as the way back, update the README and memory notes.
 

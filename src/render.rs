@@ -39,7 +39,8 @@ pub struct Renderer {
     band: Vec<u32>,
     // Where finished lines go: the window (GDI) or a swap chain.
     target: Target,
-    // SVRENDERER=d3d12|d3d11: the GPU draws the cells instead (src/gpu).
+    // The GPU renderer (D3D12 unless SVRENDERER says otherwise, src/gpu):
+    // it draws the cells instead.
     gpu: Option<crate::gpu::Grid>,
     // The GPU renderer while it's made on another thread (GDI draws, unless
     // a swap chain has drawn the window: then GDI can't any more).
@@ -247,7 +248,8 @@ impl Renderer {
                 {
                     let hwnd = HWND(self.hwnd as *mut _);
                     let wrong = self.gpu.as_mut().is_some_and(|g| g.wrong_gpu(hwnd));
-                    crate::presentlog::line(format_args!("G {}", if wrong { "wrong-gpu" } else { "same-gpu" }));
+                    let name = self.gpu.as_ref().map_or("", |g| g.name.as_str());
+                    crate::presentlog::line(format_args!("G {} {name}", if wrong { "wrong-gpu" } else { "same-gpu" }));
                     let warp = self.losses >= 3;
                     self.lose_at = std::env::var("SVLOSE").ok().and_then(|v| v.parse().ok()).filter(|_| !warp).map(|ms| std::time::Instant::now() + std::time::Duration::from_millis(ms));
                 }

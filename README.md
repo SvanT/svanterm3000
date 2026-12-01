@@ -1,8 +1,9 @@
 # svanterm3000
 
 A Windows terminal for one workflow: ssh to a server and work in tmux. Win32
-window, CPU rendering presented with GDI, the libghostty-vt terminal core,
-and a built-in SSH client (russh). All windows share one SSH connection.
+window, a GPU renderer on Direct3D 12 (GDI as the fallback), the
+libghostty-vt terminal core, and a built-in SSH client (russh). All windows
+share one SSH connection.
 
 ## Prerequisites
 
@@ -60,14 +61,21 @@ target\release\svanterm3000.exe --exec "sh /tmp/some-test.sh" --title SVTEST-x
 window a unique title for test tools. Keypress latency, CPU and memory are
 measured with `tools\latency` (see its README).
 
-## GPU renderer (opt-in)
+## Renderer
 
-GDI draws by default. `SVRENDERER=d3d12` (or `d3d11`) draws with the GPU
-instead: the same pixels, shown straight on the screen (a hardware overlay)
-rather than through the compositor, which is a frame sooner on the 240 Hz
-panel, and tear-free. GDI draws the window's first frames while the GPU
-device is made on another thread (~0.2 s). See `docs\gpu-renderer-plan.md`
-for the measurements and what's left before it becomes the default.
+The GPU draws with Direct3D 12: the same pixels as the CPU renderer, shown
+straight on the screen (a hardware overlay) rather than through the
+compositor, which is ~2.5 ms sooner on the 240 Hz panel, and tear-free.
+GDI draws the window's first frames while the GPU device is made on another
+thread (~0.3 s). `SVRENDERER` picks another renderer:
+
+- `d3d11`: Direct3D 11 (also used when Direct3D 12 can't be made);
+- `gdi`: CPU rendering presented with GDI (also the default in remote
+  desktop sessions, and for any value it doesn't know);
+- `warp`: Direct3D 11 on the CPU (used after a GPU is lost three times in
+  a row; GDI can't draw a window a swap chain has drawn).
+
+See `docs\gpu-renderer-plan.md` for the measurements.
 
 ## Benchmark the renderer
 
@@ -112,7 +120,8 @@ vblanks and every draw over 2.5 ms (`tools\latency\screen.ps1` reads it),
 `SVBENCHGAP=<ms>` spaces `--bench-render`'s frames (a GPU that presents
 straight to the screen waits for the vblank otherwise), and
 `SVKEEPALIVE=0`, `SVPROMOTE=0`, `SVKICK=0` turn off the GPU renderer's
-latency aids to compare.
+latency aids to compare, and `SVFAIL=d3d12` makes Direct3D 12 fail (the
+window falls back to Direct3D 11).
 `SVCONNECT=<addr:port>` connects through a test relay instead of the
 server (the server's host key is still checked; see
 `tools\latency\drop.ps1`). `SVPROFILE=<file>` samples the SSH thread's stack (or the window thread's,

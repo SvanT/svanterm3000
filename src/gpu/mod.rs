@@ -1,5 +1,5 @@
-// GPU grid renderer (SVRENDERER=d3d12 or d3d11; bench builds also vulkan or
-// gl, and the older SVPRESENT; GDI draws when it's unset): the CPU only
+// GPU grid renderer (D3D12 by default; SVRENDERER=d3d11, or gdi for none;
+// bench builds also vulkan or gl, and the older SVPRESENT): the CPU only
 // says what each cell holds; one full-screen pass on the GPU (grid.hlsl)
 // draws every pixel, in the same order and with the same integer blend as
 // render.rs's draw_row, so the two match pixel for pixel.
@@ -114,22 +114,28 @@ pub trait Backend {
     fn read(&mut self, f: &Frame) -> Vec<u32>;
 }
 
-/// The GPU renderer asked for: SVRENDERER=d3d12|d3d11 (warp: D3D11 on the
-/// CPU, as after lost devices; bench builds: also
-/// vulkan|gl, and SVPRESENT, its older name). None: GDI, still the default
-/// (docs/gpu-renderer-plan.md, step 6 makes the GPU the default).
+/// The GPU renderer to use: SVRENDERER=d3d12 (the default), d3d11, warp
+/// (D3D11 on the CPU, as after lost devices) or gdi (none); bench builds
+/// also vulkan|gl, and SVPRESENT, its older name, where any other value
+/// (gdi, dxgi) means none. None: GDI draws. Remote desktop sessions default
+/// to GDI: there's no local screen for a swap chain to reach directly, and
+/// the GPU path is untested there.
 pub fn backend_name() -> Option<String> {
     let mut m = std::env::var("SVRENDERER").ok();
     if cfg!(feature = "bench") && m.is_none() {
         m = std::env::var("SVPRESENT").ok();
     }
-    let m = m?;
+    let remote = || unsafe { windows::Win32::UI::WindowsAndMessaging::GetSystemMetrics(windows::Win32::UI::WindowsAndMessaging::SM_REMOTESESSION) != 0 };
+    let m = m.unwrap_or_else(|| if remote() { "gdi" } else { "d3d12" }.into());
     let known = matches!(m.as_str(), "d3d11" | "d3d12" | "warp") || (cfg!(feature = "bench") && matches!(m.as_str(), "vulkan" | "gl"));
     known.then_some(m)
 }
 
 pub struct Grid {
     backend: Box<dyn Backend>,
+    // Bench: which renderer was made (SVRENDERER's names).
+    #[cfg_attr(not(feature = "bench"), allow(dead_code))]
+    pub name: String,
     // Each glyph's layers, as the cell's glyph word.
     glyphs: HashMap<*const Glyph, u32>,
     layers: usize,
@@ -224,6 +230,14 @@ impl Grid {
                     _ => break,
                 }
             }
+            // No D3D12 (an older GPU or driver): D3D11, still before the
+            // window has a swap chain, then GDI if that fails too.
+            if name == "d3d12" {
+                if let Err(e) = &made {
+                    eprintln!("D3D12 renderer unavailable, trying D3D11: {e}");
+                    made = Grid::new(hwnd, "d3d11");
+                }
+            }
             let _ = tx.send(made.map(Made));
             unsafe {
                 let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(hwnd, READY, windows::Win32::Foundation::WPARAM(0), windows::Win32::Foundation::LPARAM(0));
@@ -234,6 +248,9 @@ impl Grid {
 
     pub fn new(hwnd: windows::Win32::Foundation::HWND, name: &str) -> windows::core::Result<Grid> {
         let backend: Box<dyn Backend> = match name {
+            // Bench: SVFAIL=d3d12 makes D3D12 fail, to check the fallback.
+            #[cfg(feature = "bench")]
+            "d3d12" if std::env::var("SVFAIL").is_ok_and(|v| v == "d3d12") => return Err(windows::Win32::Foundation::E_FAIL.into()),
             "d3d12" => Box::new(d3d12::D3d12::new(hwnd)?),
             #[cfg(feature = "bench")]
             "vulkan" => Box::new(vulkan::Vulkan::new(hwnd).map_err(|e| windows::core::Error::new(windows::core::HRESULT(-1), e))?),
@@ -246,6 +263,7 @@ impl Grid {
         };
         let mut g = Grid {
             backend,
+            name: name.to_string(),
             glyphs: HashMap::new(),
             layers: 0,
             shelf: (0, 0, 0),
