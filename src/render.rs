@@ -41,8 +41,19 @@ pub struct Renderer {
     target: Target,
     // SVRENDERER=d3d12|d3d11: the GPU draws the cells instead (src/gpu).
     gpu: Option<crate::gpu::Grid>,
-    // The GPU renderer while it's made on another thread (GDI draws).
+    // The GPU renderer while it's made on another thread (GDI draws, unless
+    // a swap chain has drawn the window: then GDI can't any more).
     pending: Option<crate::gpu::Pending>,
+    // The window, the GPU renderer asked for, whether a swap chain has
+    // drawn the window, and devices lost in a row (see recover).
+    hwnd: isize,
+    backend: Option<String>,
+    swapped: bool,
+    losses: u32,
+    gpu_since: Option<std::time::Instant>,
+    // Bench: SVLOSE=<ms>, when to make the device go away.
+    #[cfg(feature = "bench")]
+    lose_at: Option<std::time::Instant>,
     last_frame: crate::gpu::Frame,
     #[cfg(feature = "bench")]
     pub stats: Stats,
@@ -148,6 +159,13 @@ impl Renderer {
                 target: Target::new(hwnd),
                 gpu: None,
                 pending: crate::gpu::backend_name().filter(|_| !hwnd.0.is_null()).map(|name| crate::gpu::Grid::start(hwnd, name)),
+                hwnd: hwnd.0 as isize,
+                backend: crate::gpu::backend_name(),
+                swapped: false,
+                losses: 0,
+                gpu_since: None,
+                #[cfg(feature = "bench")]
+                lose_at: None,
                 last_frame: Default::default(),
                 #[cfg(feature = "bench")]
                 stats: Stats::default(),
@@ -221,15 +239,67 @@ impl Renderer {
                     g.resize(self.w, self.h);
                 }
                 self.gpu = Some(g);
+                self.swapped = true;
+                self.gpu_since = Some(std::time::Instant::now());
                 self.on_screen.clear();
                 crate::presentlog::mark("gpu-ready");
+                #[cfg(feature = "bench")]
+                {
+                    let hwnd = HWND(self.hwnd as *mut _);
+                    let wrong = self.gpu.as_mut().is_some_and(|g| g.wrong_gpu(hwnd));
+                    crate::presentlog::line(format_args!("G {}", if wrong { "wrong-gpu" } else { "same-gpu" }));
+                    let warp = self.losses >= 3;
+                    self.lose_at = std::env::var("SVLOSE").ok().and_then(|v| v.parse().ok()).filter(|_| !warp).map(|ms| std::time::Instant::now() + std::time::Duration::from_millis(ms));
+                }
                 true
+            }
+            // Before any swap chain GDI keeps drawing; after one, try again.
+            Err(e) if self.swapped => {
+                eprintln!("GPU renderer unavailable: {e}");
+                #[cfg(feature = "bench")]
+                crate::presentlog::line(format_args!("E {e}"));
+                self.recover();
+                false
             }
             Err(e) => {
                 eprintln!("GPU renderer unavailable, drawing with GDI: {e}");
                 false
             }
         }
+    }
+
+    /// The window moved to another monitor: if another GPU drives it (hybrid
+    /// graphics), make the renderer again on that GPU (drawing on one GPU
+    /// for another's monitor copies every frame across).
+    pub fn monitor_changed(&mut self) {
+        let hwnd = HWND(self.hwnd as *mut _);
+        if self.gpu.as_mut().is_some_and(|g| g.wrong_gpu(hwnd)) {
+            self.gpu = None;
+            crate::presentlog::mark("gpu-moved");
+            let name = self.backend.clone().unwrap_or_else(|| "d3d11".into());
+            self.pending = Some(crate::gpu::Grid::start(hwnd, name));
+        }
+    }
+
+    /// The GPU device is gone: make the renderer again for this window, on
+    /// another thread (~0.2 s; GDI can't draw a window that had a swap
+    /// chain, so it shows its last frame meanwhile). After two devices lost
+    /// or not made within 30 s of each other, D3D11 on the CPU (WARP).
+    fn recover(&mut self) {
+        self.gpu = None;
+        // Losses count when they come close together: a device that ran a
+        // while (until a driver update, say) starts the count again.
+        if self.gpu_since.take().is_some_and(|t| t.elapsed() > std::time::Duration::from_secs(30)) {
+            self.losses = 0;
+        }
+        self.losses += 1;
+        crate::presentlog::mark("gpu-lost");
+        let name = if self.losses >= 3 { "warp".to_string() } else { self.backend.clone().unwrap_or_else(|| "d3d11".into()) };
+        if self.losses > 3 {
+            eprintln!("GPU renderer: WARP failed too; the window can't be drawn");
+            return;
+        }
+        self.pending = Some(crate::gpu::Grid::start(HWND(self.hwnd as *mut _), name));
     }
 
     /// Bench: wait for the GPU renderer, if one is being made.
@@ -322,6 +392,20 @@ impl Renderer {
         if self.w <= 0 || self.h <= 0 {
             return;
         }
+        #[cfg(feature = "bench")]
+        if self.lose_at.is_some_and(|t| std::time::Instant::now() >= t) {
+            self.lose_at = None;
+            if let Some(g) = self.gpu.as_mut() {
+                g.lose();
+            }
+        }
+        if self.gpu.as_mut().is_some_and(|g| g.lost()) {
+            self.recover();
+        }
+        // A new GPU renderer is being made for a window GDI can't draw.
+        if self.gpu.is_none() && self.swapped {
+            return;
+        }
         unsafe {
             mark!(t_update);
             if ghostty_render_state_update(rs.raw, term.raw()) != GhosttyResult_GHOSTTY_SUCCESS {
@@ -342,6 +426,11 @@ impl Renderer {
                 rs.get(GhosttyRenderStateData_GHOSTTY_RENDER_STATE_DATA_COLS, &mut cols);
                 rs.get(GhosttyRenderStateData_GHOSTTY_RENDER_STATE_DATA_ROWS, &mut rows);
                 full |= g.set_size(cols as u32, rows as u32); // a new size loses the cells
+                if g.nearly_full() {
+                    g.fonts_changed();
+                    full = true;
+                    crate::presentlog::mark("atlas-reset");
+                }
             }
             if !full && dirty == GhosttyRenderStateDirty_GHOSTTY_RENDER_STATE_DIRTY_FALSE && cur == self.prev_cursor && self.hover == self.prev_hover {
                 return;

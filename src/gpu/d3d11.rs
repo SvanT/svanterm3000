@@ -41,6 +41,10 @@ pub struct D3d11 {
     captured: Option<Vec<u32>>,
     // Present without waiting for a free buffer (keep-alive presents).
     no_wait: bool,
+    // The device is gone (see Backend::lost).
+    lost: bool,
+    // Bench: the present log's watch of the swap chain (ends when dropped).
+    _watch: crate::presentlog::Watch,
     // Signalled when a buffer is free; ticket: one taken and not yet used.
     waitable: HANDLE,
     ticket: bool,
@@ -146,10 +150,15 @@ fn texture(dev: &ID3D11Device, w: u32, h: u32, format: DXGI_FORMAT) -> Result<(I
 }
 
 impl D3d11 {
-    pub fn new(hwnd: HWND) -> Result<D3d11> {
+    /// On the GPU driving the window's monitor, or on the CPU (WARP).
+    pub fn new_on(hwnd: HWND, warp: bool) -> Result<D3d11> {
         unsafe {
-            let adapter = adapter_for(hwnd);
-            let driver = if adapter.is_some() { D3D_DRIVER_TYPE_UNKNOWN } else { D3D_DRIVER_TYPE_HARDWARE };
+            let adapter = if warp { None } else { adapter_for(hwnd) };
+            let driver = match (warp, adapter.is_some()) {
+                (true, _) => D3D_DRIVER_TYPE_WARP,
+                (false, true) => D3D_DRIVER_TYPE_UNKNOWN,
+                (false, false) => D3D_DRIVER_TYPE_HARDWARE,
+            };
             let (mut dev, mut ctx) = (None, None);
             D3D11CreateDevice(adapter.as_ref(), driver, HMODULE::default(), D3D11_CREATE_DEVICE_SINGLETHREADED, None, D3D11_SDK_VERSION, Some(&mut dev), None, Some(&mut ctx))?;
             let (dev, ctx): (ID3D11Device, ID3D11DeviceContext) = (dev.unwrap(), ctx.unwrap());
@@ -174,7 +183,7 @@ impl D3d11 {
             let mut raster = None;
             dev.CreateRasterizerState(&rd, Some(&mut raster))?;
             f.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER)?;
-            crate::presentlog::watch(&sc.cast()?);
+            let watch = crate::presentlog::watch(&sc.cast()?);
             let (vsb, psb) = shaders()?;
             let (mut vs, mut ps) = (None, None);
             dev.CreateVertexShader(&vsb, None, Some(&mut vs))?;
@@ -204,6 +213,8 @@ impl D3d11 {
                 kick: None,
                 last_present: (0, 0),
                 no_wait: false,
+                lost: false,
+                _watch: watch,
                 waitable,
                 ticket: false,
                 w: 0,
@@ -349,8 +360,10 @@ impl Backend for D3d11 {
                 let _ = windows::Win32::System::Threading::WaitForSingleObject(self.waitable, 1000);
             }
             // A skipped keep-alive keeps its ticket.
-            if self.sc.Present1(0, flags, &params).is_ok() {
-                self.ticket = false;
+            match self.sc.Present1(0, flags, &params).ok() {
+                Ok(()) => self.ticket = false,
+                Err(e) if e.code() == DXGI_ERROR_DEVICE_REMOVED || e.code() == DXGI_ERROR_DEVICE_RESET => self.lost = true,
+                Err(_) => {}
             }
             crate::presentlog::mark("present-done");
             crate::presentlog::presented(&self.sc.cast().unwrap());
@@ -372,6 +385,22 @@ impl Backend for D3d11 {
             self.ticket = unsafe { windows::Win32::System::Threading::WaitForSingleObject(self.waitable, 0) } == WAIT_OBJECT_0;
         }
         self.ticket
+    }
+
+    fn lost(&mut self) -> bool {
+        self.lost |= unsafe { self.dev.GetDeviceRemovedReason() }.is_err();
+        self.lost
+    }
+
+    fn adapter(&mut self) -> Option<i64> {
+        let a = unsafe { self.dev.cast::<IDXGIDevice>().ok()?.GetAdapter().ok()?.GetDesc().ok()? };
+        // WARP isn't tied to a monitor's GPU.
+        (a.VendorId != 0x1414).then(|| super::luid(a.AdapterLuid))
+    }
+
+    fn lose(&mut self) {
+        // D3D11 has no way to remove its device: only the app's side of it.
+        self.lost = true;
     }
 
     fn keep_alive(&mut self, f: &Frame) {
@@ -456,6 +485,19 @@ impl Backend for D3d11 {
             }
             self.ctx.Unmap(&st, 0);
             v
+        }
+    }
+}
+
+// Release the swap chain for good when dropped (a new renderer for the same
+// window can only make its swap chain once the old one is gone): D3D11
+// destroys objects lazily, after the context lets go of them.
+impl Drop for D3d11 {
+    fn drop(&mut self) {
+        unsafe {
+            self.rtv = None;
+            self.ctx.ClearState();
+            self.ctx.Flush();
         }
     }
 }

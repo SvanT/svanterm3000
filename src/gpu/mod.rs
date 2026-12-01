@@ -68,6 +68,18 @@ pub trait Backend {
     /// ~0.15 ms longer to finish a frame, and a keypress's echo arrives a few
     /// ms after it (measured with gpuprobe lat ...-kickN).
     fn kick(&mut self) {}
+    /// The device is gone (a driver update or reset, the GPU removed): the
+    /// renderer must be made again (see Renderer::draw).
+    fn lost(&mut self) -> bool {
+        false
+    }
+    /// The GPU the device runs on (None: unknown, or WARP).
+    fn adapter(&mut self) -> Option<i64> {
+        None
+    }
+    /// Bench: make the device go away (SVLOSE), to test recovering.
+    #[cfg_attr(not(feature = "bench"), allow(dead_code))]
+    fn lose(&mut self) {}
     /// Whether a frame can be presented now without waiting for a buffer.
     /// A backend that says so keeps that buffer for the next present.
     fn ready(&mut self) -> bool {
@@ -102,7 +114,8 @@ pub trait Backend {
     fn read(&mut self, f: &Frame) -> Vec<u32>;
 }
 
-/// The GPU renderer asked for: SVRENDERER=d3d12|d3d11 (bench builds: also
+/// The GPU renderer asked for: SVRENDERER=d3d12|d3d11 (warp: D3D11 on the
+/// CPU, as after lost devices; bench builds: also
 /// vulkan|gl, and SVPRESENT, its older name). None: GDI, still the default
 /// (docs/gpu-renderer-plan.md, step 6 makes the GPU the default).
 pub fn backend_name() -> Option<String> {
@@ -111,7 +124,7 @@ pub fn backend_name() -> Option<String> {
         m = std::env::var("SVPRESENT").ok();
     }
     let m = m?;
-    let known = matches!(m.as_str(), "d3d11" | "d3d12") || (cfg!(feature = "bench") && matches!(m.as_str(), "vulkan" | "gl"));
+    let known = matches!(m.as_str(), "d3d11" | "d3d12" | "warp") || (cfg!(feature = "bench") && matches!(m.as_str(), "vulkan" | "gl"));
     known.then_some(m)
 }
 
@@ -124,6 +137,9 @@ pub struct Grid {
     shelf: (u32, u32, u32), // x, y, height of the current shelf
     luts: HashMap<u32, u32>,
     lut_count: u32,
+    // When the atlas (its height in use), the layers or the blend tables
+    // reach these, everything is cleared and drawn again (see nearly_full).
+    limits: (u32, usize, u32),
     reach: (u32, u32),
     cols: u32,
     rows: u32,
@@ -195,7 +211,20 @@ impl Grid {
         let h = hwnd.0 as isize;
         let _ = std::thread::Builder::new().name("gpu init".into()).spawn(move || {
             let hwnd = windows::Win32::Foundation::HWND(h as *mut _);
-            let _ = tx.send(Grid::new(hwnd, &name).map(Made));
+            // Right after a device was lost, D3D12 can hand back that same
+            // (removed) device until the last reference to it is gone: wait
+            // a little and try again.
+            let mut made = Grid::new(hwnd, &name);
+            for _ in 0..5 {
+                match &made {
+                    Err(e) if e.code() == windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_REMOVED => {
+                        std::thread::sleep(std::time::Duration::from_millis(100));
+                        made = Grid::new(hwnd, &name);
+                    }
+                    _ => break,
+                }
+            }
+            let _ = tx.send(made.map(Made));
             unsafe {
                 let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(hwnd, READY, windows::Win32::Foundation::WPARAM(0), windows::Win32::Foundation::LPARAM(0));
             }
@@ -210,7 +239,10 @@ impl Grid {
             "vulkan" => Box::new(vulkan::Vulkan::new(hwnd).map_err(|e| windows::core::Error::new(windows::core::HRESULT(-1), e))?),
             #[cfg(feature = "bench")]
             "gl" => Box::new(opengl::Gl::new(hwnd).map_err(|e| windows::core::Error::new(windows::core::HRESULT(-1), e))?),
-            _ => Box::new(d3d11::D3d11::new(hwnd)?),
+            // D3D11 on the CPU (WARP): when no GPU device can be made after
+            // one was lost (GDI can't draw a window that had a swap chain).
+            "warp" => Box::new(d3d11::D3d11::new_on(hwnd, true)?),
+            _ => Box::new(d3d11::D3d11::new_on(hwnd, false)?),
         };
         let mut g = Grid {
             backend,
@@ -219,6 +251,7 @@ impl Grid {
             shelf: (0, 0, 0),
             luts: HashMap::new(),
             lut_count: 0,
+            limits: Self::limits(),
             reach: (0, 1),
             cols: 0,
             rows: 0,
@@ -242,6 +275,29 @@ impl Grid {
         self.lut_count = 0;
         self.reach = (0, 1);
         self.add_lut_rows(&Lut::linear());
+    }
+
+    /// ⅞ of the atlas, the layers and the blend tables, so a frame's new
+    /// glyphs and colors still fit before the next check. Bench builds:
+    /// SVATLASLIMIT=<atlas rows>,<layers>,<blend tables> to test resets.
+    fn limits() -> (u32, usize, u32) {
+        let default = (ATLAS / 8 * 7, MAX_LAYERS / 8 * 7, MAX_LUTS / 8 * 7);
+        #[cfg(feature = "bench")]
+        if let Some(l) = std::env::var("SVATLASLIMIT").ok().and_then(|v| {
+            let n: Vec<u32> = v.split(',').filter_map(|p| p.parse().ok()).collect();
+            (n.len() == 3).then(|| (n[0], n[1] as usize, n[2]))
+        }) {
+            return l;
+        }
+        default
+    }
+
+    /// Whether the atlas, the glyph layers or the blend tables are nearly
+    /// used up: then fonts_changed() clears them all and everything is drawn
+    /// again (else new glyphs would be drawn without their pixels, and new
+    /// colors without their blend table).
+    pub fn nearly_full(&self) -> bool {
+        self.shelf.1 + self.shelf.2 >= self.limits.0 || self.layers >= self.limits.1 || self.lut_count >= self.limits.2
     }
 
     /// The grid's size; a new size loses the cells (the caller redraws all).
@@ -379,6 +435,23 @@ impl Grid {
         self.backend.kick();
     }
 
+    pub fn lost(&mut self) -> bool {
+        self.backend.lost()
+    }
+
+    /// Whether the window's monitor is driven by another GPU than the one
+    /// this renders on (hybrid graphics): then it should be made again there.
+    pub fn wrong_gpu(&mut self, hwnd: windows::Win32::Foundation::HWND) -> bool {
+        let Some(mine) = self.backend.adapter() else { return false };
+        let theirs = d3d11::adapter_for(hwnd).and_then(|a| unsafe { a.GetDesc() }.ok()).map(|d| luid(d.AdapterLuid));
+        theirs.is_some_and(|t| t != mine)
+    }
+
+    #[cfg(feature = "bench")]
+    pub fn lose(&mut self) {
+        self.backend.lose();
+    }
+
     pub fn ready(&mut self) -> bool {
         self.backend.ready()
     }
@@ -450,4 +523,9 @@ pub(super) fn dxgi_direct(sc: &windows::Win32::Graphics::Dxgi::IDXGISwapChain, (
     }
     // DXGI doesn't keep a composed swap chain's statistics up.
     (qpc_ms(qpc() - at) > 3.0 * frame_ms).then_some(false)
+}
+
+/// An adapter's LUID as one number.
+pub(super) fn luid(l: windows::Win32::Foundation::LUID) -> i64 {
+    (l.HighPart as i64) << 32 | l.LowPart as i64
 }

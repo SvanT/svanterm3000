@@ -163,6 +163,9 @@ struct App {
     // refresh-rate presents are left to get onto an overlay.
     last_present: Instant,
     promote: u32,
+    // When refresh-rate presents last ran out without the window going on an
+    // overlay (no overlay there, or WARP): don't try again for a while.
+    promote_failed: Option<Instant>,
     // The next glyph to make ahead of use (see PREWARM_TIMER).
     prewarm: u32,
     // Where the cursor was at the last key press, until its echo is drawn.
@@ -290,6 +293,9 @@ impl App {
     // GPU renderer: present at the refresh rate until the window is on an
     // overlay (see PROMOTE_PRESENTS).
     fn start_promote(&mut self) {
+        if self.promote_failed.is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(30)) {
+            return;
+        }
         if self.promote == 0 {
             self.promote = PROMOTE_PRESENTS;
             pacer_schedule(Instant::now());
@@ -302,6 +308,7 @@ impl App {
         }
         if self.renderer.direct(self.frame) == Some(true) {
             self.promote = 0;
+            self.promote_failed = None;
             return;
         }
         // Never just before an echo: it would queue behind this present
@@ -313,6 +320,9 @@ impl App {
             }
             self.last_present = Instant::now();
             self.promote -= 1;
+            if self.promote == 0 {
+                self.promote_failed = Some(Instant::now());
+            }
         }
         if self.promote > 0 {
             pacer_schedule((self.last_present + self.frame).max(Instant::now() + std::time::Duration::from_millis(1)));
@@ -328,6 +338,7 @@ impl App {
             }
             self.monitor = monitor.0 as isize;
             self.frame = refresh_interval(monitor);
+            self.renderer.monitor_changed();
         }
         self.refresh_fonts();
     }
@@ -1155,6 +1166,7 @@ fn open_window() -> bool {
                     prewarm: 0,
                     last_present: Instant::now(),
                     promote: 0,
+                    promote_failed: None,
                     echo_from: None,
                     settled: (0, 0),
                     started: Instant::now(),

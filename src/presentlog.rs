@@ -117,16 +117,31 @@ mod imp {
     struct Sendable(IDXGISwapChain);
     unsafe impl Send for Sendable {}
 
-    /// Polls a swap chain's frame statistics for as long as the log is open.
-    pub fn watch(sc: &IDXGISwapChain) {
+    /// Stops watching (and lets go of the swap chain) when dropped: a new
+    /// swap chain for the same window can only be made once it's gone.
+    pub struct Watch(Option<std::sync::Arc<std::sync::atomic::AtomicBool>>);
+
+    impl Drop for Watch {
+        fn drop(&mut self) {
+            if let Some(stop) = &self.0 {
+                stop.store(true, std::sync::atomic::Ordering::Release);
+            }
+        }
+    }
+
+    /// Polls a swap chain's frame statistics while the log is open, until
+    /// the returned Watch is dropped.
+    pub fn watch(sc: &IDXGISwapChain) -> Watch {
         if !enabled() {
-            return;
+            return Watch(None);
         }
         let sc = Sendable(sc.clone());
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stopped = stop.clone();
         std::thread::spawn(move || {
             let sc = sc;
             let mut last = 0;
-            loop {
+            while !stopped.load(std::sync::atomic::Ordering::Acquire) {
                 let mut s = DXGI_FRAME_STATISTICS::default();
                 if unsafe { sc.0.GetFrameStatistics(&mut s) }.is_ok() && s.PresentCount != last {
                     last = s.PresentCount;
@@ -135,6 +150,7 @@ mod imp {
                 std::thread::sleep(std::time::Duration::from_micros(500));
             }
         });
+        Watch(Some(stop))
     }
 }
 
@@ -146,5 +162,8 @@ mod imp {
     pub fn mark(_: &str) {}
     pub fn frame() {}
     pub fn presented(_: &IDXGISwapChain) {}
-    pub fn watch(_: &IDXGISwapChain) {}
+    pub struct Watch;
+    pub fn watch(_: &IDXGISwapChain) -> Watch {
+        Watch
+    }
 }

@@ -115,6 +115,32 @@ new glyphs, slowest draw 3.6-5.5 ms (was 9-11).
 
 ### 3. Robustness
 
+Done 2026-12-01 except one device for all windows (deferred: memory only):
+- **Lost device:** a backend notices it (Present's error, or the device's
+  removed reason) and the renderer makes a new one for the same window on
+  the init thread, drawing nothing meanwhile (GDI can't); a device that
+  comes back already removed (D3D12 hands out one device per GPU while the
+  old one is still referenced) is tried again 100 ms later, up to 5 times.
+  After three losses within 30 s of each other: D3D11 on the CPU (WARP,
+  pixel-exact but ~61-67 ms a full panel frame, ~10 ms typing). Tested with
+  SVLOSE (bench: D3D12 really removes its device, D3D11 only says so): new
+  device after ~280 ms (D3D12) / ~30 ms (D3D11), WARP after the third loss.
+  Refresh-rate presents that don't get the window onto an overlay (WARP,
+  or a screen without one) aren't tried again for 30 s (they ran on and on).
+- **Atlas, layers or blend tables ⅞ full:** cleared and everything drawn
+  again (before: glyphs drawn without pixels, colors past 1024 without
+  their blend table). Pixel-exact through 1657 forced resets
+  (SVATLASLIMIT, bench); no reset at the normal limits in the bench.
+- **Another GPU's monitor:** on a monitor change the renderer compares the
+  monitor's GPU with its device's and makes itself again there if they
+  differ. Untested (both screens are on the NVIDIA GPU here); the check
+  reports "same GPU" at takeover (bench log line `G`).
+- **Resize, maximize, restore, 20 quick resizes:** text shown after each,
+  no errors, ~91% of presents shown directly. DPI changes are untested
+  (both screens use the same scale).
+- **Memory** (private, ~1700x1070 window, ticking): GDI 39 MB, D3D11 146
+  MB, D3D12 223 MB.
+
 - **One device for all windows** (from step 2): each window has its own
   device and glyph atlas today (D3D12 ~93 MB, D3D11 ~17 MB, plus the atlas,
   per window). Share the device, queue and glyph atlas; keep a swap chain and

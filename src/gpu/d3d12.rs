@@ -58,6 +58,10 @@ pub struct D3d12 {
     ticket: bool,
     // Present without waiting (keep-alive presents).
     no_wait: bool,
+    // The device is gone (see Backend::lost).
+    lost: bool,
+    // Bench: the present log's watch of the swap chain (ends when dropped).
+    _watch: crate::presentlog::Watch,
     // The last present's DXGI count and QPC time (see direct).
     last_present: (u32, i64),
     // A 1x1 target (RTV 3) to clear in kick().
@@ -174,7 +178,7 @@ impl D3d12 {
             sc.SetMaximumFrameLatency(1)?;
             let waitable = sc.GetFrameLatencyWaitableObject();
             f.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER)?;
-            crate::presentlog::watch(&sc.cast()?);
+            let watch = crate::presentlog::watch(&sc.cast()?);
             let alloc: ID3D12CommandAllocator = dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
             let list: ID3D12GraphicsCommandList = dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None)?;
             list.Close()?;
@@ -278,6 +282,8 @@ impl D3d12 {
                 waitable,
                 ticket: false,
                 no_wait: false,
+                lost: false,
+                _watch: watch,
                 w: 0,
                 h: 0,
             })
@@ -555,8 +561,10 @@ impl Backend for D3d12 {
             }
             let flags = if self.no_wait { DXGI_PRESENT_DO_NOT_WAIT } else { DXGI_PRESENT(0) };
             // A skipped keep-alive keeps its ticket.
-            if self.sc.Present1(0, flags, &params).is_ok() {
-                self.ticket = false;
+            match self.sc.Present1(0, flags, &params).ok() {
+                Ok(()) => self.ticket = false,
+                Err(e) if e.code() == DXGI_ERROR_DEVICE_REMOVED || e.code() == DXGI_ERROR_DEVICE_RESET => self.lost = true,
+                Err(_) => {}
             }
             crate::presentlog::mark("present-done");
             crate::presentlog::presented(&self.sc.cast().unwrap());
@@ -583,6 +591,21 @@ impl Backend for D3d12 {
             self.ticket = unsafe { WaitForSingleObject(self.waitable, 0) } == WAIT_OBJECT_0;
         }
         self.ticket
+    }
+
+    fn lost(&mut self) -> bool {
+        self.lost |= unsafe { self.dev.GetDeviceRemovedReason() }.is_err();
+        self.lost
+    }
+
+    fn adapter(&mut self) -> Option<i64> {
+        Some(super::luid(unsafe { self.dev.GetAdapterLuid() }))
+    }
+
+    fn lose(&mut self) {
+        if let Ok(d5) = self.dev.cast::<ID3D12Device5>() {
+            unsafe { d5.RemoveDevice() };
+        }
     }
 
     fn keep_alive(&mut self, f: &Frame) {
