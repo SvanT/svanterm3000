@@ -1,14 +1,11 @@
-// The grid pass on D3D11: a flip-model swap chain presented with Present(0)
-// (DXGI's own vsync wait follows the primary monitor's refresh, 60 Hz here,
-// even on the 240 Hz panel; the app paces frames itself).
+// The grid pass on D3D11, shown by a presenter (present11.rs: a DXGI swap
+// chain).
 //
-// Only changed rows are drawn: the swap chain is flip-sequential, so each
-// back buffer keeps its pixels, and with two of them the one being drawn is
-// two frames old. A frame draws the rows that changed in it or the frame
-// before (scissored), and tells DWM which rows changed (Present1). The swap
-// chain is waitable: the app asks ready() before drawing and postpones the
-// draw if no buffer is free, instead of blocking in Present until the next
-// vblank (measured: 2-7 ms, on ~0.5% of frames in a flood).
+// Only changed rows are drawn: each buffer keeps its pixels, and the
+// presenter says how many frames ago the one to draw was drawn; a frame
+// draws the rows that changed since then (scissored) and tells the
+// presenter which rows changed in it.
+use super::present11::{Dxgi, Presenter};
 use super::{ATLAS, Backend, Frame, MAX_LAYERS, MAX_LUTS};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct3D::Fxc::*;
@@ -21,11 +18,13 @@ use windows::core::*;
 
 const SHADER: &str = include_str!("grid.hlsl");
 
+// Frames of change history kept: enough for buffers drawn this long ago.
+const HISTORY: usize = 8;
+
 pub struct D3d11 {
     dev: ID3D11Device,
     ctx: ID3D11DeviceContext,
-    sc: IDXGISwapChain1,
-    rtv: Option<ID3D11RenderTargetView>,
+    out: Box<dyn Presenter>,
     vs: ID3D11VertexShader,
     ps: ID3D11PixelShader,
     cb: ID3D11Buffer,
@@ -34,22 +33,15 @@ pub struct D3d11 {
     atlas: (ID3D11Texture2D, ID3D11ShaderResourceView),
     luts: (ID3D11Texture2D, ID3D11ShaderResourceView),
     raster: ID3D11RasterizerState,
-    // What changed in the last frame (None: everything), which the back
-    // buffer about to be drawn hasn't got yet.
-    prev: Option<Vec<(u32, u32)>>,
+    // The rows that changed in each of the last frames, oldest first
+    // (None: everything), for buffers drawn a few frames ago.
+    history: std::collections::VecDeque<Option<Vec<(u32, u32)>>>,
     capture: bool,
     captured: Option<Vec<u32>>,
     // Present without waiting for a free buffer (keep-alive presents).
     no_wait: bool,
     // The device is gone (see Backend::lost).
     lost: bool,
-    // Bench: the present log's watch of the swap chain (ends when dropped).
-    _watch: crate::presentlog::Watch,
-    // Signalled when a buffer is free; ticket: one taken and not yet used.
-    waitable: HANDLE,
-    ticket: bool,
-    // The last present's DXGI count and QPC time (see direct).
-    last_present: (u32, i64),
     // A 1x1 target to clear in kick().
     kick: Option<ID3D11RenderTargetView>,
     w: u32,
@@ -169,27 +161,10 @@ impl D3d11 {
             D3D11CreateDevice(adapter.as_ref(), driver, HMODULE::default(), flags, None, D3D11_SDK_VERSION, Some(&mut dev), None, Some(&mut ctx))?;
             let (dev, ctx): (ID3D11Device, ID3D11DeviceContext) = (dev.unwrap(), ctx.unwrap());
             dev.cast::<IDXGIDevice1>()?.SetMaximumFrameLatency(1)?;
-            let f: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
-            let desc = DXGI_SWAP_CHAIN_DESC1 {
-                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                BufferCount: 2,
-                Scaling: DXGI_SCALING_NONE,
-                SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
-                AlphaMode: DXGI_ALPHA_MODE_IGNORE,
-                Flags: DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0 as u32,
-                ..Default::default()
-            };
-            let sc = f.CreateSwapChainForHwnd(&dev, hwnd, &desc, None, None)?;
-            let sc2: IDXGISwapChain2 = sc.cast()?;
-            sc2.SetMaximumFrameLatency(1)?;
-            let waitable = sc2.GetFrameLatencyWaitableObject();
+            let out: Box<dyn Presenter> = Box::new(Dxgi::new(&dev, hwnd)?);
             let rd = D3D11_RASTERIZER_DESC { FillMode: D3D11_FILL_SOLID, CullMode: D3D11_CULL_NONE, DepthClipEnable: true.into(), ScissorEnable: true.into(), ..Default::default() };
             let mut raster = None;
             dev.CreateRasterizerState(&rd, Some(&mut raster))?;
-            f.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER)?;
-            let watch = crate::presentlog::watch(&sc.cast()?);
             let (vsb, psb) = shaders()?;
             let (mut vs, mut ps) = (None, None);
             dev.CreateVertexShader(&vsb, None, Some(&mut vs))?;
@@ -203,8 +178,7 @@ impl D3d11 {
             Ok(D3d11 {
                 dev,
                 ctx,
-                sc,
-                rtv: None,
+                out,
                 vs: vs.unwrap(),
                 ps: ps.unwrap(),
                 cb: cb.unwrap(),
@@ -213,16 +187,12 @@ impl D3d11 {
                 layers,
                 atlas,
                 luts,
-                prev: None,
+                history: std::collections::VecDeque::new(),
                 capture: false,
                 captured: None,
                 kick: None,
-                last_present: (0, 0),
                 no_wait: false,
                 lost: false,
-                _watch: watch,
-                waitable,
-                ticket: false,
                 w: 0,
                 h: 0,
             })
@@ -249,9 +219,9 @@ impl D3d11 {
         }
     }
 
-    // Bench: the back buffer as it's about to be presented.
-    fn copy_back(&self, f: &Frame) -> Option<Vec<u32>> {
-        let back: ID3D11Texture2D = unsafe { self.sc.GetBuffer(0) }.ok()?;
+    // Bench: the buffer as it's about to be presented.
+    fn copy_back(&mut self, f: &Frame) -> Option<Vec<u32>> {
+        let back = self.out.texture()?;
         Some(self.read_texture(&back, f.width, f.height))
     }
 
@@ -290,21 +260,16 @@ impl Backend for D3d11 {
         if (w, h) == (self.w, self.h) || w == 0 || h == 0 {
             return;
         }
+        self.out.release();
         unsafe {
-            self.rtv = None;
             self.ctx.ClearState();
             self.ctx.Flush();
-            if self.sc.ResizeBuffers(0, w, h, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT).is_err() {
-                return;
-            }
-            if let Ok(back) = self.sc.GetBuffer::<ID3D11Texture2D>(0) {
-                let mut rtv = None;
-                let _ = self.dev.CreateRenderTargetView(&back, None, Some(&mut rtv));
-                self.rtv = rtv;
-            }
+        }
+        if !self.out.resize(w, h) {
+            return;
         }
         (self.w, self.h) = (w, h);
-        self.prev = None; // new buffers: draw them whole
+        self.history.clear(); // new buffers: drawn whole
     }
 
     fn cells_capacity(&mut self, count: usize) {
@@ -337,11 +302,17 @@ impl Backend for D3d11 {
 
     fn draw(&mut self, f: &Frame, changed: Option<&[(u32, u32)]>) {
         crate::presentlog::mark("draw");
-        let Some(rtv) = self.rtv.clone() else { return };
+        let Some((rtv, age)) = self.out.target() else { return };
         let all = [(0, f.height)];
-        // This frame's changes, plus last frame's (this buffer missed them).
-        let spans = match (changed, &self.prev) {
-            (Some(now), Some(prev)) => super::merge(now.iter().chain(prev.iter()).copied().collect()),
+        // This frame's changes, plus those of the frames the buffer missed.
+        let spans = match (changed, age) {
+            (Some(now), Some(age)) if age >= 1 && (age as usize - 1) <= self.history.len() => {
+                let missed: Option<Vec<Vec<(u32, u32)>>> = self.history.iter().rev().take(age as usize - 1).cloned().collect();
+                match missed {
+                    Some(past) => super::merge(now.iter().copied().chain(past.into_iter().flatten()).collect()),
+                    None => all.to_vec(),
+                }
+            }
             _ => all.to_vec(),
         };
         self.render(&rtv, f, &spans);
@@ -353,29 +324,13 @@ impl Backend for D3d11 {
             // Nothing changed (a keep-alive present): no rects would mean all.
             rects.push(RECT { left: 0, top: 0, right: 1, bottom: 1 });
         }
-        unsafe {
-            let params = DXGI_PRESENT_PARAMETERS { DirtyRectsCount: rects.len() as u32, pDirtyRects: rects.as_mut_ptr(), pScrollRect: std::ptr::null_mut(), pScrollOffset: std::ptr::null_mut() };
-            crate::presentlog::mark("present-call");
-            // A keep-alive present that would wait is skipped (it fails
-            // with DXGI_ERROR_WAS_STILL_DRAWING); the back buffer then
-            // already holds this frame, which the next draw builds on.
-            let flags = if self.no_wait { DXGI_PRESENT_DO_NOT_WAIT } else { DXGI_PRESENT(0) };
-            // Callers that didn't ask ready() (the bench, a full redraw)
-            // wait here for the buffer.
-            if !self.ticket {
-                let _ = windows::Win32::System::Threading::WaitForSingleObject(self.waitable, 1000);
-            }
-            // A skipped keep-alive keeps its ticket.
-            match self.sc.Present1(0, flags, &params).ok() {
-                Ok(()) => self.ticket = false,
-                Err(e) if e.code() == DXGI_ERROR_DEVICE_REMOVED || e.code() == DXGI_ERROR_DEVICE_RESET => self.lost = true,
-                Err(_) => {}
-            }
-            crate::presentlog::mark("present-done");
-            crate::presentlog::presented(&self.sc.cast().unwrap());
-            self.last_present = (self.sc.GetLastPresentCount().unwrap_or(0), super::qpc());
+        if !self.out.present(&mut rects, self.no_wait) {
+            self.lost = true;
         }
-        self.prev = changed.map(|c| c.to_vec());
+        self.history.push_back(changed.map(|c| c.to_vec()));
+        if self.history.len() > HISTORY {
+            self.history.pop_front();
+        }
     }
 
     fn capture(&mut self, on: bool) {
@@ -387,10 +342,7 @@ impl Backend for D3d11 {
     }
 
     fn ready(&mut self) -> bool {
-        if !self.ticket {
-            self.ticket = unsafe { windows::Win32::System::Threading::WaitForSingleObject(self.waitable, 0) } == WAIT_OBJECT_0;
-        }
-        self.ticket
+        self.out.ready()
     }
 
     fn lost(&mut self) -> bool {
@@ -419,7 +371,7 @@ impl Backend for D3d11 {
     }
 
     fn direct(&mut self, frame_ms: f64) -> Option<bool> {
-        super::dxgi_direct(&self.sc.cast().ok()?, self.last_present, frame_ms)
+        self.out.direct(frame_ms)
     }
 
     fn kick(&mut self) {
@@ -500,8 +452,8 @@ impl Backend for D3d11 {
 // destroys objects lazily, after the context lets go of them.
 impl Drop for D3d11 {
     fn drop(&mut self) {
+        self.out.release();
         unsafe {
-            self.rtv = None;
             self.ctx.ClearState();
             self.ctx.Flush();
         }

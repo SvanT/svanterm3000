@@ -149,6 +149,18 @@ Done when the D3D11 and D3D12 backends draw through the presenter with the
 DXGI presenter, and `--bench-render` / `--bench-features` are pixel-exact
 with no slower frames.
 
+Done 2026-12-01 for D3D11 (D3D12 keeps its swap chain: the composition
+presenter goes on D3D11, see step 0). `src/gpu/present11.rs`: a
+`Presenter` (target buffer + how many frames old it is, present with
+changed rows, ready, direct, resize) and the DXGI swap chain behind it;
+the backend keeps 8 frames of change history and redraws what the buffer
+missed. `--bench-features` on D3D11: 0 of 156 differ; `--bench-render`
+4K: 0 px differ, and the previous build run alternately gives the same
+frame times (both slower than earlier in the day, same conditions);
+keep-alive / promotion behave the same in both builds (posted-key run;
+neither got a plane at that moment, GPU at ~38 W, while a composition
+swapchain probe right after was direct 171 of 179).
+
 ### 2. The composition presenter
 
 Buffers (3 to start; measure 2-4), DirectComposition target + visual with

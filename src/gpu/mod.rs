@@ -23,6 +23,7 @@ use std::collections::HashMap;
 
 pub mod d3d11;
 pub mod d3d12;
+mod present11;
 #[cfg(feature = "bench")]
 mod opengl;
 #[cfg(feature = "bench")]
