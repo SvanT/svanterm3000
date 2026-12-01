@@ -10,7 +10,7 @@ skia-safe = { version = "0.158", features = ["d3d"] }
 vello = "0.12"
 
 [dependencies.windows]
-version = "0.58"
+version = "0.101"
 features = [
   "Foundation_Numerics",
   "Win32_Foundation",

@@ -29,7 +29,7 @@ windows-core = "0.58" # for #[implement] (DirectWrite text analysis callbacks)
 bench = ["windows/Win32_System_Diagnostics_Debug", "windows/Win32_System_Performance", "windows/Win32_Graphics_OpenGL", "windows/Win32_System_Kernel", "windows/Win32_Graphics_Direct3D", "windows/Win32_Graphics_Direct3D11", "windows/Win32_Graphics_Direct3D_Fxc", "windows/Win32_Graphics_Direct3D12", "windows/Win32_Graphics_Dxgi", "windows/Win32_Graphics_Dxgi_Common", "dep:ash", "dep:naga"]
 
 [dependencies.windows]
-version = "0.58"
+version = "0.101"
 features = [
   "implement",
   "Win32_Foundation",
