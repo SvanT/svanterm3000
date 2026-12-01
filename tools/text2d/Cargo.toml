@@ -1,0 +1,34 @@
+[package]
+name = "text2d"
+version = "0.1.0"
+edition = "2024"
+description = "Times 2D libraries drawing a terminal's screen of text (see src/main.rs)"
+
+[dependencies]
+pollster = "1.0"
+skia-safe = { version = "0.158", features = ["d3d"] }
+vello = "0.12"
+
+[dependencies.windows]
+version = "0.58"
+features = [
+  "Foundation_Numerics",
+  "Win32_Foundation",
+  "Win32_Graphics_Direct2D",
+  "Win32_Graphics_Direct2D_Common",
+  "Win32_Graphics_Direct3D",
+  "Win32_Graphics_Direct3D11",
+  "Win32_Graphics_DirectWrite",
+  "Win32_Graphics_Dxgi",
+  "Win32_Graphics_Dxgi_Common",
+  "Win32_System_Performance",
+]
+
+[profile.release]
+opt-level = 3
+
+# skia-safe's D3D types come from this version of the windows crate.
+[dependencies.windows62]
+package = "windows"
+version = "0.62"
+features = ["Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D12", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common"]

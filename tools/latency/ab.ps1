@@ -5,20 +5,24 @@
 #   .\ab.ps1 -Exe ..\..\bin\release\svanterm3000.exe, ..\..\target\release\svanterm3000.exe -Scenario flood
 # Scenarios: idle (an echo pane), flood (a base64 flood in the pane below),
 # flood-beside (a flood right beside a narrow echo pane).
+# -Present gdi, dxgi, d3d11, ...: one bench build, once per SVPRESENT value.
+# Set SVMONITOR first to put the windows on another monitor.
 param(
     [Parameter(Mandatory)][string[]]$Exe,
     [ValidateSet('idle', 'flood', 'flood-beside')][string]$Scenario = 'idle',
     [int]$Rounds = 2,
     [int]$Samples = 40,
-    [switch]$NoWarmUp
+    [switch]$NoWarmUp,
+    [string[]]$Present
 )
 . "$PSScriptRoot\common.ps1"
 Send-RemoteScripts
 $script = $Scenarios[$Scenario]
-function Measure-Build([string]$exe, [string]$label, [int]$count) {
+function Measure-Build([string]$exe, [string]$label, [int]$count, [string]$present) {
     Stop-RemoteTmux
     $title = "SVTEST-ab-$([guid]::NewGuid().ToString('N').Substring(0, 8))"
-    $p = Start-TestWindow $exe $script $title
+    if ($present) { $env:SVPRESENT = $present }
+    try { $p = Start-TestWindow $exe $script $title } finally { if ($present) { Remove-Item env:SVPRESENT } }
     try {
         Start-Sleep 8
         $cpu0 = $p.TotalProcessorTime.TotalSeconds; $t = [Diagnostics.Stopwatch]::StartNew()
@@ -31,9 +35,11 @@ function Measure-Build([string]$exe, [string]$label, [int]$count) {
         Stop-RemoteTmux
     }
 }
+$builds = if ($Present) { $Present | ForEach-Object { @{ Exe = $Exe[0]; Present = $_; Name = $_ } } }
+          else { $Exe | ForEach-Object { @{ Exe = $_; Present = $null; Name = Split-Path (Split-Path $_) -Leaf } } }
 "$Scenario, $Rounds round(s) of $Samples samples"
-if (-not $NoWarmUp) { Measure-Build $Exe[0] 'warm-up (ignore)' 10 | Out-Null }
+if (-not $NoWarmUp) { Measure-Build $builds[0].Exe 'warm-up (ignore)' 10 $builds[0].Present | Out-Null }
 for ($r = 1; $r -le $Rounds; $r++) {
-    $order = if ($r % 2) { 0..($Exe.Count - 1) } else { ($Exe.Count - 1)..0 }
-    foreach ($i in $order) { Measure-Build $Exe[$i] "round $r, build $($i + 1) ($(Split-Path (Split-Path $Exe[$i]) -Leaf))" $Samples }
+    $order = if ($r % 2) { 0..($builds.Count - 1) } else { ($builds.Count - 1)..0 }
+    foreach ($i in $order) { Measure-Build $builds[$i].Exe "round $r, build $($i + 1) ($($builds[$i].Name))" $Samples $builds[$i].Present }
 }
