@@ -49,6 +49,9 @@ const WM_MOUSELEAVE: u32 = 0x02A3;
 // Fires if a program holds the screen (synchronized output) for too long.
 const HOLD_TIMER: usize = 1;
 const HOLD_TIMEOUT_MS: u32 = 1000;
+// Gives the renderer's frame buffer back when no big frame came for a while.
+const TRIM_TIMER: usize = 2;
+const TRIM_AFTER_MS: u32 = 1000;
 
 // trace!(f(..)) calls trace::f(..) in bench builds (echo timing, trace.rs)
 // and is nothing otherwise.
@@ -164,6 +167,11 @@ impl App {
         let t0 = Instant::now();
         self.renderer.draw(self.hwnd, &self.term, &mut self.rs, &mut self.fonts, full);
         trace!(drew(t0.elapsed(), self.renderer.stats));
+        // A big frame (a full redraw: 31.5 MB at 4K) leaves a big buffer:
+        // give it back after a second without one, restarting the timer.
+        if self.renderer.holds_big_buffer() {
+            unsafe { SetTimer(self.hwnd, TRIM_TIMER, TRIM_AFTER_MS, None) };
+        }
     }
 
     // Draw new output, at most once per display refresh: a flood would
@@ -668,6 +676,11 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                     app.held.set(false);
                     app.draw(false);
                 });
+                LRESULT(0)
+            }
+            WM_TIMER if wp.0 == TRIM_TIMER => {
+                let _ = KillTimer(hwnd, TRIM_TIMER);
+                with_app(&mut |app| app.renderer.trim());
                 LRESULT(0)
             }
             WM_APP_NEW_WINDOW => {

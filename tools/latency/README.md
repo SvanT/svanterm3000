@@ -110,6 +110,26 @@ pane. `-Only <step names>` runs some steps in a fresh session. Found
   `#{T:status-format[0]}` (tmux style markup) and pushed on change with
   `refresh-client -B`. Pane titles come from `#{T:pane-border-format}`.
 
+## Torn frames: `tear.ps1`
+
+```
+.\tear.ps1 -Exe ..\..\bin\release\svanterm3000.exe, ..\..\target\release\svanterm3000.exe -Rounds 2
+```
+
+The window's whole background switches between #1a1a1a and #000000 four
+times a second (`remote/tear.sh`, no tmux), while screen captures (each
+waits for a compositor frame) sample a column of the window. A capture
+showing both colors is a frame the compositor showed half-drawn; the
+script prints where the color changes for the first few. Nothing is typed,
+but keep the test window in front. Measured 2026-12-01 on the 4K monitor
+(captures every ~4.2 ms), torn captures per 60 switches:
+
+- rows copied to the window by each drawing thread as it finished them:
+  57-63, in up to 15 bands per frame
+- drawn into one buffer, then copied by one thread in one batch: 24-28,
+  always a single split line (GDI copies to a window aren't atomic for the
+  compositor; only a flip-model swap chain would be)
+
 ## Memory: `mem.ps1`, `regions.ps1`
 
 ```

@@ -10,7 +10,6 @@ use crate::font::{Fonts, Glyph, Layer, Lut};
 use crate::pool::Pool;
 use crate::ghostty::bindings::*;
 use crate::ghostty::{RenderState, Terminal};
-use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use windows::Win32::Foundation::*;
@@ -37,6 +36,8 @@ pub struct Renderer {
     linear_lut: Box<Lut>,
     // Threads for drawing and showing big updates.
     pool: Pool,
+    // The lines drawn in a frame, from the first to the last (see draw).
+    band: Vec<u32>,
     #[cfg(feature = "bench")]
     pub stats: Stats,
 }
@@ -133,6 +134,7 @@ impl Renderer {
                 // Half the logical processors (one per core with SMT), the
                 // caller included.
                 pool: Pool::new((std::thread::available_parallelism().map_or(2, |n| n.get()) / 2).clamp(1, 8) - 1),
+                band: Vec::new(),
                 #[cfg(feature = "bench")]
                 stats: Stats::default(),
             }
@@ -144,6 +146,17 @@ impl Renderer {
     pub fn fonts_changed(&mut self) {
         self.luts.clear();
         self.on_screen.clear();
+    }
+
+    /// Whether the frame buffer is big enough to be worth giving back when
+    /// idle (a full 4K frame is 31.5 MB; a typed line's ~0.4 MB isn't).
+    pub fn holds_big_buffer(&self) -> bool {
+        self.band.capacity() > 4 << 20
+    }
+
+    /// Give the frame buffer back; the next big frame allocates it again.
+    pub fn trim(&mut self) {
+        self.band = Vec::new();
     }
 
     pub fn resize(&mut self, w: i32, h: i32) {
@@ -405,13 +418,16 @@ impl Renderer {
             }
             add!(self.moves, t_moves);
 
-            // 3. Draw the rest, a row at a time into a one-row buffer per
-            // thread, each copied to the window as soon as it's drawn: no
-            // window-sized buffer (31.5 MB at 4K). Backgrounds first, then
-            // the text over them (a glyph wider than its cell, ➜ from a
-            // fallback font, overflows into the next one, as in xterm.js,
-            // instead of being cut off). Glyphs and blend tables are looked up
-            // (and made) here; with enough rows they're drawn on the pool.
+            // 3. Draw the rest into one buffer, on the pool when there are
+            // enough rows, then copy it to the window from this thread in one
+            // batch: each run of adjacent rows in one copy. Copying rows as
+            // each thread finished them let the compositor show a frame
+            // half-drawn, in several bands (measured: 55 of 60 full-screen
+            // background switches seen torn). Backgrounds first, then the
+            // text over them (a glyph wider than its cell, ➜ from a fallback
+            // font, overflows into the next one, as in xterm.js, instead of
+            // being cut off). Glyphs and blend tables are looked up (and
+            // made) here.
             mark!(t_text);
             let mut todo: Vec<usize> = Vec::new();
             for (yi, rd) in frame[..rows].iter_mut().enumerate() {
@@ -443,27 +459,61 @@ impl Renderer {
             let rows_bottom = rows as i32 * ch;
             let margin = full && rows_bottom < self.h;
             let jobs = todo.len() + margin as usize;
-            let ctx = RowCtx { w: self.w, cw, ch, def_fg, def_bg, luts: &self.luts, linear: &self.linear_lut };
-            let (todo_ref, frame_ref, h) = (&todo, &frame, hwnd.0 as usize);
-            let draw_jobs = |range: std::ops::Range<usize>| {
-                let hwnd = HWND(h as *mut c_void);
-                let dc = GetDC(hwnd);
-                for j in range {
-                    match todo_ref.get(j) {
-                        Some(&yi) => show_row(&ctx, dc, Some(&frame_ref[yi]), yi as i32 * ch, ch),
-                        None => show_row(&ctx, dc, None, rows_bottom, self.h - rows_bottom),
+            // Pixel lines [top, bottom) drawn this frame, top to bottom.
+            let mut spans: Vec<(i32, i32)> = todo.iter().map(|&yi| (yi as i32 * ch, (yi as i32 + 1) * ch)).collect();
+            if margin {
+                spans.push((rows_bottom, self.h));
+            }
+            if jobs > 0 {
+                // Runs of adjacent lines, each copied to the window in one
+                // go, packed one after another in the buffer: a frame that
+                // draws the top line and a few at the bottom needs only those.
+                let mut runs: Vec<(i32, i32, i32)> = Vec::new(); // top, bottom, first buffer line
+                let mut used = 0;
+                for &(top, bottom) in &spans {
+                    match runs.last_mut() {
+                        Some(r) if r.1 == top => r.1 = bottom,
+                        _ => runs.push((top, bottom, used)),
                     }
+                    used += bottom - top;
+                }
+                let w = self.w;
+                let n = (used * w) as usize;
+                if self.band.len() < n {
+                    self.band.resize(n, 0);
+                }
+                let base = self.band.as_mut_ptr() as usize;
+                let runs_ref = &runs;
+                // The buffer lines for window lines [top, bottom) (within one run).
+                let canvas = move |top: i32, bottom: i32| {
+                    let r = runs_ref.iter().find(|r| r.0 <= top && top < r.1).expect("drawn lines are in a run");
+                    Canvas { bits: (base as *mut u32).wrapping_add(((r.2 + top - r.0) * w) as usize), w, top, h: bottom - top }
+                };
+                let ctx = RowCtx { cw, ch, def_fg, luts: &self.luts, linear: &self.linear_lut };
+                let (todo_ref, frame_ref, spans_ref) = (&todo, &frame, &spans);
+                // Each job writes only its own lines of the buffer.
+                let draw_jobs = |range: std::ops::Range<usize>| {
+                    for j in range {
+                        let (top, bottom) = spans_ref[j];
+                        match todo_ref.get(j) {
+                            Some(&yi) => draw_row(&ctx, canvas(top, bottom), &frame_ref[yi]),
+                            None => canvas(top, bottom).fill(0, top, w, bottom - top, def_bg),
+                        }
+                    }
+                };
+                if jobs >= PARALLEL_ROWS {
+                    let tasks = (self.pool.size() * 2).min(jobs);
+                    let per = jobs.div_ceil(tasks);
+                    self.pool.run(tasks, &|t| draw_jobs(t * per..((t + 1) * per).min(jobs)));
+                } else {
+                    draw_jobs(0..jobs);
+                }
+                let dc = GetDC(hwnd);
+                for &(top, bottom, _) in &runs {
+                    canvas(top, bottom).to_window(dc);
                 }
                 ReleaseDC(hwnd, dc);
-                // GDI batches calls per thread: send this thread's now.
                 let _ = GdiFlush();
-            };
-            if jobs >= PARALLEL_ROWS {
-                let tasks = (self.pool.size() * 2).min(jobs);
-                let per = jobs.div_ceil(tasks);
-                self.pool.run(tasks, &|t| draw_jobs(t * per..((t + 1) * per).min(jobs)));
-            } else if jobs > 0 {
-                draw_jobs(0..jobs);
             }
             for &yi in &todo {
                 self.on_screen[yi] = Some(frame[yi].fp);
@@ -647,36 +697,11 @@ const PARALLEL_ROWS: usize = 8;
 
 // What drawing a row needs, shared by the threads.
 struct RowCtx<'a> {
-    w: i32,
     cw: i32,
     ch: i32,
     def_fg: Rgb,
-    def_bg: Rgb,
     luts: &'a HashMap<u32, Box<Lut>>,
     linear: &'a Lut,
-}
-
-thread_local! {
-    // This thread's row buffer (one row: 415 KB at 4K).
-    static ROW: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
-}
-
-// Draw a row (or, with None, plain background) at pixel lines
-// [top, top + h) into this thread's row buffer and copy it to the window.
-fn show_row(ctx: &RowCtx, dc: HDC, rd: Option<&RowData>, top: i32, h: i32) {
-    ROW.with(|b| {
-        let mut b = b.borrow_mut();
-        let n = (ctx.w * h) as usize;
-        if b.len() < n {
-            b.resize(n, 0);
-        }
-        let c = Canvas { bits: b.as_mut_ptr(), w: ctx.w, top, h };
-        match rd {
-            Some(rd) => draw_row(ctx, c, rd),
-            None => c.fill(0, top, ctx.w, h, ctx.def_bg),
-        }
-        unsafe { c.to_window(dc) };
-    });
 }
 
 fn draw_row(ctx: &RowCtx, c: Canvas, rd: &RowData) {
