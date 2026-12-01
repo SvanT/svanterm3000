@@ -11,6 +11,7 @@
 //   adapter: default | nvidia | amd | warp (d3d11 and d2d only)
 //   monitor: the end of a monitor's device name (DISPLAY1); default primary
 use ash::vk;
+mod cs12;
 mod lat;
 mod nvprofile;
 
@@ -515,8 +516,28 @@ fn main() {
         nvprofile::run(&args[1..]);
         return;
     }
+    if api == "handoff2" {
+        lat::handoff2(which);
+        return;
+    }
     if api == "handoff" {
         lat::handoff(which);
+        return;
+    }
+    if api == "cssize" {
+        let n = |i: usize, d: i64| args.get(i).and_then(|s| s.parse().ok()).unwrap_or(d);
+        cs12::cssize(which, n(2, 1200) as i32, n(3, 800) as i32, n(4, 5) as u64);
+        return;
+    }
+    if api == "csmulti" {
+        // gpuprobe csmulti <monitor> [other monitor]: see cs12.rs.
+        cs12::csmulti(which, monitor);
+        return;
+    }
+    if api == "cs12present" {
+        // gpuprobe cs12present <monitor> <a|b> [copies] [frames] [interval ms]: see cs12.rs.
+        let n = |i: usize, d: u64| args.get(i).and_then(|s| s.parse().ok()).unwrap_or(d);
+        cs12::present(which, monitor.unwrap_or("a"), n(3, 100) as u32, n(4, 60) as u32, n(5, 50));
         return;
     }
     if api == "cs12" {

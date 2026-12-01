@@ -1,0 +1,198 @@
+# Composition swapchain: plan
+
+Goal: every GPU window is shown straight on the screen (independent flip)
+from the first key after a pause, a switch back from another window or a
+quiet spell, without presenting anything it doesn't need to. Today's DXGI
+swap chain only gets there with the keep-alive (a present every ~47 ms
+for 3 s after input) and promotion bursts (~110 presents), and not at all
+after a pause while video plays on another screen.
+
+## What was measured (2026-12-01)
+
+gpuprobe on the 240 Hz panel and the 60 Hz 4K screen; present modes from
+PresentMon 2.6 (`Hardware Composed: Independent Flip` = direct) and, for
+the composition swapchain, also the API's own per-present statistics.
+Scenario: presents at typing pace, then the window covered 10 s by a
+full-size window that keeps repainting and brought back on top (switching
+back to it), presents, 8 s idle, presents, then presents every 250 ms.
+
+| maximized window | after covered 10 s | after 8 s idle | every 250 ms |
+|---|---|---|---|
+| DXGI swap chain (today) | composed | composed | composed |
+| DXGI, 10-bit format | composed | composed | composed |
+| DirectComposition swap chain | composed | composed | composed |
+| composition swapchain API | direct | direct | direct |
+
+The composition swapchain was direct for 128 of 131 presents (the first 3,
+as the window appeared, composed), on both screens, in every run; present
+to scan-out p50 2.5 ms on the panel, like a direct DXGI swap chain. A
+borderless whole-monitor window also stays direct (the taskbar stays on top
+with `ITaskbarList2::MarkFullscreenWindow(hwnd, FALSE)`), but only when
+maximized and with our own window handling; the composition swapchain
+needs neither. Every format reports the same overlay support (`scaling`),
+so the format isn't what decides.
+
+## What the API asks for (Microsoft's docs)
+
+- Windows 11 (22000.194+), WDDM 2.0; direct scan-out needs WDDM 3.0
+  (`IsPresentationSupportedWithIndependentFlip`). Otherwise: DXGI swap
+  chain, as today.
+- Buffers are ours: textures with `SHARED | SHARED_NTHANDLE |
+  SHARED_DISPLAYABLE` (without DISPLAYABLE: composed only), up to 31 per
+  manager. A buffer is reusable when its `IsAvailable` / available event
+  says so; drawing into a shown buffer can stall or corrupt.
+- A present is shown once the GPU work issued before it is done and its
+  target time (optional, 100 ns system time) has come; newer ready presents
+  replace older ones.
+- Statistics per present ID: independent-flip frames (displayed time,
+  duration), composition frames, and queued / skipped / canceled.
+- No dirty rectangles; resizing = new buffers (all at once or one per
+  present). A lost manager (`GetLostEvent`, `PRESENTATION_ERROR_LOST`) is
+  made again.
+- The docs' example creates the D3D11 device with `SINGLETHREADED |
+  PREVENT_INTERNAL_THREADING_OPTIMIZATIONS` and says the factory fails
+  without the latter; the probe worked without it. Check, and measure its
+  CPU cost.
+- D3D12 isn't documented. Checked: `CreatePresentationFactory` takes our
+  `ID3D12Device` (not a command queue) and `AddBufferFromResource` takes
+  shared D3D12 textures. Unknown: whether a present waits for D3D12 GPU
+  work.
+
+## Steps
+
+### 0. Spike (gpuprobe), before touching the app
+
+- **D3D12:** present a D3D12-drawn buffer two ways and check every frame
+  arrives whole (deliberately slow GPU work, then read the shown frame
+  back): (a) the factory on the D3D12 device; (b) a D3D11 device owns the
+  presentation and waits on the D3D12 fence (`ID3D11DeviceContext4::Wait`
+  on a shared `ID3D12Fence`) before `Present`. Pick the one that is whole
+  every time and costs least.
+- **Latency:** keypress-free present -> scan-out (API statistics) and the
+  CPU time of `SetBuffer` + `Present`, against today's DXGI path, with and
+  without `PREVENT_INTERNAL_THREADING_OPTIMIZATIONS`.
+- **GDI first frames:** a window GDI drew first, then the composition
+  surface on top (today GDI draws ~0.2-0.3 s until the GPU is ready).
+- **Resizing** through several sizes and a drag; **two windows**; a
+  window moved between monitors.
+
+Done when each has a measured answer; if D3D12 can't present safely, the
+D3D11 backend goes first (its keypress latency was within ~0.3 ms of
+D3D12's; its 4K frames ~10-14% slower).
+
+**Results (2026-12-01, gpuprobe `cs12present`, `handoff2`, `csmulti`,
+`cssize`; PresentMon for present -> screen):**
+
+- **D3D12 can't present by itself:** with the factory on the D3D12 device,
+  `Present` returns E_NOTIMPL. **(b) works:** a D3D11 device owns the
+  presentation, the buffers are D3D12 textures (`SHARED | ALLOW_DISPLAY`)
+  opened in D3D11, and the D3D11 context waits on D3D12's shared fence
+  before `SetBuffer` + `Present`. 0 of 180 frames shown before the GPU
+  finished them, with 0, 10 and 20 ms of GPU work per frame.
+- **The documented D3D11 flags matter** (`SINGLETHREADED |
+  PREVENT_INTERNAL_THREADING_OPTIMIZATIONS`, not required on this build):
+  GPU done -> scan-out p50 2.1-2.4 ms, max ~4.2 (one 240 Hz refresh)
+  against 3.0-3.3 / 6.4 without; CPU in `SetBuffer` + `Present` 204-246
+  µs against 400-590 (DXGI `Present1` today: ~310). Same for D3D11 alone
+  and D3D12 through D3D11.
+- **Latency against DXGI** (present every 33 ms, PresentMon present ->
+  screen p50): DXGI swap chain 3.8 ms; composition, D3D11 2.8-3.2; D3D12
+  through D3D11 3.0-3.3 (without the flags).
+- **The statistics' displayed time is in QPC ticks** (10 MHz here), not
+  interrupt time as the type's name suggests: compare with QPC.
+- **GDI hands over both ways:** GDI's frame, then the surface on top, then
+  (visual removed) GDI's frames again. Unlike a DXGI swap chain, so GDI
+  could be the last fallback after a lost device, not only at startup.
+- **Resizing:** remaking 3 buffers takes ~0.7 ms (max 0.95 in a 25-step
+  drag); the screen showed the new frame to the far corner every time.
+  A window moved to the other monitor and back kept drawing.
+- **Only big windows get a plane:** presenting at 60 Hz for 4 s, a
+  maximized window (both screens) and a 1898x1144 one on the panel were
+  direct after 6-8 frames; 1678x1044, a half-screen (snapped) window,
+  2/3 x 2/3 and smaller stayed composed every frame, on both screens. Two
+  half-screen windows side by side were both direct (after ~15 frames).
+  So the gain is for maximized windows (daily use); restored and snapped
+  ones stay composed, as with DXGI. The keep-alive question for those is
+  moot: they weren't direct anyway.
+
+- **D3D11 drawing with `PREVENT_INTERNAL_THREADING_OPTIMIZATIONS`** (bench
+  `SVD3D11NOTHREADS=1`; the device was already `SINGLETHREADED`), 3 rounds
+  each. 4K `--bench-render` (gap 9): frames until the GPU is done unchanged
+  (typing 529-575 vs 596-694 µs), the driver's work moves onto our thread
+  (+0.1-0.23 ms of CPU there per frame). Real app on the panel, keys posted
+  5/s for 10 s: draw -> frame handed over p50 0.47-0.49 vs 0.29-0.41 ms,
+  process CPU 422-516 vs 484-672 ms. tmux pane flood, 10 s: process CPU
+  3.2-3.5 vs 4.1-4.8 s, draw -> handed over p50 0.42 vs 0.53-0.55 ms,
+  p90 0.64-0.72 vs 1.6-2.2, max 1.7-2.2 vs 6.5-7.7 ms, frames 2172-2218 vs
+  2067-2177. All pixel-exact.
+
+Design that follows: the composition presenter on the D3D11 backend, one
+device (with the flag) drawing and presenting; D3D12 + a presenting D3D11
+device would add a second device, shared textures and a fence for ~10%
+faster GPU frames at 4K and no measured latency gain, so it waits until
+step 4 shows a reason.
+
+### 1. A presenter behind the backends
+
+Split "where a frame goes" from drawing in `src/gpu`: today each backend
+owns a DXGI swap chain (flip-sequential, 2 buffers, waitable object,
+`Present1` with dirty rects, frame statistics for `direct()` and the
+present log). A presenter gives the backend a buffer to draw into, takes
+it back with the changed rows, and answers `ready()` (a buffer is free),
+`lost()` and when frames were shown. Two presenters: the DXGI swap chain
+(as today, the fallback) and the composition swapchain. Partial redraw
+needs the rows changed since that buffer was last drawn: generalize
+today's "this frame or the last" (2 buffers) to N buffers, as the Vulkan
+backend does (per-image history).
+
+Done when the D3D11 and D3D12 backends draw through the presenter with the
+DXGI presenter, and `--bench-render` / `--bench-features` are pixel-exact
+with no slower frames.
+
+### 2. The composition presenter
+
+Buffers (3 to start; measure 2-4), DirectComposition target + visual with
+the presentation surface, `SetBuffer` + `Present` per frame, `ready()`
+from buffer availability (no blocking: the app draws later, as with the
+waitable swap chain), resize by remaking the buffers, lost manager ->
+`recover()` as for a lost device, WARP stays on DXGI. Chosen when
+`IsPresentationSupportedWithIndependentFlip` (and the spike's D3D12
+method) holds; `SVPRESENTER=dxgi|comp` to compare.
+
+Done when pixel-exact on both backends (window read back) and the bench
+present log has every frame's shown time from the API's statistics.
+
+### 3. Latency aids
+
+With the composition presenter: no keep-alive, no promotion bursts (keep
+both for the DXGI presenter until it's only a fallback). Keep the GPU
+wake-up on keydown if it still measures as a gain. `direct()` and the
+present log's S lines come from the API's statistics; `screen.ps1` keeps
+working.
+
+### 4. Measure
+
+On the panel, and the 4K with permission; all GPU windows maximized like
+daily use; no video playing unless noted.
+- Typing latency, idle and flood (`screen.ps1`): composition vs DXGI vs
+  GDI. Target: idle mean <= today's direct ~8.0-9.0 ms, no worse max.
+- The scenario above in the real app: keys posted after the window was
+  covered 3/10/30 s, after 8 s idle, and with video on the other screen:
+  every first echo direct (present log + PresentMon).
+- Presents, CPU and GPU power while typing and at rest: target GDI's level
+  (today: ~350 presents / 10 s, +0.5 s CPU, ~+1 W).
+- Startup to first GPU frame, memory, `--bench-features`, tear test.
+
+### 5. Ship
+
+The composition presenter the default where supported, DXGI swap chain
+where not (and `SVPRESENTER=dxgi` as the way back); remove the keep-alive
+and promotion if the DXGI path is only a fallback by then (decide from step
+4's numbers); README, memory notes.
+
+## Not in this plan
+
+- Present target times (the API can show a frame at a chosen time; could
+  replace the pacer's timer later).
+- The whole-monitor "maximized" window (not needed if step 4 holds).
+- `OverlayMinFPS` (a system-wide registry value; ruled out).

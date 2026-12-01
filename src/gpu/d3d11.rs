@@ -160,7 +160,13 @@ impl D3d11 {
                 (false, false) => D3D_DRIVER_TYPE_HARDWARE,
             };
             let (mut dev, mut ctx) = (None, None);
-            D3D11CreateDevice(adapter.as_ref(), driver, HMODULE::default(), D3D11_CREATE_DEVICE_SINGLETHREADED, None, D3D11_SDK_VERSION, Some(&mut dev), None, Some(&mut ctx))?;
+            // Bench: SVD3D11NOTHREADS=1 also turns off the driver's internal
+            // threading, as the composition swapchain API asks for.
+            let mut flags = D3D11_CREATE_DEVICE_SINGLETHREADED;
+            if cfg!(feature = "bench") && std::env::var_os("SVD3D11NOTHREADS").is_some_and(|v| v == "1") {
+                flags |= D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS;
+            }
+            D3D11CreateDevice(adapter.as_ref(), driver, HMODULE::default(), flags, None, D3D11_SDK_VERSION, Some(&mut dev), None, Some(&mut ctx))?;
             let (dev, ctx): (ID3D11Device, ID3D11DeviceContext) = (dev.unwrap(), ctx.unwrap());
             dev.cast::<IDXGIDevice1>()?.SetMaximumFrameLatency(1)?;
             let f: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;

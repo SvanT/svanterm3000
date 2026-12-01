@@ -29,7 +29,7 @@ use windows::Win32::System::Performance::*;
 const GRAYS: [u32; 2] = [0x20, 0x40];
 const BLOCK: i32 = 64;
 
-fn qpc() -> i64 {
+pub(crate) fn qpc() -> i64 {
     let mut t = 0;
     unsafe {
         let _ = QueryPerformanceCounter(&mut t);
@@ -46,7 +46,7 @@ fn qpc_ms(t: i64) -> f64 {
 }
 
 // The whole monitor and its work area.
-fn monitor_rects(name: &str) -> (RECT, RECT) {
+pub(crate) fn monitor_rects(name: &str) -> (RECT, RECT) {
     unsafe extern "system" fn each(m: HMONITOR, _: HDC, _: *mut RECT, data: LPARAM) -> BOOL {
         unsafe {
             let (name, out) = &mut *(data.0 as *mut (&str, Option<(RECT, RECT)>));
@@ -70,7 +70,7 @@ fn monitor_rects(name: &str) -> (RECT, RECT) {
 }
 
 // The DXGI output (and its adapter) showing a monitor.
-fn output_for(name: &str) -> (IDXGIAdapter1, IDXGIOutput) {
+pub(crate) fn output_for(name: &str) -> (IDXGIAdapter1, IDXGIOutput) {
     unsafe {
         let f: IDXGIFactory1 = CreateDXGIFactory1().unwrap();
         let mut i = 0;
@@ -917,6 +917,107 @@ unsafe fn taskbar(hwnd: HWND) -> String {
             IsWindowVisible(tray).as_bool(),
             r.left, r.top, r.right - r.left, r.bottom - r.top
         )
+    }
+}
+
+// gpuprobe handoff2 <monitor>: like handoff, with a composition swapchain
+// surface (presentation.h, through a DirectComposition visual) instead of
+// a DXGI swap chain: GDI paints the window first, then the surface is
+// shown on top; and after the surface is taken away again, can GDI show?
+pub fn handoff2(monitor: &str) {
+    use windows::Win32::Graphics::CompositionSwapchain::*;
+    unsafe {
+        let (whole, work) = monitor_rects(monitor);
+        let _ = whole;
+        let hinst: HINSTANCE = GetModuleHandleW(None).unwrap().into();
+        extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+            unsafe { DefWindowProcW(h, m, w, l) }
+        }
+        RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(proc), hInstance: hinst, lpszClassName: w!("gpuprobe-handoff2"), ..Default::default() });
+        let r = work;
+        let hwnd = CreateWindowExW(WINDOW_EX_STYLE(0), w!("gpuprobe-handoff2"), w!("SVTEST-gpuprobe-handoff2"), WS_OVERLAPPEDWINDOW, r.left, r.top, r.right - r.left, r.bottom - r.top, None, None, hinst, None).unwrap();
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        for _ in 0..50 {
+            pump();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let grab = Grab::new(hwnd);
+        let settle = || {
+            for _ in 0..6 {
+                let _ = DwmFlush();
+                pump();
+            }
+        };
+        let gdi = Show::Gdi(hwnd);
+        let step = |name: &str, want: u32| {
+            settle();
+            let got = grab.gray();
+            println!("  {name:<60} screen shows 0x{got:02X} (expected 0x{want:02X}) {}", if got == want { "ok" } else { "DIFFERENT" });
+        };
+        gdi.draw(0x20);
+        step("1. GDI paints", 0x20);
+        let mut rc = RECT::default();
+        let _ = GetClientRect(hwnd, &mut rc);
+        let (w, h) = (rc.right as u32, rc.bottom as u32);
+        let (adapter, _) = output_for(monitor);
+        let (mut dev, mut ctx) = (None, None);
+        D3D11CreateDevice(&adapter, D3D_DRIVER_TYPE_UNKNOWN, HMODULE::default(), D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_SINGLETHREADED | D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS, None, D3D11_SDK_VERSION, Some(&mut dev), None, Some(&mut ctx)).unwrap();
+        let (dev, ctx): (ID3D11Device, ID3D11DeviceContext) = (dev.unwrap(), ctx.unwrap());
+        let mut ptr = std::ptr::null_mut();
+        CreatePresentationFactory(&dev, &IPresentationFactory::IID, &mut ptr).unwrap();
+        let factory = IPresentationFactory::from_raw(ptr);
+        let mgr = factory.CreatePresentationManager().unwrap();
+        let handle = DCompositionCreateSurfaceHandle(3, None).unwrap();
+        let surf = mgr.CreatePresentationSurface(handle).unwrap();
+        let dc: IDCompositionDevice = DCompositionCreateDevice(&dev.cast::<IDXGIDevice>().unwrap()).unwrap();
+        let target = dc.CreateTargetForHwnd(hwnd, true).unwrap();
+        let visual = dc.CreateVisual().unwrap();
+        visual.SetContent(&dc.CreateSurfaceFromHandle(handle).unwrap()).unwrap();
+        target.SetRoot(&visual).unwrap();
+        dc.Commit().unwrap();
+        surf.SetAlphaMode(DXGI_ALPHA_MODE_IGNORE).unwrap();
+        surf.SetColorSpace(DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709).unwrap();
+        surf.SetSourceRect(&RECT { left: 0, top: 0, right: w as i32, bottom: h as i32 }).unwrap();
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: w,
+            Height: h,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: (D3D11_RESOURCE_MISC_SHARED.0 | D3D11_RESOURCE_MISC_SHARED_NTHANDLE.0 | D3D11_RESOURCE_MISC_SHARED_DISPLAYABLE.0) as u32,
+        };
+        let mut tex = None;
+        dev.CreateTexture2D(&desc, None, Some(&mut tex)).unwrap();
+        let tex = tex.unwrap();
+        let mut rtv = None;
+        dev.CreateRenderTargetView(&tex, None, Some(&mut rtv)).unwrap();
+        let rtv = rtv.unwrap();
+        let pb = mgr.AddBufferFromResource(&tex).unwrap();
+        let c = 0x40 as f32 / 255.0;
+        ctx.ClearRenderTargetView(&rtv, &[c, c, c, 1.0]);
+        surf.SetBuffer(&pb).unwrap();
+        mgr.Present().unwrap();
+        step("2. composition surface presented over GDI's frame", 0x40);
+        gdi.draw(0x60);
+        step("3. GDI paints while the surface is shown", 0x40);
+        target.SetRoot(None).unwrap();
+        dc.Commit().unwrap();
+        step("4. visual taken off the window (no GDI paint yet)", 0x60);
+        gdi.draw(0x80);
+        step("5. GDI paints after that", 0x80);
+        drop(pb);
+        drop(surf);
+        drop(mgr);
+        drop(visual);
+        drop(target);
+        drop(dc);
+        gdi.draw(0x90);
+        step("6. GDI paints after everything is released", 0x90);
+        let _ = DestroyWindow(hwnd);
     }
 }
 

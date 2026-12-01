@@ -121,8 +121,9 @@ vblanks and every draw over 2.5 ms (`tools\latency\screen.ps1` reads it),
 straight to the screen waits for the vblank otherwise), and
 `SVKEEPALIVE=0`, `SVPROMOTE=0`, `SVKICK=0` turn off the GPU renderer's
 latency aids to compare, `SVKEEPEVERY=<ms>` and `SVKEEPFOR=<ms>` change how
-often and how long after input the keep-alive presents, and `SVFAIL=d3d12`
-makes Direct3D 12 fail (the window falls back to Direct3D 11).
+often and how long after input the keep-alive presents, `SVFAIL=d3d12`
+makes Direct3D 12 fail (the window falls back to Direct3D 11), and
+`SVD3D11NOTHREADS=1` turns off the Direct3D 11 driver's internal threading.
 `SVCONNECT=<addr:port>` connects through a test relay instead of the
 server (the server's host key is still checked; see
 `tools\latency\drop.ps1`). `SVPROFILE=<file>` samples the SSH thread's stack (or the window thread's,
