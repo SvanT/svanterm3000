@@ -1,9 +1,9 @@
 # svanterm3000
 
 A Windows terminal for one workflow: ssh to a server and work in tmux. Win32
-window, a GPU renderer on Direct3D 12 (GDI as the fallback), the
-libghostty-vt terminal core, and a built-in SSH client (russh). All windows
-share one SSH connection.
+window, a GPU renderer on Direct3D 11 shown through the composition
+swapchain (GDI as the fallback), the libghostty-vt terminal core, and a
+built-in SSH client (russh). All windows share one SSH connection.
 
 ## Prerequisites
 
@@ -63,19 +63,31 @@ measured with `tools\latency` (see its README).
 
 ## Renderer
 
-The GPU draws with Direct3D 12: the same pixels as the CPU renderer, shown
-straight on the screen (a hardware overlay) rather than through the
-compositor, which is ~2.5 ms sooner on the 240 Hz panel, and tear-free.
-GDI draws the window's first frames while the GPU device is made on another
-thread (~0.3 s). `SVRENDERER` picks another renderer:
+The GPU draws with Direct3D 11: the same pixels as the CPU renderer. Frames
+go to the screen through the composition swapchain API (Windows 11, WDDM 3
+drivers): a maximized window is shown straight on the screen (a hardware
+plane) rather than through the compositor, ~2.5 ms sooner on the 240 Hz
+panel and tear-free, from the first key after a pause or after switching
+back from another window, with one present per frame. Smaller windows are
+composed (Windows only gives a plane to windows covering about half the
+monitor). GDI draws the window's first frames while the GPU device is made
+on another thread (~0.2 s).
 
-- `d3d11`: Direct3D 11 (also used when Direct3D 12 can't be made);
+`SVPRESENTER=dxgi` shows frames through a DXGI swap chain instead (also used
+where the composition swapchain can't show frames directly, and on WARP);
+it needs presents every ~47 ms after input to stay on the direct path
+(the keep-alive) and still loses it after a pause. `SVRENDERER` picks
+another renderer:
+
+- `d3d12`: Direct3D 12 with a DXGI swap chain (falls back to Direct3D 11 if
+  it can't be made);
 - `gdi`: CPU rendering presented with GDI (also the default in remote
   desktop sessions, and for any value it doesn't know);
 - `warp`: Direct3D 11 on the CPU (used after a GPU is lost three times in
-  a row; GDI can't draw a window a swap chain has drawn).
+  a row).
 
-See `docs\gpu-renderer-plan.md` for the measurements.
+See `docs\composition-swapchain-plan.md` and `docs\gpu-renderer-plan.md`
+for the measurements.
 
 ## Benchmark the renderer
 

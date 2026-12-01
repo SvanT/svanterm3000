@@ -1,6 +1,6 @@
-// The grid pass on D3D11, shown by a presenter (present11.rs): a DXGI swap
-// chain, or with SVPRESENTER=comp the composition swapchain API where the
-// system can show it directly.
+// The grid pass on D3D11, shown by a presenter (present11.rs): the
+// composition swapchain API where the system can show it directly, else (or
+// with SVPRESENTER=dxgi, and on WARP) a DXGI swap chain.
 //
 // Only changed rows are drawn: each buffer keeps its pixels, and the
 // presenter says how many frames ago the one to draw was drawn; a frame
@@ -156,7 +156,7 @@ impl D3d11 {
             // The composition swapchain API asks for a device without the
             // driver's internal threading (measured: frames reach the screen
             // ~1 ms sooner, less CPU). Bench: SVD3D11NOTHREADS=1 for DXGI too.
-            let comp = !warp && std::env::var_os("SVPRESENTER").is_some_and(|v| v == "comp");
+            let comp = !warp && std::env::var_os("SVPRESENTER").is_none_or(|v| v != "dxgi");
             let mut flags = D3D11_CREATE_DEVICE_SINGLETHREADED;
             if comp || (cfg!(feature = "bench") && std::env::var_os("SVD3D11NOTHREADS").is_some_and(|v| v == "1")) {
                 flags |= D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS;

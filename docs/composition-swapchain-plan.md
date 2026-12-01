@@ -248,6 +248,17 @@ not composed). Tear test: 0 torn of 3778 captures (DXGI 0 of 3600).
 
 ### 5. Ship
 
+Done 2026-12-01: the default renderer is D3D11 (was D3D12 since the GPU
+plan's step 6) presenting through the composition swapchain where it can
+show frames directly; a DXGI swap chain (with the keep-alive, promotion
+and GPU wake-up) where it can't, on WARP and with `SVPRESENTER=dxgi`;
+`SVRENDERER=d3d12` keeps the D3D12 path (DXGI, falls back to D3D11).
+Checked per setting on the panel (present log): default -> D3D11 +
+composition, 13 of 16 presents direct on a slowly ticking window (DXGI
+paths 1-2 of 16-17); D3D12 failing -> D3D11 + composition; gdi, warp as
+before. `--bench-features` on the default: 0 of 156 differ. The keep-alive
+stays for the DXGI fallback; removing it can wait until that path is rare.
+
 The composition presenter the default where supported, DXGI swap chain
 where not (and `SVPRESENTER=dxgi` as the way back); remove the keep-alive
 and promotion if the DXGI path is only a fallback by then (decide from step

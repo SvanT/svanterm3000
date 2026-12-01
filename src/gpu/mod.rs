@@ -1,4 +1,4 @@
-// GPU grid renderer (D3D12 by default; SVRENDERER=d3d11, or gdi for none;
+// GPU grid renderer (D3D11 by default; SVRENDERER=d3d12, or gdi for none;
 // bench builds also vulkan or gl, and the older SVPRESENT): the CPU only
 // says what each cell holds; one full-screen pass on the GPU (grid.hlsl)
 // draws every pixel, in the same order and with the same integer blend as
@@ -121,7 +121,8 @@ pub trait Backend {
     fn read(&mut self, f: &Frame) -> Vec<u32>;
 }
 
-/// The GPU renderer to use: SVRENDERER=d3d12 (the default), d3d11, warp
+/// The GPU renderer to use: SVRENDERER=d3d11 (the default: it presents
+/// through the composition swapchain, see present11.rs), d3d12, warp
 /// (D3D11 on the CPU, as after lost devices) or gdi (none); bench builds
 /// also vulkan|gl, and SVPRESENT, its older name, where any other value
 /// (gdi, dxgi) means none. None: GDI draws. Remote desktop sessions default
@@ -133,7 +134,7 @@ pub fn backend_name() -> Option<String> {
         m = std::env::var("SVPRESENT").ok();
     }
     let remote = || unsafe { windows::Win32::UI::WindowsAndMessaging::GetSystemMetrics(windows::Win32::UI::WindowsAndMessaging::SM_REMOTESESSION) != 0 };
-    let m = m.unwrap_or_else(|| if remote() { "gdi" } else { "d3d12" }.into());
+    let m = m.unwrap_or_else(|| if remote() { "gdi" } else { "d3d11" }.into());
     let known = matches!(m.as_str(), "d3d11" | "d3d12" | "warp") || (cfg!(feature = "bench") && matches!(m.as_str(), "vulkan" | "gl"));
     known.then_some(m)
 }

@@ -9,7 +9,8 @@
 # (SVKEEPALIVE=0), which keep the window on a hardware overlay while typing;
 # "+nopromote" only the refresh-rate presents that get it there after a
 # quiet spell (SVPROMOTE=0); "vulkan+fifo" Vulkan's FIFO mode (SVVKMODE);
-# "d3d11+comp" the composition swapchain presenter (SVPRESENTER=comp).
+# "d3d11+dxgi" D3D11 through a DXGI swap chain instead of the composition
+# swapchain (SVPRESENTER=dxgi; "+comp" is the default now).
 # Per sample:
 #   frame  = keypress -> the app hands over the echo frame (network included)
 #   screen = keypress -> scan-out starts with the echo:
@@ -48,6 +49,7 @@ function Measure-Present([string]$present, [string]$label) {
     if ($opt -eq 'nopromote') { $env:SVPROMOTE = '0' }
     if ($opt -eq 'fifo') { $env:SVVKMODE = 'fifo' }
     if ($opt -eq 'comp') { $env:SVPRESENTER = 'comp' }
+    if ($opt -eq 'dxgi') { $env:SVPRESENTER = 'dxgi' }
     try { $p = Start-TestWindow $Exe $Scenarios[$Scenario] $title } finally { Remove-Item env:SVPRESENT, env:SVPRESENTLOG, env:SVKEEPALIVE, env:SVPROMOTE, env:SVVKMODE, env:SVPRESENTER -ErrorAction SilentlyContinue }
     try {
         Start-Sleep 8

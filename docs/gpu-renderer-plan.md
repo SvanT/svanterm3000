@@ -229,6 +229,9 @@ at ~45 ms in all three, the GPU takes over at ~220 ms (D3D11) / ~290 ms
 
 ### 6. Ship
 
+(Superseded the same day: D3D11 with the composition swapchain is the
+default now, see docs/composition-swapchain-plan.md.)
+
 Done 2026-12-01. D3D12 is the default (`gpu::backend_name`); D3D11 when
 D3D12 can't be made (still before the window has a swap chain), then GDI;
 GDI in remote desktop sessions (`SM_REMOTESESSION`) and for
