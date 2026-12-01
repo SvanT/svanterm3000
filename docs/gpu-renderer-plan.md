@@ -1,0 +1,141 @@
+# GPU renderer in the real app: plan
+
+Today the installed app draws with GDI: rows are rendered on the CPU into a
+buffer and copied to the window, and the compositor (DWM) shows them. Bench
+builds have a GPU renderer (`src/gpu/`): the CPU sends only what each cell
+holds, and one pass on the GPU draws every pixel, pixel-exact against the
+CPU renderer. This plan makes that renderer the default, on D3D12, with
+D3D11 behind the same interface and GDI as the last fallback.
+
+**Why** (measured 2026-12-01 on the 240 Hz laptop panel, NVIDIA, overlays
+enabled; `tools/latency/screen.ps1`, `--bench-render`, `tools/gpuprobe`):
+
+- **Keypresses reach the screen sooner.** A swap chain is shown straight on
+  the screen (a hardware overlay) rather than composed by DWM, a frame
+  sooner. Keypress to scan-out, idle echo pane, mean of two rounds: GDI
+  11.25-11.27 ms, D3D12 7.99-8.53 ms, D3D11 8.39-8.90 ms; worst case ~14.8
+  ms for GDI, ~11 ms for both GPU paths. Typing beside a flood: GDI
+  13.3-18.2 ms, D3D12 11.4-12.2 ms, D3D11 10.5-12.8 ms, and frame to screen
+  within one refresh (4.17 ms) on the GPU paths.
+- **4K at 240 Hz fits.** A full 4K redraw of dense text takes ~1.7 ms on
+  D3D12 (~1.9 ms on D3D11) against GDI's ~4 ms of CPU, and typing ~0.36 ms
+  (frames 9 ms apart, so the GPU starts cold).
+- **No tearing.** Each frame is shown whole (0 torn frames in tear.ps1;
+  GDI tears 1-2 times per 60 background switches).
+- **A third of the CPU in floods** (26-33% against GDI's 70-82% of a core).
+
+**Why D3D12, with D3D11 kept:** with the cells in an upload heap and the
+swap chain limited to one queued frame (it allowed three, which caused
+96-225 ms stalls under a flood), D3D12 draws 10-14% faster than D3D11 at 4K
+in every bench scenario and matches it on keypress latency: it hands a
+frame over ~0.3-0.5 ms later (its explicit submit) but the frame reaches
+the screen as soon or sooner. D3D11 stays behind the same interface: less
+code, a little faster to start (~65 ms) and leaner (~75 MB less), and the
+fallback when D3D12 can't start. Vulkan stalled 25-80 ms at idle and has no
+screen timestamps on NVIDIA's present path. OpenGL is on par with full-redraw Vulkan. Direct2D,
+Skia and Vello draw the same screen slower (2.35 / 6.2 / 5.6 ms dense at 4K)
+and can't match today's pixels. Those backends stay in bench builds for
+comparison.
+
+## What moves out of bench builds
+
+- `src/gpu/mod.rs` (the grid: cells, glyph atlas, blend tables, partial
+  redraw), `src/gpu/d3d12.rs`, `src/gpu/d3d11.rs` and `src/gpu/grid.hlsl`.
+- In `render.rs`: `draw_gpu`, the GPU fields, `kick`, `direct`,
+  `keep_alive`, `ready`.
+- In `main.rs`: the keep-alive timer, the refresh-rate presents that get the
+  window onto an overlay (`PROMOTE_PRESENTS`), `echo_pending`, the GPU wake
+  on keydown, and postponing a draw when no buffer is free.
+- What stays bench-only: Vulkan, OpenGL, `presentlog.rs`, the sampler,
+  `SVBENCHGAP`/`SVBENCHKICK` and the measuring marks.
+
+## Steps
+
+### 0. Commit what's done
+
+The measuring tools (`gpuprobe lat`/`promote`, `screen.ps1`, `text2d`), the
+bench backends, and the two fixes already in the real app (the hold timer
+that stays armed across tmux redraws; the idle-time glyph warm-up), as
+separate commits.
+
+### 1. Gaps to measure first
+
+- **The 60 Hz 4K screen** (DISPLAY2). Does a maximized window get an overlay
+  there too (overlay planes are limited per GPU), and what does keypress to
+  screen look like? A frame saved is worth 16.7 ms there. Takes the screen
+  for a few minutes.
+- **Hybrid GPU mode** (not Ultimate): the panel is then driven by the AMD
+  860M. Overlays, frame times and promotion there. The user switches modes.
+- **A window with a redirection bitmap.** Today GPU windows are created
+  without one (`WS_EX_NOREDIRECTIONBITMAP`), so GDI can't draw into them;
+  with one, a window can fall back to GDI without being recreated. Does the
+  overlay path still work, and what does it cost in memory?
+- **Remote Desktop.** Detect it (`SM_REMOTESESSION`) and use GDI.
+
+### 2. Make the renderer a runtime choice
+
+- One build: D3D12 by default, D3D11 when D3D12 can't start, GDI when
+  neither can, in Remote Desktop, or when asked (`SVRENDERER=d3d11|gdi` for
+  testing; a config switch if the user wants one).
+- **Start the GPU off the UI thread.** Creating the device takes ~160 ms
+  (D3D11) to ~230 ms (D3D12); do it on a thread started at process start
+  while the UI thread makes the window and warms the glyph cache (today the
+  warm-up finishes only after the first output on the GPU paths: one
+  6-14 ms first-glyphs stall per session). Create the swap chain on the UI
+  thread once the device is ready.
+- **Compile the shader at build time** (`build.rs`), not with D3DCompile at
+  startup.
+- **One device for all windows** (each window keeps its own swap chain and
+  cells): a device and atlas per window would add ~17 MB + the atlas each.
+
+### 3. Robustness
+
+- **Device lost** (driver update, TDR, GPU switch): `Present` returns
+  `DXGI_ERROR_DEVICE_REMOVED`; recreate the device, or fall back to GDI.
+- **Window moves to a monitor on another GPU** (hybrid mode): recreate on
+  the new adapter (`adapter_for`), or accept the cross-adapter copy.
+- **Atlas full:** today a glyph that doesn't fit is drawn without its
+  pixels. Start smaller (2048², 16 MB instead of 64 MB) and grow; when full
+  at the maximum, clear it and re-upload glyphs as they're drawn.
+- **Resize, maximize, DPI change, ClearType setting change:** check for
+  black or stretched frames while dragging, and that `fonts_changed`
+  resets the atlas.
+- **Memory:** measure idle and after floods against GDI; give back large
+  upload buffers after a while, as GDI's renderer does (`trim`).
+
+### 4. Correctness
+
+- Extend `--bench-render` with screens that check every feature against the
+  CPU renderer, pixel for pixel, on the presented frame: color emoji and
+  ZWJ sequences, box drawing and shades, wide CJK, bold, underline and
+  strikethrough, every cursor style and the unfocused hollow cursor,
+  selection, link hover underline, ClearType and grayscale, BGR panels.
+- Go through the fixed behaviours in `git log` (the polish-don't-revert
+  rule) and check each on the GPU path: echo drawn at once, paced drawing,
+  synchronized-update holds, one-batch presents (no half-drawn frames),
+  shaped graphemes, per-monitor ClearType, DPI changes, box drawing like
+  xterm.js, erased-cell backgrounds, wide-symbol overflow, link hover.
+- Tear test (`tear.ps1`) on both monitors.
+
+### 5. Latency and power
+
+- Keypress to screen (`screen.ps1`), idle and flood, GDI against the new
+  default, on both monitors.
+- **Keep-alive cost:** while typing the app presents an unchanged frame
+  every ~47 ms (for 3 s after a key) and, after 2 s of quiet, at the refresh
+  rate until Windows shows it directly (~0.4 s). Check that a window at rest
+  presents nothing, and measure wake-ups and CPU while typing.
+- Startup time and memory against GDI.
+
+### 6. Ship
+
+Make D3D12 the default in `build.cmd`'s installed build, keep
+`SVRENDERER=d3d11|gdi` as the way back, update the README and memory notes.
+
+## Not in this plan
+
+- Scrolling by copying pixels on the GPU (estimated 0.3-0.5 ms of a ~1.3 ms
+  4K full-screen scroll frame; fits the budget without it).
+- Variable refresh rate (could save ~2 ms more on average if the panel
+  supports it); predicted local echo (hides the network part); a render
+  thread (measured: under 0.1 ms on average on the GPU paths).
