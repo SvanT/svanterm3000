@@ -531,7 +531,9 @@ pub(super) fn qpc_ms(ticks: i64) -> f64 {
 /// Backend::direct for a DXGI swap chain whose last present had `count`
 /// and happened at QPC `at`.
 pub(super) fn dxgi_direct(sc: &windows::Win32::Graphics::Dxgi::IDXGISwapChain, (count, at): (u32, i64), frame_ms: f64) -> Option<bool> {
-    if count == 0 {
+    // A present from a while ago says nothing about now: Windows takes a
+    // quiet window off the direct path after a few seconds.
+    if count == 0 || qpc_ms(qpc() - at) > 1000.0 {
         return None;
     }
     let mut s = windows::Win32::Graphics::Dxgi::DXGI_FRAME_STATISTICS::default();

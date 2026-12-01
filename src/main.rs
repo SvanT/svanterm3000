@@ -90,6 +90,29 @@ fn latency_aid(var: &str) -> bool {
         true
     }
 }
+
+// Bench builds: SVKEEPEVERY=<ms> and SVKEEPFOR=<ms> change KEEP_EVERY_MS and
+// KEEP_FOR, to compare.
+fn bench_ms(var: &str) -> Option<u32> {
+    #[cfg(feature = "bench")]
+    {
+        std::env::var(var).ok()?.parse().ok()
+    }
+    #[cfg(not(feature = "bench"))]
+    {
+        let _ = var;
+        None
+    }
+}
+
+fn keep_every_ms() -> u32 {
+    bench_ms("SVKEEPEVERY").unwrap_or(KEEP_EVERY_MS)
+}
+
+fn keep_for() -> std::time::Duration {
+    bench_ms("SVKEEPFOR").map_or(KEEP_FOR, |ms| std::time::Duration::from_millis(ms as u64))
+}
+
 const TRIM_AFTER_MS: u32 = 1000;
 
 // trace!(f(..)) calls trace::f(..) in bench builds (echo timing, trace.rs)
@@ -291,15 +314,18 @@ impl App {
     }
 
     // GPU renderer: present at the refresh rate until the window is on an
-    // overlay (see PROMOTE_PRESENTS).
-    fn start_promote(&mut self) {
+    // overlay (see PROMOTE_PRESENTS). Whether it is promoting now (not after
+    // a recent failure).
+    fn start_promote(&mut self) -> bool {
         if self.promote_failed.is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(30)) {
-            return;
+            return false;
         }
         if self.promote == 0 {
             self.promote = PROMOTE_PRESENTS;
+            crate::presentlog::mark("promote");
             pacer_schedule(Instant::now());
         }
+        true
     }
 
     fn promote_step(&mut self) {
@@ -307,6 +333,7 @@ impl App {
             return;
         }
         if self.renderer.direct(self.frame) == Some(true) {
+            crate::presentlog::mark("promoted");
             self.promote = 0;
             self.promote_failed = None;
             return;
@@ -321,6 +348,7 @@ impl App {
             self.last_present = Instant::now();
             self.promote -= 1;
             if self.promote == 0 {
+                crate::presentlog::mark("promote-failed");
                 self.promote_failed = Some(Instant::now());
             }
         }
@@ -709,10 +737,10 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 app.last_input = Instant::now();
                 app.echo_from = Some(app.settled);
                 if app.renderer.is_gpu() && latency_aid("SVKEEPALIVE") {
-                    SetTimer(hwnd, KEEP_TIMER, KEEP_EVERY_MS, None);
+                    SetTimer(hwnd, KEEP_TIMER, keep_every_ms(), None);
                     // Quiet for a while: Windows will want its ~100 presents.
                     if app.last_present.elapsed() > std::time::Duration::from_secs(2) && latency_aid("SVPROMOTE") {
-                        app.start_promote();
+                        let _ = app.start_promote();
                     }
                 }
                 // Wake the GPU for the echo.
@@ -739,7 +767,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             WM_APP_OUTPUT => {
                 #[cfg(feature = "bench")]
                 if std::env::var_os("SVKEEPALIVE").is_some_and(|v| v == "always") {
-                    SetTimer(hwnd, KEEP_TIMER, KEEP_EVERY_MS, None);
+                    SetTimer(hwnd, KEEP_TIMER, keep_every_ms(), None);
                 }
                 with_app(&mut |app| app.on_output());
                 LRESULT(0)
@@ -848,14 +876,16 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 // without typing).
                 let always = cfg!(feature = "bench") && std::env::var_os("SVKEEPALIVE").is_some_and(|v| v == "always");
                 with_app(&mut |app| {
-                    if app.last_input.elapsed() > KEEP_FOR && !always {
+                    if app.last_input.elapsed() > keep_for() && !always {
                         let _ = KillTimer(hwnd, KEEP_TIMER);
                     } else if app.promote > 0 || app.echo_pending() {
                         // Presenting at the refresh rate already, or an echo
                         // is on its way (it would queue behind a keep-alive).
-                    } else if app.last_present.elapsed().as_millis() as u32 >= KEEP_EVERY_MS / 2 {
-                        if app.renderer.direct(app.frame) == Some(false) && latency_aid("SVPROMOTE") {
-                            app.start_promote();
+                    } else if app.last_present.elapsed().as_millis() as u32 >= keep_every_ms() / 2 {
+                        // Off the direct path: promote, or (after a failed
+                        // promotion) keep presenting anyway.
+                        let promoting = app.renderer.direct(app.frame) == Some(false) && latency_aid("SVPROMOTE") && app.start_promote();
+                        if promoting {
                         } else if app.renderer.keep_alive() {
                             app.last_present = Instant::now();
                         } else {
