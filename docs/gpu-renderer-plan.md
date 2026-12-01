@@ -88,6 +88,16 @@ separate commits.
 
 ### 2. Make the renderer a runtime choice
 
+Done 2026-12-01 except one device for all windows (moved to step 3): the
+real build has D3D12 and D3D11 (`SVRENDERER=d3d12|d3d11`; GDI stays the
+default until step 6), the shader is compiled at build time (fxc.exe;
+D3DCompile at startup only without it), windows keep their GDI surface, and
+the GPU renderer is made on a `gpu init` thread while GDI draws: first frame
+3-4 ms after the renderer is created, GPU ready at ~170 ms (D3D11) / ~230 ms
+(D3D12), every GPU frame shown directly, pixel-exact. The first-glyphs stall
+is gone (the warm-up now runs while the GPU starts): in floods no draw makes
+new glyphs, slowest draw 3.6-5.5 ms (was 9-11).
+
 - One build: D3D12 by default, D3D11 when D3D12 can't start, GDI when
   neither can, in Remote Desktop, or when asked (`SVRENDERER=d3d11|gdi` for
   testing; a config switch if the user wants one).
@@ -105,6 +115,10 @@ separate commits.
 
 ### 3. Robustness
 
+- **One device for all windows** (from step 2): each window has its own
+  device and glyph atlas today (D3D12 ~93 MB, D3D11 ~17 MB, plus the atlas,
+  per window). Share the device, queue and glyph atlas; keep a swap chain and
+  cells per window.
 - **Device lost** (driver update, TDR, GPU switch): `Present` returns
   `DXGI_ERROR_DEVICE_REMOVED`; recreate the device on the same window, and
   if no GPU device can be made, use D3D11's software rasterizer (WARP)

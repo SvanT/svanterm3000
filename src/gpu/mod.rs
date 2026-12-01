@@ -1,4 +1,5 @@
-// GPU grid renderer (bench builds, SVPRESENT=d3d11, d3d12 or vulkan): the CPU only
+// GPU grid renderer (SVRENDERER=d3d12 or d3d11; bench builds also vulkan or
+// gl, and the older SVPRESENT; GDI draws when it's unset): the CPU only
 // says what each cell holds; one full-screen pass on the GPU (grid.hlsl)
 // draws every pixel, in the same order and with the same integer blend as
 // render.rs's draw_row, so the two match pixel for pixel.
@@ -22,7 +23,9 @@ use std::collections::HashMap;
 
 pub mod d3d11;
 pub mod d3d12;
+#[cfg(feature = "bench")]
 mod opengl;
+#[cfg(feature = "bench")]
 pub mod vulkan;
 
 pub const ATLAS: u32 = 4096;
@@ -82,21 +85,34 @@ pub trait Backend {
     fn direct(&mut self, _frame_ms: f64) -> Option<bool> {
         None
     }
+    // The rest is for the bench (--bench-render): checking and timing frames.
     /// Bench: keep a copy of each presented frame (see presented).
+    #[cfg_attr(not(feature = "bench"), allow(dead_code))]
     fn capture(&mut self, _on: bool) {}
     /// Bench: the last frame presented while capturing, as it was shown.
+    #[cfg_attr(not(feature = "bench"), allow(dead_code))]
     fn presented(&mut self) -> Option<Vec<u32>> {
         None
     }
     /// Bench: wait for the GPU.
+    #[cfg_attr(not(feature = "bench"), allow(dead_code))]
     fn sync(&mut self);
     /// Bench: the frame's pixels (0x00RRGGBB), drawn again off screen.
+    #[cfg_attr(not(feature = "bench"), allow(dead_code))]
     fn read(&mut self, f: &Frame) -> Vec<u32>;
 }
 
+/// The GPU renderer asked for: SVRENDERER=d3d12|d3d11 (bench builds: also
+/// vulkan|gl, and SVPRESENT, its older name). None: GDI, still the default
+/// (docs/gpu-renderer-plan.md, step 6 makes the GPU the default).
 pub fn backend_name() -> Option<String> {
-    let m = std::env::var("SVPRESENT").ok()?;
-    matches!(m.as_str(), "d3d11" | "d3d12" | "vulkan" | "gl").then_some(m)
+    let mut m = std::env::var("SVRENDERER").ok();
+    if cfg!(feature = "bench") && m.is_none() {
+        m = std::env::var("SVPRESENT").ok();
+    }
+    let m = m?;
+    let known = matches!(m.as_str(), "d3d11" | "d3d12") || (cfg!(feature = "bench") && matches!(m.as_str(), "vulkan" | "gl"));
+    known.then_some(m)
 }
 
 pub struct Grid {
@@ -140,11 +156,59 @@ pub struct CellIn {
     pub flags: u32,
 }
 
+/// Posted to a window when its GPU renderer is ready (see Grid::start).
+pub const READY: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 3;
+
+/// A renderer being made on another thread (Grid::start).
+pub struct Pending(std::sync::mpsc::Receiver<windows::core::Result<Made>>);
+
+// Made on the init thread, then used only on the window's thread: the COM
+// objects inside are never used by two threads at once.
+pub struct Made(Grid);
+unsafe impl Send for Made {}
+
+impl Pending {
+    /// The renderer, once it's made (or why it couldn't be).
+    pub fn take(&self) -> Option<windows::core::Result<Grid>> {
+        self.0.try_recv().ok().map(|r| r.map(|m| m.0))
+    }
+
+    /// Bench: wait for it.
+    #[cfg(feature = "bench")]
+    pub fn wait(&self) -> Option<windows::core::Result<Grid>> {
+        self.0.recv().ok().map(|r| r.map(|m| m.0))
+    }
+}
+
 impl Grid {
+    /// Make the renderer for `hwnd` on another thread: creating a GPU device
+    /// takes ~160 ms (D3D11) to ~230 ms (D3D12), which GDI covers meanwhile
+    /// (it can draw a window until a swap chain takes over). READY is posted
+    /// to the window when it's done; OpenGL (bench) is made here, as a GL
+    /// context belongs to the thread that made it.
+    pub fn start(hwnd: windows::Win32::Foundation::HWND, name: String) -> Pending {
+        let (tx, rx) = std::sync::mpsc::channel();
+        if name == "gl" {
+            let _ = tx.send(Grid::new(hwnd, &name).map(Made));
+            return Pending(rx);
+        }
+        let h = hwnd.0 as isize;
+        let _ = std::thread::Builder::new().name("gpu init".into()).spawn(move || {
+            let hwnd = windows::Win32::Foundation::HWND(h as *mut _);
+            let _ = tx.send(Grid::new(hwnd, &name).map(Made));
+            unsafe {
+                let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(hwnd, READY, windows::Win32::Foundation::WPARAM(0), windows::Win32::Foundation::LPARAM(0));
+            }
+        });
+        Pending(rx)
+    }
+
     pub fn new(hwnd: windows::Win32::Foundation::HWND, name: &str) -> windows::core::Result<Grid> {
         let backend: Box<dyn Backend> = match name {
             "d3d12" => Box::new(d3d12::D3d12::new(hwnd)?),
+            #[cfg(feature = "bench")]
             "vulkan" => Box::new(vulkan::Vulkan::new(hwnd).map_err(|e| windows::core::Error::new(windows::core::HRESULT(-1), e))?),
+            #[cfg(feature = "bench")]
             "gl" => Box::new(opengl::Gl::new(hwnd).map_err(|e| windows::core::Error::new(windows::core::HRESULT(-1), e))?),
             _ => Box::new(d3d11::D3d11::new(hwnd)?),
         };
@@ -334,18 +398,22 @@ impl Grid {
         }
     }
 
+    #[cfg(feature = "bench")]
     pub fn capture(&mut self, on: bool) {
         self.backend.capture(on);
     }
 
+    #[cfg(feature = "bench")]
     pub fn presented(&mut self) -> Option<Vec<u32>> {
         self.backend.presented()
     }
 
+    #[cfg(feature = "bench")]
     pub fn sync(&mut self) {
         self.backend.sync();
     }
 
+    #[cfg(feature = "bench")]
     pub fn read(&mut self, mut f: Frame) -> Vec<u32> {
         (f.cols, f.rows, f.reach_left, f.reach_right) = (self.cols, self.rows, self.reach.0, self.reach.1);
         self.backend.read(&f)

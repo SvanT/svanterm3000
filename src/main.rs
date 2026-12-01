@@ -13,9 +13,7 @@ mod bench;
 mod boxdraw;
 mod clipboard;
 mod font;
-#[cfg(feature = "bench")]
 mod gpu;
-#[cfg(feature = "bench")]
 mod presentlog;
 mod ghostty;
 mod known_hosts;
@@ -68,19 +66,30 @@ const PREWARM_EVERY_MS: u32 = 10;
 const PREWARM_BATCH: u32 = 48;
 const PREWARM_ORDER: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 !\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~";
 const PREWARM_GLYPHS: u32 = PREWARM_ORDER.len() as u32 * 2;
-// Bench GPU renderer: while typing, present at least this often so Windows
-// keeps the window on a hardware overlay (Renderer::keep_alive).
-#[cfg(feature = "bench")]
+// GPU renderer: while typing, present at least this often so Windows keeps
+// the window on a hardware overlay (Renderer::keep_alive): a frame sooner
+// than through the compositor.
 const KEEP_TIMER: usize = 3;
-#[cfg(feature = "bench")]
 const KEEP_EVERY_MS: u32 = 40;
-#[cfg(feature = "bench")]
 const KEEP_FOR: std::time::Duration = std::time::Duration::from_secs(3);
 // When the window isn't on an overlay, Windows puts it (back) there after
 // ~100 presents in a row (measured: gpuprobe promote): so present at the
 // refresh rate, up to this many times, until it is (~0.4 s at 240 Hz).
-#[cfg(feature = "bench")]
 const PROMOTE_PRESENTS: u32 = 150;
+
+// Bench builds: SVKEEPALIVE=0, SVPROMOTE=0 and SVKICK=0 turn the GPU
+// renderer's keep-alive, refresh-rate presents and GPU wake off, to compare.
+fn latency_aid(var: &str) -> bool {
+    #[cfg(feature = "bench")]
+    {
+        std::env::var_os(var).is_none_or(|v| v != "0")
+    }
+    #[cfg(not(feature = "bench"))]
+    {
+        let _ = var;
+        true
+    }
+}
 const TRIM_AFTER_MS: u32 = 1000;
 
 // trace!(f(..)) calls trace::f(..) in bench builds (echo timing, trace.rs)
@@ -150,11 +159,9 @@ struct App {
     frame: std::time::Duration,
     monitor: isize,
     last_input: Instant,
-    // Bench GPU renderer: the last present (drawn or kept alive), and how
-    // many refresh-rate presents are left to get onto an overlay.
-    #[cfg(feature = "bench")]
+    // GPU renderer: the last present (drawn or kept alive), and how many
+    // refresh-rate presents are left to get onto an overlay.
     last_present: Instant,
-    #[cfg(feature = "bench")]
     promote: u32,
     // The next glyph to make ahead of use (see PREWARM_TIMER).
     prewarm: u32,
@@ -207,7 +214,6 @@ impl App {
         // GPU renderer: no buffer free yet (the last frame waits for its
         // vblank): try again shortly rather than block in Present, so input
         // and output keep being handled. Shown at the same vblank either way.
-        #[cfg(feature = "bench")]
         if !full && !self.renderer.ready() {
             self.draw_due = true;
             pacer_schedule(Instant::now() + std::time::Duration::from_micros(500));
@@ -216,10 +222,7 @@ impl App {
         #[cfg(feature = "bench")]
         crate::presentlog::mark("app-draw");
         self.last_draw = Instant::now();
-        #[cfg(feature = "bench")]
-        {
-            self.last_present = self.last_draw;
-        }
+        self.last_present = self.last_draw;
         self.draw_due = false;
         trace!(drawn());
         #[cfg(feature = "bench")]
@@ -280,14 +283,12 @@ impl App {
     }
 
     // A key was pressed and its echo isn't drawn yet.
-    #[cfg(feature = "bench")]
     fn echo_pending(&self) -> bool {
         self.echo_from.is_some() && self.last_input.elapsed() < ECHO_WINDOW
     }
 
-    // Bench GPU renderer: present at the refresh rate until the window is on
-    // an overlay (see PROMOTE_PRESENTS).
-    #[cfg(feature = "bench")]
+    // GPU renderer: present at the refresh rate until the window is on an
+    // overlay (see PROMOTE_PRESENTS).
     fn start_promote(&mut self) {
         if self.promote == 0 {
             self.promote = PROMOTE_PRESENTS;
@@ -295,7 +296,6 @@ impl App {
         }
     }
 
-    #[cfg(feature = "bench")]
     fn promote_step(&mut self) {
         if self.promote == 0 {
             return;
@@ -697,17 +697,15 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             with_app(&mut |app| {
                 app.last_input = Instant::now();
                 app.echo_from = Some(app.settled);
-                #[cfg(feature = "bench")]
-                if std::env::var_os("SVKEEPALIVE").is_none_or(|v| v != "0") {
+                if app.renderer.is_gpu() && latency_aid("SVKEEPALIVE") {
                     SetTimer(hwnd, KEEP_TIMER, KEEP_EVERY_MS, None);
                     // Quiet for a while: Windows will want its ~100 presents.
-                    if app.last_present.elapsed() > std::time::Duration::from_secs(2) && std::env::var_os("SVPROMOTE").is_none_or(|v| v != "0") {
+                    if app.last_present.elapsed() > std::time::Duration::from_secs(2) && latency_aid("SVPROMOTE") {
                         app.start_promote();
                     }
                 }
-                // Wake the GPU for the echo (SVKICK=0: don't).
-                #[cfg(feature = "bench")]
-                if matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN) && std::env::var_os("SVKICK").is_none_or(|v| v != "0") {
+                // Wake the GPU for the echo.
+                if matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN) && latency_aid("SVKICK") {
                     app.renderer.kick();
                 }
             });
@@ -834,10 +832,10 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 });
                 LRESULT(0)
             }
-            #[cfg(feature = "bench")]
             WM_TIMER if wp.0 == KEEP_TIMER => {
-                // SVKEEPALIVE=always: without input too (tests without typing).
-                let always = std::env::var_os("SVKEEPALIVE").is_some_and(|v| v == "always");
+                // Bench builds, SVKEEPALIVE=always: without input too (tests
+                // without typing).
+                let always = cfg!(feature = "bench") && std::env::var_os("SVKEEPALIVE").is_some_and(|v| v == "always");
                 with_app(&mut |app| {
                     if app.last_input.elapsed() > KEEP_FOR && !always {
                         let _ = KillTimer(hwnd, KEEP_TIMER);
@@ -845,7 +843,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                         // Presenting at the refresh rate already, or an echo
                         // is on its way (it would queue behind a keep-alive).
                     } else if app.last_present.elapsed().as_millis() as u32 >= KEEP_EVERY_MS / 2 {
-                        if app.renderer.direct(app.frame) == Some(false) && std::env::var_os("SVPROMOTE").is_none_or(|v| v != "0") {
+                        if app.renderer.direct(app.frame) == Some(false) && latency_aid("SVPROMOTE") {
                             app.start_promote();
                         } else if app.renderer.keep_alive() {
                             app.last_present = Instant::now();
@@ -884,6 +882,15 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             }
             WM_APP_NEW_WINDOW => {
                 open_window();
+                LRESULT(0)
+            }
+            // The GPU renderer, made on another thread, takes over from GDI.
+            gpu::READY => {
+                with_app(&mut |app| {
+                    if app.renderer.gpu_ready() {
+                        app.draw(true);
+                    }
+                });
                 LRESULT(0)
             }
             WM_DPICHANGED => {
@@ -965,7 +972,6 @@ fn pacer_fire() {
                 } else if app.draw_due {
                     app.draw(false);
                 }
-                #[cfg(feature = "bench")]
                 app.promote_step();
             }
         }
@@ -1000,10 +1006,10 @@ fn fatal(text: &str) -> ! {
 // monitor's work area instead, without taking focus: tests run on one screen
 // while you work on another.
 pub unsafe fn create_window(class: PCWSTR, title: PCWSTR, hinst: HINSTANCE) -> Result<HWND> {
-    // A swap chain replaces the window's own surface: don't make one.
-    #[cfg(feature = "bench")]
-    let ex = if present::dxgi::mode().is_some() || gpu::backend_name().is_some_and(|n| n != "gl") { WS_EX_NOREDIRECTIONBITMAP } else { WINDOW_EX_STYLE(0) };
-    #[cfg(not(feature = "bench"))]
+    // Windows keep GDI's surface (no WS_EX_NOREDIRECTIONBITMAP) even when a
+    // swap chain draws them: it doesn't cost the swap chain the direct path
+    // (measured with gpuprobe lat ...-redir), and GDI can draw a window until
+    // its swap chain takes over (gpuprobe handoff).
     let ex = WINDOW_EX_STYLE(0);
     unsafe {
         #[cfg(feature = "bench")]
@@ -1147,9 +1153,7 @@ fn open_window() -> bool {
                     monitor: MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST).0 as isize,
                     last_input: Instant::now(),
                     prewarm: 0,
-                    #[cfg(feature = "bench")]
                     last_present: Instant::now(),
-                    #[cfg(feature = "bench")]
                     promote: 0,
                     echo_from: None,
                     settled: (0, 0),

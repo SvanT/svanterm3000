@@ -60,6 +60,15 @@ target\release\svanterm3000.exe --exec "sh /tmp/some-test.sh" --title SVTEST-x
 window a unique title for test tools. Keypress latency, CPU and memory are
 measured with `tools\latency` (see its README).
 
+## GPU renderer (opt-in)
+
+GDI draws by default. `SVRENDERER=d3d12` (or `d3d11`) draws with the GPU
+instead: the same pixels, shown straight on the screen (a hardware overlay)
+rather than through the compositor, which is a frame sooner on the 240 Hz
+panel, and tear-free. GDI draws the window's first frames while the GPU
+device is made on another thread (~0.2 s). See `docs\gpu-renderer-plan.md`
+for the measurements and what's left before it becomes the default.
+
 ## Benchmark the renderer
 
 A bench build adds per-stage timers (they compile to nothing otherwise) and
@@ -90,9 +99,18 @@ ClearType settings and the cost of building fonts. In a bench build,
 `,` typed (the latency probe's key), how long its echo took to arrive and
 then to be drawn, and counts of how draws came about, plus MB parsed, parse
 and draw time. Set it before running `tools\latency\ab.ps1` on bench builds.
+In bench builds `SVRENDERER` also takes `vulkan` and `gl`; `SVPRESENT` is
+its older name, which also takes `dxgi` (GDI's frames through a swap chain).
+`SVPRESENTLOG=<file>` logs frames, presents, when they reached the screen,
+vblanks and every draw over 2.5 ms (`tools\latency\screen.ps1` reads it),
+`SVBENCHGAP=<ms>` spaces `--bench-render`'s frames (a GPU that presents
+straight to the screen waits for the vblank otherwise), and
+`SVKEEPALIVE=0`, `SVPROMOTE=0`, `SVKICK=0` turn off the GPU renderer's
+latency aids to compare.
 `SVCONNECT=<addr:port>` connects through a test relay instead of the
 server (the server's host key is still checked; see
-`tools\latency\drop.ps1`). `SVPROFILE=<file>` samples the SSH thread's stack ~1000 times a second
+`tools\latency\drop.ps1`). `SVPROFILE=<file>` samples the SSH thread's stack (or the window thread's,
+with `SVPROFILETHREAD=ui`) ~1000 times a second
 (no admin rights needed, unlike ETW profilers) and writes each function's
 share of samples, self and total, resolved with the `.pdb` next to the exe.
 

@@ -155,6 +155,7 @@ pub fn run(out: &str) {
         );
         let mut rs = ghostty::RenderState::new();
         let mut renderer = render::Renderer::new(hwnd);
+        renderer.wait_gpu();
         renderer.resize(rc.right, rc.bottom);
         // The CPU renderer drawing into memory: what every renderer must match.
         let mut reference = render::Renderer::in_memory();

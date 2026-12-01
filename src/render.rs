@@ -39,10 +39,10 @@ pub struct Renderer {
     band: Vec<u32>,
     // Where finished lines go: the window (GDI) or a swap chain.
     target: Target,
-    // Bench builds, SVPRESENT=d3d11: the GPU draws the cells instead.
-    #[cfg(feature = "bench")]
+    // SVRENDERER=d3d12|d3d11: the GPU draws the cells instead (src/gpu).
     gpu: Option<crate::gpu::Grid>,
-    #[cfg(feature = "bench")]
+    // The GPU renderer while it's made on another thread (GDI draws).
+    pending: Option<crate::gpu::Pending>,
     last_frame: crate::gpu::Frame,
     #[cfg(feature = "bench")]
     pub stats: Stats,
@@ -146,15 +146,8 @@ impl Renderer {
                 pool: Pool::new((std::thread::available_parallelism().map_or(2, |n| n.get()) / 2).clamp(1, 8) - 1),
                 band: Vec::new(),
                 target: Target::new(hwnd),
-                #[cfg(feature = "bench")]
-                gpu: crate::gpu::backend_name().filter(|_| !hwnd.0.is_null()).and_then(|name| match crate::gpu::Grid::new(hwnd, &name) {
-                    Ok(g) => Some(g),
-                    Err(e) => {
-                        eprintln!("GPU renderer unavailable, drawing on the CPU: {e}");
-                        None
-                    }
-                }),
-                #[cfg(feature = "bench")]
+                gpu: None,
+                pending: crate::gpu::backend_name().filter(|_| !hwnd.0.is_null()).map(|name| crate::gpu::Grid::start(hwnd, name)),
                 last_frame: Default::default(),
                 #[cfg(feature = "bench")]
                 stats: Stats::default(),
@@ -166,7 +159,6 @@ impl Renderer {
     /// screen are stale.
     pub fn fonts_changed(&mut self) {
         self.luts.clear();
-        #[cfg(feature = "bench")]
         if let Some(g) = self.gpu.as_mut() {
             g.fonts_changed();
         }
@@ -191,7 +183,6 @@ impl Renderer {
         self.w = w;
         self.h = h;
         self.target.resize(w, h);
-        #[cfg(feature = "bench")]
         if let Some(g) = self.gpu.as_mut() {
             g.resize(w, h);
         }
@@ -205,6 +196,7 @@ impl Renderer {
         let mut r = Renderer::new(HWND::default());
         r.target = Target::Memory(Vec::new(), 0);
         r.gpu = None;
+        r.pending = None;
         r
     }
 
@@ -218,17 +210,56 @@ impl Renderer {
         }
     }
 
-    /// Bench: the frame as shown, when the window's surface doesn't hold it.
+    /// The GPU renderer is made (gpu::READY was posted): switch to it.
+    /// Returns whether it took over (then everything must be drawn again).
+    pub fn gpu_ready(&mut self) -> bool {
+        let Some(made) = self.pending.as_ref().and_then(|p| p.take()) else { return false };
+        self.pending = None;
+        match made {
+            Ok(mut g) => {
+                if self.w > 0 && self.h > 0 {
+                    g.resize(self.w, self.h);
+                }
+                self.gpu = Some(g);
+                self.on_screen.clear();
+                crate::presentlog::mark("gpu-ready");
+                true
+            }
+            Err(e) => {
+                eprintln!("GPU renderer unavailable, drawing with GDI: {e}");
+                false
+            }
+        }
+    }
+
+    /// Bench: wait for the GPU renderer, if one is being made.
     #[cfg(feature = "bench")]
-    /// Bench: keep a copy of each frame the GPU presents.
-    #[cfg(feature = "bench")]
+    pub fn wait_gpu(&mut self) {
+        if let Some(made) = self.pending.take().and_then(|p| p.wait()) {
+            match made {
+                Ok(mut g) => {
+                    if self.w > 0 && self.h > 0 {
+                        g.resize(self.w, self.h);
+                    }
+                    self.gpu = Some(g);
+                    self.on_screen.clear();
+                }
+                Err(e) => eprintln!("GPU renderer unavailable, drawing with GDI: {e}"),
+            }
+        }
+    }
+
+    /// Whether the GPU draws this window (else GDI).
+    pub fn is_gpu(&self) -> bool {
+        self.gpu.is_some()
+    }
+
     /// Whether a frame can be shown now without waiting for a free buffer
     /// (GPU renderer; GDI always can).
     pub fn ready(&mut self) -> bool {
         self.gpu.as_mut().is_none_or(|g| g.ready())
     }
 
-    #[cfg(feature = "bench")]
     /// GPU renderer: wake the GPU (on a keypress, before its echo arrives).
     pub fn kick(&mut self) {
         if let Some(g) = self.gpu.as_mut() {
@@ -236,14 +267,12 @@ impl Renderer {
         }
     }
 
-    #[cfg(feature = "bench")]
     /// GPU renderer: whether the last frame went straight to the screen
     /// (see gpu::Backend::direct); None on the CPU renderer or when unknown.
     pub fn direct(&mut self, frame: std::time::Duration) -> Option<bool> {
         self.gpu.as_mut()?.direct(frame.as_secs_f64() * 1000.0)
     }
 
-    #[cfg(feature = "bench")]
     /// GPU renderer: present the current frame again. Windows shows a swap
     /// chain straight on the screen (a hardware overlay, a frame sooner than
     /// composing it) only while it presents at least every ~80 ms; after 5 s
@@ -259,6 +288,7 @@ impl Renderer {
         }
     }
 
+    /// Bench: keep a copy of each frame the GPU presents.
     #[cfg(feature = "bench")]
     pub fn capture(&mut self, on: bool) {
         if let Some(g) = self.gpu.as_mut() {
@@ -306,9 +336,7 @@ impl Renderer {
             cursor.size = std::mem::size_of::<GhosttyRenderStateCursor>();
             rs.get(GhosttyRenderStateData_GHOSTTY_RENDER_STATE_DATA_CURSOR, &mut cursor);
             let cur = (cursor.visible && cursor.viewport_has_value).then_some((cursor.viewport_x, cursor.viewport_y));
-            #[allow(unused_mut)]
             let mut full = full || dirty == GhosttyRenderStateDirty_GHOSTTY_RENDER_STATE_DIRTY_FULL;
-            #[cfg(feature = "bench")]
             if let Some(g) = self.gpu.as_mut() {
                 let (mut cols, mut rows) = (0u16, 0u16);
                 rs.get(GhosttyRenderStateData_GHOSTTY_RENDER_STATE_DATA_COLS, &mut cols);
@@ -470,7 +498,6 @@ impl Renderer {
             self.on_screen.truncate(rows);
             add!(self.cells, t_cells);
 
-            #[cfg(feature = "bench")]
             if self.gpu.is_some() {
                 self.draw_gpu(&mut frame[..rows], fonts, cw, ch, def_fg, def_bg, full);
                 crate::presentlog::frame();
@@ -653,9 +680,8 @@ impl Renderer {
     }
 }
 
-#[cfg(feature = "bench")]
 impl Renderer {
-    // The GPU path: upload the rows that changed, then draw everything.
+    // The GPU path: upload the rows that changed, then draw them.
     #[allow(clippy::too_many_arguments)]
     fn draw_gpu(&mut self, frame: &mut [RowData], fonts: &mut Fonts, cw: i32, ch: i32, def_fg: Rgb, def_bg: Rgb, full: bool) {
         mark!(t_text);
@@ -680,7 +706,10 @@ impl Renderer {
             }
             gpu.write_row(yi as u32, &rd.runs, &cells, fonts);
             self.on_screen[yi] = Some(rd.fp);
-            self.stats.rows += 1;
+            #[cfg(feature = "bench")]
+            {
+                self.stats.rows += 1;
+            }
         }
         self.last_frame = crate::gpu::Frame { cw: cw as u32, ch: ch as u32, def_bg: def_bg.0, def_fg: def_fg.0, width: self.w as u32, height: self.h as u32, ..Default::default() };
         if changed {
