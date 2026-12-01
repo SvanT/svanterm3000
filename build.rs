@@ -24,6 +24,33 @@ fn main() {
     std::fs::copy(&dll, profile_dir.join("ghostty-vt.dll")).expect("copy ghostty-vt.dll");
 
     resources(&root, &out);
+    shaders(&root, &out);
+}
+
+// The GPU renderer's shaders (src/gpu/grid.hlsl), compiled with the Windows
+// SDK's fxc.exe into OUT_DIR as grid_vs.cso and grid_ps.cso. Without fxc.exe
+// the files are left empty and the app compiles the shader when it starts
+// (D3DCompile, a few ms).
+fn shaders(root: &std::path::Path, out: &std::path::Path) {
+    let src = root.join("src").join("gpu").join("grid.hlsl");
+    println!("cargo:rerun-if-changed={}", src.display());
+    let fxc = sdk_tool("fxc.exe");
+    for (entry, target, file) in [("vs", "vs_5_0", "grid_vs.cso"), ("ps", "ps_5_0", "grid_ps.cso")] {
+        let dest = out.join(file);
+        let ok = fxc.as_ref().is_some_and(|fxc| {
+            std::process::Command::new(fxc)
+                .args(["/nologo", "/O3", "/T", target, "/E", entry, "/Fo"])
+                .arg(&dest)
+                .arg(&src)
+                .stdout(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+        });
+        if !ok {
+            println!("cargo:warning=fxc.exe (Windows SDK) not found or failed: the GPU shader is compiled at startup instead");
+            std::fs::write(&dest, []).expect("write empty shader");
+        }
+    }
 }
 
 // The icon (assets/icon.ico, drawn from assets/icon.svg; the old Electron
@@ -85,8 +112,13 @@ fn find_rc() -> Option<PathBuf> {
     if let Ok(rc) = std::env::var("RC") {
         return Some(PathBuf::from(rc));
     }
+    sdk_tool("rc.exe")
+}
+
+// A tool from the newest Windows SDK's x64 bin folder.
+fn sdk_tool(name: &str) -> Option<PathBuf> {
     let bin = PathBuf::from(r"C:\Program Files (x86)\Windows Kits\10\bin");
-    let mut versions: Vec<PathBuf> = std::fs::read_dir(&bin).ok()?.filter_map(|e| e.ok()).map(|e| e.path().join("x64").join("rc.exe")).filter(|p| p.exists()).collect();
+    let mut versions: Vec<PathBuf> = std::fs::read_dir(&bin).ok()?.filter_map(|e| e.ok()).map(|e| e.path().join("x64").join(name)).filter(|p| p.exists()).collect();
     versions.sort();
     versions.pop()
 }

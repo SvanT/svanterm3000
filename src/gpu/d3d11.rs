@@ -72,7 +72,21 @@ pub(super) fn adapter_for(hwnd: HWND) -> Option<IDXGIAdapter> {
     }
 }
 
-pub(super) fn compile(entry: PCSTR, target: PCSTR) -> Result<ID3DBlob> {
+// grid.hlsl compiled at build time (build.rs, fxc.exe); empty when the
+// build had no fxc.exe, and then compiled here at startup.
+const VS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/grid_vs.cso"));
+const PS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/grid_ps.cso"));
+
+/// The vertex and pixel shader bytecode.
+pub(super) fn shaders() -> Result<(std::borrow::Cow<'static, [u8]>, std::borrow::Cow<'static, [u8]>)> {
+    if !VS.is_empty() && !PS.is_empty() {
+        return Ok((VS.into(), PS.into()));
+    }
+    let (vs, ps) = (compile(s!("vs"), s!("vs_5_0"))?, compile(s!("ps"), s!("ps_5_0"))?);
+    Ok((bytes(&vs).to_vec().into(), bytes(&ps).to_vec().into()))
+}
+
+fn compile(entry: PCSTR, target: PCSTR) -> Result<ID3DBlob> {
     unsafe {
         let mut blob = None;
         let mut errors = None;
@@ -161,10 +175,10 @@ impl D3d11 {
             dev.CreateRasterizerState(&rd, Some(&mut raster))?;
             f.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER)?;
             crate::presentlog::watch(&sc.cast()?);
-            let (vsb, psb) = (compile(s!("vs"), s!("vs_5_0"))?, compile(s!("ps"), s!("ps_5_0"))?);
+            let (vsb, psb) = shaders()?;
             let (mut vs, mut ps) = (None, None);
-            dev.CreateVertexShader(bytes(&vsb), None, Some(&mut vs))?;
-            dev.CreatePixelShader(bytes(&psb), None, Some(&mut ps))?;
+            dev.CreateVertexShader(&vsb, None, Some(&mut vs))?;
+            dev.CreatePixelShader(&psb, None, Some(&mut ps))?;
             let cbd = D3D11_BUFFER_DESC { ByteWidth: std::mem::size_of::<Frame>() as u32, Usage: D3D11_USAGE_DEFAULT, BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32, ..Default::default() };
             let mut cb = None;
             dev.CreateBuffer(&cbd, None, Some(&mut cb))?;

@@ -5,7 +5,7 @@
 // and a fence keeps at most one frame in flight. Like D3D11, the swap chain
 // is flip-sequential (a frame draws only the rows that changed in it or the
 // frame before) and waitable with one frame queued (see ready).
-use super::d3d11::{adapter_for, bytes, compile};
+use super::d3d11::{adapter_for, bytes, shaders};
 use super::{ATLAS, Backend, Frame, MAX_LAYERS, MAX_LUTS};
 use std::mem::ManuallyDrop;
 use windows::Win32::Foundation::*;
@@ -210,11 +210,11 @@ impl D3d12 {
             D3D12SerializeRootSignature(&rsd, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None)?;
             let root: ID3D12RootSignature = dev.CreateRootSignature(0, bytes(blob.as_ref().unwrap()))?;
 
-            let (vsb, psb) = (compile(s!("vs"), s!("vs_5_0"))?, compile(s!("ps"), s!("ps_5_0"))?);
+            let (vsb, psb) = shaders()?;
             let mut pd = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
                 pRootSignature: ManuallyDrop::new(Some(root.clone())),
-                VS: D3D12_SHADER_BYTECODE { pShaderBytecode: vsb.GetBufferPointer(), BytecodeLength: vsb.GetBufferSize() },
-                PS: D3D12_SHADER_BYTECODE { pShaderBytecode: psb.GetBufferPointer(), BytecodeLength: psb.GetBufferSize() },
+                VS: D3D12_SHADER_BYTECODE { pShaderBytecode: vsb.as_ptr() as *const _, BytecodeLength: vsb.len() },
+                PS: D3D12_SHADER_BYTECODE { pShaderBytecode: psb.as_ptr() as *const _, BytecodeLength: psb.len() },
                 SampleMask: u32::MAX,
                 RasterizerState: D3D12_RASTERIZER_DESC { FillMode: D3D12_FILL_MODE_SOLID, CullMode: D3D12_CULL_MODE_NONE, DepthClipEnable: true.into(), ..Default::default() },
                 PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
