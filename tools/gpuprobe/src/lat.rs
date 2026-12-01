@@ -13,6 +13,8 @@
 //     prio  IDXGIDevice::SetGPUThreadPriority(7)
 //     tear  ALLOW_TEARING swap chain and Present flag
 //     fs    a borderless window covering the whole monitor
+//     redir keep the window's GDI redirection bitmap (no
+//           WS_EX_NOREDIRECTIONBITMAP), as a window that may fall back to GDI
 //     warmN a second thread keeps the GPU busy with a tiny job every N µs
 //           (0: back to back), to see what an idle GPU costs
 //     idleN N ms without presents before each sample (like a terminal at rest)
@@ -227,7 +229,7 @@ unsafe fn setup(variant: &str, monitor: &str) -> (HWND, Show, IDXGIOutput) {
         RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(proc), hInstance: hinst, lpszClassName: w!("gpuprobe-lat"), ..Default::default() });
         let (whole, work) = monitor_rects(monitor);
         let (r, style) = if has("fs") { (whole, WS_POPUP) } else { (work, WS_OVERLAPPEDWINDOW) };
-        let ex = if base == "gdi" { WINDOW_EX_STYLE(0) } else { WS_EX_NOREDIRECTIONBITMAP };
+        let ex = if base == "gdi" || has("redir") { WINDOW_EX_STYLE(0) } else { WS_EX_NOREDIRECTIONBITMAP };
         let hwnd = CreateWindowExW(ex, w!("gpuprobe-lat"), w!("SVTEST-gpuprobe-lat"), style, r.left, r.top, r.right - r.left, r.bottom - r.top, None, None, hinst, None).unwrap();
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         pump();
@@ -570,6 +572,90 @@ pub fn promote(monitor: &str, phases: &str) {
             }
         }
         let _ = output;
+        let _ = DestroyWindow(hwnd);
+    }
+}
+
+// gpuprobe handoff <monitor>: can one window switch between GDI and a swap
+// chain (GDI first frames while the GPU starts; back to GDI if the device
+// is lost)? The window keeps its redirection bitmap. Each step paints a
+// gray and reads the screen back after the next composition.
+pub fn handoff(monitor: &str) {
+    unsafe {
+        let (hwnd, show, _output) = setup("d3d11-seq-redir", monitor);
+        drop(show); // setup made a swap chain: start over without one
+        let _ = DestroyWindow(hwnd);
+        let (whole, work) = monitor_rects(monitor);
+        let _ = whole;
+        let hinst: HINSTANCE = GetModuleHandleW(None).unwrap().into();
+        let r = work;
+        let hwnd = CreateWindowExW(WINDOW_EX_STYLE(0), w!("gpuprobe-lat"), w!("SVTEST-gpuprobe-handoff"), WS_OVERLAPPEDWINDOW, r.left, r.top, r.right - r.left, r.bottom - r.top, None, None, hinst, None).unwrap();
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        // Past the window's show animation.
+        for _ in 0..50 {
+            pump();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let grab = Grab::new(hwnd);
+        let settle = || {
+            for _ in 0..6 {
+                let _ = DwmFlush();
+                pump();
+            }
+        };
+        let gdi = Show::Gdi(hwnd);
+        let step = |name: &str, want: u32| {
+            settle();
+            let got = grab.gray();
+            println!("  {name:<52} screen shows 0x{got:02X} (expected 0x{want:02X}) {}", if got == want { "ok" } else { "DIFFERENT" });
+        };
+        gdi.draw(0x20);
+        step("1. GDI paints", 0x20);
+        let mut rc = RECT::default();
+        let _ = GetClientRect(hwnd, &mut rc);
+        let (adapter, _) = output_for(monitor);
+        let (mut dev, mut ctx) = (None, None);
+        D3D11CreateDevice(&adapter, D3D_DRIVER_TYPE_UNKNOWN, HMODULE::default(), D3D11_CREATE_DEVICE_FLAG(0), None, D3D11_SDK_VERSION, Some(&mut dev), None, Some(&mut ctx)).unwrap();
+        let (dev, ctx): (ID3D11Device, ID3D11DeviceContext) = (dev.unwrap(), ctx.unwrap());
+        let mut desc = swap_desc(rc.right as u32, rc.bottom as u32);
+        desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+        let f: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
+        let sc = f.CreateSwapChainForHwnd(&dev, hwnd, &desc, None, None).unwrap();
+        let bb: ID3D11Texture2D = sc.GetBuffer(0).unwrap();
+        let mut rtv = None;
+        dev.CreateRenderTargetView(&bb, None, Some(&mut rtv)).unwrap();
+        let rtv = rtv.unwrap();
+        let c = 0x40 as f32 / 255.0;
+        ctx.ClearRenderTargetView(&rtv, &[c, c, c, 1.0]);
+        let _ = sc.Present(0, DXGI_PRESENT(0));
+        step("2. swap chain created and presented", 0x40);
+        gdi.draw(0x60);
+        step("3. GDI paints while the swap chain exists", 0x40);
+        drop(rtv);
+        drop(bb);
+        ctx.ClearState();
+        ctx.Flush();
+        drop(sc);
+        drop(ctx);
+        drop(dev);
+        drop(f);
+        step("4. swap chain and device released (no GDI paint yet)", 0x60);
+        gdi.draw(0x80);
+        step("5. GDI paints after the release", 0x80);
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        gdi.draw(0x90);
+        step("6. ... again, 0.5 s later", 0x90);
+        use windows::Win32::Graphics::Gdi::{RDW_ERASE, RDW_FRAME, RDW_INVALIDATE, RDW_UPDATENOW, RedrawWindow};
+        let _ = RedrawWindow(hwnd, None, None, RDW_INVALIDATE | RDW_FRAME | RDW_ERASE | RDW_UPDATENOW);
+        gdi.draw(0xA0);
+        step("7. ... after RedrawWindow (frame, erase)", 0xA0);
+        let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+        gdi.draw(0xB0);
+        step("8. ... after SetWindowPos(FRAMECHANGED)", 0xB0);
+        let _ = SetWindowPos(hwnd, None, r.left, r.top, r.right - r.left - 2, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
+        let _ = SetWindowPos(hwnd, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
+        gdi.draw(0xC0);
+        step("9. ... after a resize and back", 0xC0);
         let _ = DestroyWindow(hwnd);
     }
 }

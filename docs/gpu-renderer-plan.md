@@ -60,17 +60,31 @@ separate commits.
 
 ### 1. Gaps to measure first
 
-- **The 60 Hz 4K screen** (DISPLAY2). Does a maximized window get an overlay
-  there too (overlay planes are limited per GPU), and what does keypress to
-  screen look like? A frame saved is worth 16.7 ms there. Takes the screen
-  for a few minutes.
+- ~~**The 60 Hz 4K screen**~~ (DISPLAY2), measured 2026-12-01: the swap
+  chain is shown directly there too (DXGI statistics for every frame,
+  drawn -> screen ~10 ms, about half a 60 Hz frame), but typing is no
+  faster than GDI: keypress -> screen mean GDI 15.7-17.3 ms (estimated),
+  D3D12 16.1-16.7, D3D11 15.1-16.5, 20-26 of 30 echoes direct. DWM composes
+  at the 240 Hz panel's rhythm even for the 60 Hz screen, so composing
+  costs GDI at most ~4 ms there, not a 60 Hz frame, and that's within the
+  noise. On a 60 Hz screen the GPU renderer brings tear-free frames and
+  less CPU, not latency. (With the panel off or at 60 Hz, DWM would run at
+  60 Hz and composing would cost a whole 16.7 ms frame: untested.)
 - **Hybrid GPU mode** (not Ultimate): the panel is then driven by the AMD
-  860M. Overlays, frame times and promotion there. The user switches modes.
-- **A window with a redirection bitmap.** Today GPU windows are created
-  without one (`WS_EX_NOREDIRECTIONBITMAP`), so GDI can't draw into them;
-  with one, a window can fall back to GDI without being recreated. Does the
-  overlay path still work, and what does it cost in memory?
-- **Remote Desktop.** Detect it (`SM_REMOTESESSION`) and use GDI.
+  860M. Overlays, frame times and promotion there. The user switches modes;
+  deferred (2026-12-01). Until measured, the renderer just uses the GPU
+  that drives the window's monitor (`adapter_for`).
+- ~~**A window with a redirection bitmap.**~~ Measured 2026-12-01
+  (`gpuprobe lat ...-redir`, `gpuprobe handoff`): keeping the bitmap
+  doesn't cost the direct path (240 of 240 frames direct, drawn to screen
+  2.84-2.96 ms either way), and GDI can draw a window's first frames before
+  a swap chain takes over. The reverse doesn't work: once a window has
+  shown a swap chain, GDI never shows on it again, even with the swap chain
+  and device released, a forced repaint, a frame change or a resize. So
+  GDI is a startup choice only; a lost device is handled inside the GPU
+  path (step 3).
+- **Remote Desktop.** Not testable from this machine: detect it
+  (`SM_REMOTESESSION`) at startup and use GDI.
 
 ### 2. Make the renderer a runtime choice
 
@@ -81,8 +95,9 @@ separate commits.
   (D3D11) to ~230 ms (D3D12); do it on a thread started at process start
   while the UI thread makes the window and warms the glyph cache (today the
   warm-up finishes only after the first output on the GPU paths: one
-  6-14 ms first-glyphs stall per session). Create the swap chain on the UI
-  thread once the device is ready.
+  6-14 ms first-glyphs stall per session). Until it's ready, GDI draws
+  (the window keeps its redirection bitmap for that); then the swap chain,
+  created on the UI thread, takes over for good.
 - **Compile the shader at build time** (`build.rs`), not with D3DCompile at
   startup.
 - **One device for all windows** (each window keeps its own swap chain and
@@ -91,7 +106,10 @@ separate commits.
 ### 3. Robustness
 
 - **Device lost** (driver update, TDR, GPU switch): `Present` returns
-  `DXGI_ERROR_DEVICE_REMOVED`; recreate the device, or fall back to GDI.
+  `DXGI_ERROR_DEVICE_REMOVED`; recreate the device on the same window, and
+  if no GPU device can be made, use D3D11's software rasterizer (WARP)
+  through the same swap chain: GDI can't draw on a window that has had a
+  swap chain.
 - **Window moves to a monitor on another GPU** (hybrid mode): recreate on
   the new adapter (`adapter_for`), or accept the cross-adapter copy.
 - **Atlas full:** today a glyph that doesn't fit is drawn without its

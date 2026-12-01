@@ -515,6 +515,10 @@ fn main() {
         nvprofile::run(&args[1..]);
         return;
     }
+    if api == "handoff" {
+        lat::handoff(which);
+        return;
+    }
     if api == "promote" {
         // gpuprobe promote <monitor> <phases>: see lat.rs.
         lat::promote(which, monitor.unwrap_or("10:300"));
