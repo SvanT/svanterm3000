@@ -23,9 +23,10 @@ struct Profile {
 
 static P: Mutex<Profile> = Mutex::new(Profile { target: None, stacks: Vec::new() });
 
-/// Profile the calling thread (if SVPROFILE is set).
-pub fn register_current_thread() {
-    if std::env::var_os("SVPROFILE").is_none() {
+/// Profile the calling thread, named `name` (if SVPROFILE is set, and
+/// SVPROFILETHREAD names it: "ssh" when unset, or "ui").
+pub fn register_current_thread(name: &str) {
+    if std::env::var_os("SVPROFILE").is_none() || std::env::var("SVPROFILETHREAD").as_deref().unwrap_or("ssh") != name {
         return;
     }
     let Ok(h) = (unsafe { OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, false, GetCurrentThreadId()) }) else { return };

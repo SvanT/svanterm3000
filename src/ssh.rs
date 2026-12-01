@@ -246,7 +246,7 @@ pub fn spawn(target: Target, exec: Option<String>, forwards: Forwards) -> Ssh {
         .name("ssh".into())
         .spawn(move || {
             #[cfg(feature = "bench")]
-            crate::sampler::register_current_thread();
+            crate::sampler::register_current_thread("ssh");
             let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
             rt.block_on(async move {
                 let conn = Arc::new(Connection { target, forwards: forwards.clone(), current: Mutex::new(None), connecting: tokio::sync::Mutex::new(()) });

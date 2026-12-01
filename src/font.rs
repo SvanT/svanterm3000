@@ -161,6 +161,9 @@ pub struct Fonts {
     clusters: HashMap<(Box<[u32]>, bool, u8), Option<Box<Glyph>>>,
     collection: IDWriteFontCollection,
     family_name: &'static str,
+    /// Bench: glyphs made on first use (cache misses), and the time spent.
+    #[cfg(feature = "bench")]
+    pub misses: (u32, std::time::Duration),
     shaper: Option<crate::shape::Shaper>,
 }
 
@@ -256,6 +259,8 @@ impl Fonts {
                 baseline,
                 cache: HashMap::default(),
                 clusters: HashMap::new(),
+                #[cfg(feature = "bench")]
+                misses: (0, std::time::Duration::ZERO),
                 collection: coll,
                 family_name,
                 shaper: None,
@@ -288,6 +293,8 @@ impl Fonts {
         }
         let key = cp as u64 | (bold as u64) << 32 | (emoji as u64) << 33 | (span as u64) << 40;
         if !self.cache.contains_key(&key) {
+            #[cfg(feature = "bench")]
+            let t = std::time::Instant::now();
             let mut g = unsafe { self.rasterize(cp, bold, emoji, 1.0).ok().flatten() };
             if emoji {
                 if let Some(width) = g.as_ref().map(|g| g.width()) {
@@ -298,6 +305,11 @@ impl Fonts {
                 }
             }
             self.cache.insert(key, g.map(Box::new));
+            #[cfg(feature = "bench")]
+            {
+                self.misses.0 += 1;
+                self.misses.1 += t.elapsed();
+            }
         }
         self.cache.get(&key).unwrap().as_deref()
     }
@@ -313,6 +325,8 @@ impl Fonts {
     pub fn cluster(&mut self, cps: &[u32], bold: bool, emoji: bool, span: u8) -> Option<&Glyph> {
         let key = (Box::<[u32]>::from(cps), bold, span);
         if !self.clusters.contains_key(&key) {
+            #[cfg(feature = "bench")]
+            let t = std::time::Instant::now();
             let mut g = unsafe { self.shaped(cps, bold, 1.0).ok().flatten() };
             // An emoji wider than its cells is shrunk to fit, as single
             // emoji are; text overflows, as in xterm.js.
@@ -323,6 +337,11 @@ impl Fonts {
                 }
             }
             self.clusters.insert(key.clone(), g.map(Box::new));
+            #[cfg(feature = "bench")]
+            {
+                self.misses.0 += 1;
+                self.misses.1 += t.elapsed();
+            }
         }
         self.clusters.get(&key).unwrap().as_deref()
     }

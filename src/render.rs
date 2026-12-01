@@ -13,8 +13,7 @@ use crate::ghostty::{RenderState, Terminal};
 use std::collections::HashMap;
 use std::ffi::c_void;
 use windows::Win32::Foundation::*;
-use windows::Win32::Graphics::Gdi::*;
-use windows::Win32::UI::WindowsAndMessaging::ScrollDC;
+use crate::present::{Lines, Target};
 
 pub struct Renderer {
     pub w: i32,
@@ -38,6 +37,13 @@ pub struct Renderer {
     pool: Pool,
     // The lines drawn in a frame, from the first to the last (see draw).
     band: Vec<u32>,
+    // Where finished lines go: the window (GDI) or a swap chain.
+    target: Target,
+    // Bench builds, SVPRESENT=d3d11: the GPU draws the cells instead.
+    #[cfg(feature = "bench")]
+    gpu: Option<crate::gpu::Grid>,
+    #[cfg(feature = "bench")]
+    last_frame: crate::gpu::Frame,
     #[cfg(feature = "bench")]
     pub stats: Stats,
 }
@@ -117,7 +123,11 @@ fn rgb(c: GhosttyColorRgb) -> Rgb {
 }
 
 impl Renderer {
-    pub fn new(_hwnd: HWND) -> Renderer {
+    pub fn new(hwnd: HWND) -> Renderer {
+        #[cfg(feature = "bench")]
+        if !hwnd.0.is_null() {
+            crate::presentlog::start(hwnd);
+        }
         {
             Renderer {
                 w: 0,
@@ -135,6 +145,17 @@ impl Renderer {
                 // caller included.
                 pool: Pool::new((std::thread::available_parallelism().map_or(2, |n| n.get()) / 2).clamp(1, 8) - 1),
                 band: Vec::new(),
+                target: Target::new(hwnd),
+                #[cfg(feature = "bench")]
+                gpu: crate::gpu::backend_name().filter(|_| !hwnd.0.is_null()).and_then(|name| match crate::gpu::Grid::new(hwnd, &name) {
+                    Ok(g) => Some(g),
+                    Err(e) => {
+                        eprintln!("GPU renderer unavailable, drawing on the CPU: {e}");
+                        None
+                    }
+                }),
+                #[cfg(feature = "bench")]
+                last_frame: Default::default(),
                 #[cfg(feature = "bench")]
                 stats: Stats::default(),
             }
@@ -145,6 +166,10 @@ impl Renderer {
     /// screen are stale.
     pub fn fonts_changed(&mut self) {
         self.luts.clear();
+        #[cfg(feature = "bench")]
+        if let Some(g) = self.gpu.as_mut() {
+            g.fonts_changed();
+        }
         self.on_screen.clear();
     }
 
@@ -165,7 +190,94 @@ impl Renderer {
         }
         self.w = w;
         self.h = h;
+        self.target.resize(w, h);
+        #[cfg(feature = "bench")]
+        if let Some(g) = self.gpu.as_mut() {
+            g.resize(w, h);
+        }
         self.on_screen.clear();
+    }
+
+    /// Bench: a CPU renderer that draws into memory (read() returns it), to
+    /// check other renderers against.
+    #[cfg(feature = "bench")]
+    pub fn in_memory() -> Renderer {
+        let mut r = Renderer::new(HWND::default());
+        r.target = Target::Memory(Vec::new(), 0);
+        r.gpu = None;
+        r
+    }
+
+    /// Bench: wait until the frame is fully drawn (a swap chain finishes
+    /// on the GPU after draw returns).
+    #[cfg(feature = "bench")]
+    pub fn sync(&mut self) {
+        self.target.sync();
+        if let Some(g) = self.gpu.as_mut() {
+            g.sync();
+        }
+    }
+
+    /// Bench: the frame as shown, when the window's surface doesn't hold it.
+    #[cfg(feature = "bench")]
+    /// Bench: keep a copy of each frame the GPU presents.
+    #[cfg(feature = "bench")]
+    /// Whether a frame can be shown now without waiting for a free buffer
+    /// (GPU renderer; GDI always can).
+    pub fn ready(&mut self) -> bool {
+        self.gpu.as_mut().is_none_or(|g| g.ready())
+    }
+
+    #[cfg(feature = "bench")]
+    /// GPU renderer: wake the GPU (on a keypress, before its echo arrives).
+    pub fn kick(&mut self) {
+        if let Some(g) = self.gpu.as_mut() {
+            g.kick();
+        }
+    }
+
+    #[cfg(feature = "bench")]
+    /// GPU renderer: whether the last frame went straight to the screen
+    /// (see gpu::Backend::direct); None on the CPU renderer or when unknown.
+    pub fn direct(&mut self, frame: std::time::Duration) -> Option<bool> {
+        self.gpu.as_mut()?.direct(frame.as_secs_f64() * 1000.0)
+    }
+
+    #[cfg(feature = "bench")]
+    /// GPU renderer: present the current frame again. Windows shows a swap
+    /// chain straight on the screen (a hardware overlay, a frame sooner than
+    /// composing it) only while it presents at least every ~80 ms; after 5 s
+    /// or more without presents it wants ~100 in a row first (measured with
+    /// gpuprobe promote). See KEEP_TIMER and PROMOTE_PRESENTS in main.rs.
+    pub fn keep_alive(&mut self) -> bool {
+        match self.gpu.as_mut() {
+            Some(g) => {
+                g.keep_alive(self.last_frame);
+                true
+            }
+            None => false,
+        }
+    }
+
+    #[cfg(feature = "bench")]
+    pub fn capture(&mut self, on: bool) {
+        if let Some(g) = self.gpu.as_mut() {
+            g.capture(on);
+        }
+    }
+
+    /// Bench: the frame as presented (when captured), else as read().
+    #[cfg(feature = "bench")]
+    pub fn read_presented(&mut self) -> Option<Vec<u32>> {
+        self.gpu.as_mut().and_then(|g| g.presented()).or_else(|| self.read())
+    }
+
+    #[cfg(feature = "bench")]
+    pub fn read(&mut self) -> Option<Vec<u32>> {
+        match self.gpu.as_mut() {
+            Some(g) => Some(g.read(self.last_frame)),
+            None => self.target.read(),
+        }
     }
 
     /// Draw what changed since the last frame and show it. `full` forces a
@@ -176,7 +288,7 @@ impl Renderer {
     /// from everything that decides its pixels. A row whose fingerprint is
     /// already on screen at the same place is left alone; a scrolled block
     /// is moved on the window; only the rest are drawn.
-    pub fn draw(&mut self, hwnd: HWND, term: &Terminal, rs: &mut RenderState, fonts: &mut Fonts, full: bool) {
+    pub fn draw(&mut self, term: &Terminal, rs: &mut RenderState, fonts: &mut Fonts, full: bool) {
         if self.w <= 0 || self.h <= 0 {
             return;
         }
@@ -194,7 +306,15 @@ impl Renderer {
             cursor.size = std::mem::size_of::<GhosttyRenderStateCursor>();
             rs.get(GhosttyRenderStateData_GHOSTTY_RENDER_STATE_DATA_CURSOR, &mut cursor);
             let cur = (cursor.visible && cursor.viewport_has_value).then_some((cursor.viewport_x, cursor.viewport_y));
-            let full = full || dirty == GhosttyRenderStateDirty_GHOSTTY_RENDER_STATE_DIRTY_FULL;
+            #[allow(unused_mut)]
+            let mut full = full || dirty == GhosttyRenderStateDirty_GHOSTTY_RENDER_STATE_DIRTY_FULL;
+            #[cfg(feature = "bench")]
+            if let Some(g) = self.gpu.as_mut() {
+                let (mut cols, mut rows) = (0u16, 0u16);
+                rs.get(GhosttyRenderStateData_GHOSTTY_RENDER_STATE_DATA_COLS, &mut cols);
+                rs.get(GhosttyRenderStateData_GHOSTTY_RENDER_STATE_DATA_ROWS, &mut rows);
+                full |= g.set_size(cols as u32, rows as u32); // a new size loses the cells
+            }
             if !full && dirty == GhosttyRenderStateDirty_GHOSTTY_RENDER_STATE_DIRTY_FALSE && cur == self.prev_cursor && self.hover == self.prev_hover {
                 return;
             }
@@ -350,6 +470,17 @@ impl Renderer {
             self.on_screen.truncate(rows);
             add!(self.cells, t_cells);
 
+            #[cfg(feature = "bench")]
+            if self.gpu.is_some() {
+                self.draw_gpu(&mut frame[..rows], fonts, cw, ch, def_fg, def_bg, full);
+                crate::presentlog::frame();
+                ghostty_render_state_clean(rs.raw);
+                self.prev_cursor = cur;
+                self.prev_hover = self.hover;
+                self.frame = frame;
+                return;
+            }
+
             // 2. Rows whose pixels are on screen at another row. The longest
             // block moved by one distance (a scroll) is moved by scrolling
             // the window's surface (~0.2 ms against ~3-4 ms to copy a 4K
@@ -399,11 +530,7 @@ impl Renderer {
                 if let Some((start, end, delta)) = block {
                     // Window rows [start + delta, end + delta) move to [start, end).
                     let (top, bottom) = (start.min(start + delta), end.max(end + delta));
-                    let r = RECT { left: 0, top: top * ch, right: self.w, bottom: bottom * ch };
-                    let dc = GetDC(hwnd);
-                    let _ = ScrollDC(dc, 0, -delta * ch, Some(&r), Some(&r), None, None);
-                    ReleaseDC(hwnd, dc);
-                    let _ = GdiFlush();
+                    self.target.scroll(self.w, top * ch, bottom * ch, -delta * ch);
                     // The scroll moved what was on screen: rows uncovered by
                     // it still show their old pixels, the moved rows theirs.
                     let before = self.on_screen.clone();
@@ -508,13 +635,12 @@ impl Renderer {
                 } else {
                     draw_jobs(0..jobs);
                 }
-                let dc = GetDC(hwnd);
-                for &(top, bottom, _) in &runs {
-                    canvas(top, bottom).to_window(dc);
-                }
-                ReleaseDC(hwnd, dc);
-                let _ = GdiFlush();
+                let lines: Vec<Lines> = runs.iter().map(|&(top, bottom, _)| Lines { top, h: bottom - top, bits: canvas(top, bottom).bits }).collect();
+                self.target.copy(w, &lines);
             }
+            self.target.finish();
+            #[cfg(feature = "bench")]
+            crate::presentlog::frame();
             for &yi in &todo {
                 self.on_screen[yi] = Some(frame[yi].fp);
             }
@@ -524,6 +650,43 @@ impl Renderer {
             self.frame = frame;
             add!(self.text, t_text);
         }
+    }
+}
+
+#[cfg(feature = "bench")]
+impl Renderer {
+    // The GPU path: upload the rows that changed, then draw everything.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_gpu(&mut self, frame: &mut [RowData], fonts: &mut Fonts, cw: i32, ch: i32, def_fg: Rgb, def_bg: Rgb, full: bool) {
+        mark!(t_text);
+        let gpu = self.gpu.as_mut().unwrap();
+        let mut cells: Vec<crate::gpu::CellIn> = Vec::new();
+        let mut changed = full;
+        for (yi, rd) in frame.iter_mut().enumerate() {
+            if rd.action != Action::Render {
+                continue;
+            }
+            changed = true;
+            cells.clear();
+            let py = yi as i32 * ch;
+            for d in rd.cells.iter() {
+                let variant = (d.px & 1 | (py & 1) << 1) as u8;
+                let g = match &d.cluster {
+                    Some(c) => fonts.cluster(c, d.bold, d.emoji, d.span as u8),
+                    None => d.cp.and_then(|cp| fonts.glyph(cp, d.bold, d.emoji, d.span as u8, variant)),
+                };
+                let flags = d.underline as u32 | (d.strike as u32) << 1 | (d.hollow_cursor as u32) << 2 | ((d.span == 2) as u32) << 3;
+                cells.push(crate::gpu::CellIn { col: (d.px / cw) as u32, glyph: g.map_or(std::ptr::null(), |g| g as *const Glyph), fg: d.fg.0, flags });
+            }
+            gpu.write_row(yi as u32, &rd.runs, &cells, fonts);
+            self.on_screen[yi] = Some(rd.fp);
+            self.stats.rows += 1;
+        }
+        self.last_frame = crate::gpu::Frame { cw: cw as u32, ch: ch as u32, def_bg: def_bg.0, def_fg: def_fg.0, width: self.w as u32, height: self.h as u32, ..Default::default() };
+        if changed {
+            gpu.draw(self.last_frame, full);
+        }
+        add!(self.text, t_text);
     }
 }
 
@@ -739,21 +902,6 @@ fn draw_row(ctx: &RowCtx, c: Canvas, rd: &RowData) {
             c.fill(px, py + ch - 1, cw, 1, ctx.def_fg);
             c.fill(px, py, 1, ch, ctx.def_fg);
             c.fill(px + cw - 1, py, 1, ch, ctx.def_fg);
-        }
-    }
-}
-
-impl Canvas {
-    // Copy the band to the window.
-    unsafe fn to_window(&self, dc: HDC) {
-        let h = self.h;
-        let bmi = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER { biSize: 40, biWidth: self.w, biHeight: -h, biPlanes: 1, biBitCount: 32, ..Default::default() },
-            ..Default::default()
-        };
-        unsafe {
-            let bits = self.bits as *const c_void;
-            SetDIBitsToDevice(dc, 0, self.top, self.w as u32, h as u32, 0, 0, 0, h as u32, bits, &bmi, DIB_RGB_COLORS);
         }
     }
 }

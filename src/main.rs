@@ -13,10 +13,15 @@ mod bench;
 mod boxdraw;
 mod clipboard;
 mod font;
+#[cfg(feature = "bench")]
+mod gpu;
+#[cfg(feature = "bench")]
+mod presentlog;
 mod ghostty;
 mod known_hosts;
 mod links;
 mod pool;
+mod present;
 mod render;
 mod shape;
 mod ssh;
@@ -63,6 +68,19 @@ const PREWARM_EVERY_MS: u32 = 10;
 const PREWARM_BATCH: u32 = 48;
 const PREWARM_ORDER: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 !\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~";
 const PREWARM_GLYPHS: u32 = PREWARM_ORDER.len() as u32 * 2;
+// Bench GPU renderer: while typing, present at least this often so Windows
+// keeps the window on a hardware overlay (Renderer::keep_alive).
+#[cfg(feature = "bench")]
+const KEEP_TIMER: usize = 3;
+#[cfg(feature = "bench")]
+const KEEP_EVERY_MS: u32 = 40;
+#[cfg(feature = "bench")]
+const KEEP_FOR: std::time::Duration = std::time::Duration::from_secs(3);
+// When the window isn't on an overlay, Windows puts it (back) there after
+// ~100 presents in a row (measured: gpuprobe promote): so present at the
+// refresh rate, up to this many times, until it is (~0.4 s at 240 Hz).
+#[cfg(feature = "bench")]
+const PROMOTE_PRESENTS: u32 = 150;
 const TRIM_AFTER_MS: u32 = 1000;
 
 // trace!(f(..)) calls trace::f(..) in bench builds (echo timing, trace.rs)
@@ -132,6 +150,12 @@ struct App {
     frame: std::time::Duration,
     monitor: isize,
     last_input: Instant,
+    // Bench GPU renderer: the last present (drawn or kept alive), and how
+    // many refresh-rate presents are left to get onto an overlay.
+    #[cfg(feature = "bench")]
+    last_present: Instant,
+    #[cfg(feature = "bench")]
+    promote: u32,
     // The next glyph to make ahead of use (see PREWARM_TIMER).
     prewarm: u32,
     // Where the cursor was at the last key press, until its echo is drawn.
@@ -180,12 +204,41 @@ impl App {
     }
 
     fn draw(&mut self, full: bool) {
+        // GPU renderer: no buffer free yet (the last frame waits for its
+        // vblank): try again shortly rather than block in Present, so input
+        // and output keep being handled. Shown at the same vblank either way.
+        #[cfg(feature = "bench")]
+        if !full && !self.renderer.ready() {
+            self.draw_due = true;
+            pacer_schedule(Instant::now() + std::time::Duration::from_micros(500));
+            return;
+        }
+        #[cfg(feature = "bench")]
+        crate::presentlog::mark("app-draw");
         self.last_draw = Instant::now();
+        #[cfg(feature = "bench")]
+        {
+            self.last_present = self.last_draw;
+        }
         self.draw_due = false;
         trace!(drawn());
         #[cfg(feature = "bench")]
         let t0 = Instant::now();
-        self.renderer.draw(self.hwnd, &self.term, &mut self.rs, &mut self.fonts, full);
+        #[cfg(feature = "bench")]
+        let (s0, m0) = (self.renderer.stats, self.fonts.misses);
+        self.renderer.draw(&self.term, &mut self.rs, &mut self.fonts, full);
+        // SVPRESENTLOG: a draw over 2.5 ms logs its stages (µs) and the
+        // glyphs it had to make (see tools: slow draws).
+        #[cfg(feature = "bench")]
+        if t0.elapsed().as_micros() > 2500 {
+            let (s, m) = (self.renderer.stats, self.fonts.misses);
+            let us = |a: std::time::Duration, b: std::time::Duration| (a - b).as_micros();
+            crate::presentlog::line(format_args!(
+                "SLOW {} update {} cells {} moves {} text {} blit {} rows {} moved {} new-glyphs {} new-glyph-us {} full {}",
+                t0.elapsed().as_micros(), us(s.update, s0.update), us(s.cells, s0.cells), us(s.moves, s0.moves), us(s.text, s0.text), us(s.blit, s0.blit),
+                s.rows - s0.rows, s.moved - s0.moved, m.0 - m0.0, us(m.1, m0.1), full
+            ));
+        }
         trace!(drew(t0.elapsed(), self.renderer.stats));
         // A big frame (a full redraw: 31.5 MB at 4K) leaves a big buffer:
         // give it back after a second without one, restarting the timer.
@@ -214,6 +267,8 @@ impl App {
             if echo {
                 self.echo_from = None;
                 trace!(count(trace::ECHO));
+                #[cfg(feature = "bench")]
+                crate::presentlog::mark("echo");
             }
             trace!(count(trace::DRAW_NOW));
             self.draw(false); // also does any draw already scheduled
@@ -221,6 +276,46 @@ impl App {
             trace!(count(trace::DRAW_LATER));
             self.draw_due = true;
             pacer_schedule(next);
+        }
+    }
+
+    // A key was pressed and its echo isn't drawn yet.
+    #[cfg(feature = "bench")]
+    fn echo_pending(&self) -> bool {
+        self.echo_from.is_some() && self.last_input.elapsed() < ECHO_WINDOW
+    }
+
+    // Bench GPU renderer: present at the refresh rate until the window is on
+    // an overlay (see PROMOTE_PRESENTS).
+    #[cfg(feature = "bench")]
+    fn start_promote(&mut self) {
+        if self.promote == 0 {
+            self.promote = PROMOTE_PRESENTS;
+            pacer_schedule(Instant::now());
+        }
+    }
+
+    #[cfg(feature = "bench")]
+    fn promote_step(&mut self) {
+        if self.promote == 0 {
+            return;
+        }
+        if self.renderer.direct(self.frame) == Some(true) {
+            self.promote = 0;
+            return;
+        }
+        // Never just before an echo: it would queue behind this present
+        // and show a frame later.
+        if self.last_present.elapsed() >= self.frame.mul_f64(0.9) && !self.echo_pending() {
+            if !self.renderer.keep_alive() {
+                self.promote = 0;
+                return;
+            }
+            self.last_present = Instant::now();
+            self.promote -= 1;
+        }
+        if self.promote > 0 {
+            pacer_schedule((self.last_present + self.frame).max(Instant::now() + std::time::Duration::from_millis(1)));
         }
     }
 
@@ -249,10 +344,14 @@ impl App {
             self.draw(true);
             self.prewarm = 0;
             unsafe { SetTimer(self.hwnd, PREWARM_TIMER, PREWARM_FIRST_MS, None) };
+            #[cfg(feature = "bench")]
+            crate::presentlog::mark("fonts-rebuilt");
         }
     }
 
     fn on_output(&mut self) {
+        #[cfg(feature = "bench")]
+        crate::presentlog::mark("output");
         // Output arriving from here on posts a new wake-up.
         self.wake_pending.store(false, Ordering::Release);
         let mut any = false;
@@ -286,6 +385,8 @@ impl App {
         if any {
             trace!(count(if self.held.get() { trace::BATCH_HELD } else { trace::BATCH_FREE }));
         }
+        #[cfg(feature = "bench")]
+        crate::presentlog::mark("parsed");
         if any && !self.held.get() {
             self.request_draw();
             self.settled = self.term.cursor();
@@ -596,6 +697,19 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             with_app(&mut |app| {
                 app.last_input = Instant::now();
                 app.echo_from = Some(app.settled);
+                #[cfg(feature = "bench")]
+                if std::env::var_os("SVKEEPALIVE").is_none_or(|v| v != "0") {
+                    SetTimer(hwnd, KEEP_TIMER, KEEP_EVERY_MS, None);
+                    // Quiet for a while: Windows will want its ~100 presents.
+                    if app.last_present.elapsed() > std::time::Duration::from_secs(2) && std::env::var_os("SVPROMOTE").is_none_or(|v| v != "0") {
+                        app.start_promote();
+                    }
+                }
+                // Wake the GPU for the echo (SVKICK=0: don't).
+                #[cfg(feature = "bench")]
+                if matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN) && std::env::var_os("SVKICK").is_none_or(|v| v != "0") {
+                    app.renderer.kick();
+                }
             });
         }
         match msg {
@@ -614,6 +728,10 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 DefWindowProcW(hwnd, msg, wp, lp)
             }
             WM_APP_OUTPUT => {
+                #[cfg(feature = "bench")]
+                if std::env::var_os("SVKEEPALIVE").is_some_and(|v| v == "always") {
+                    SetTimer(hwnd, KEEP_TIMER, KEEP_EVERY_MS, None);
+                }
                 with_app(&mut |app| app.on_output());
                 LRESULT(0)
             }
@@ -716,6 +834,28 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 });
                 LRESULT(0)
             }
+            #[cfg(feature = "bench")]
+            WM_TIMER if wp.0 == KEEP_TIMER => {
+                // SVKEEPALIVE=always: without input too (tests without typing).
+                let always = std::env::var_os("SVKEEPALIVE").is_some_and(|v| v == "always");
+                with_app(&mut |app| {
+                    if app.last_input.elapsed() > KEEP_FOR && !always {
+                        let _ = KillTimer(hwnd, KEEP_TIMER);
+                    } else if app.promote > 0 || app.echo_pending() {
+                        // Presenting at the refresh rate already, or an echo
+                        // is on its way (it would queue behind a keep-alive).
+                    } else if app.last_present.elapsed().as_millis() as u32 >= KEEP_EVERY_MS / 2 {
+                        if app.renderer.direct(app.frame) == Some(false) && std::env::var_os("SVPROMOTE").is_none_or(|v| v != "0") {
+                            app.start_promote();
+                        } else if app.renderer.keep_alive() {
+                            app.last_present = Instant::now();
+                        } else {
+                            let _ = KillTimer(hwnd, KEEP_TIMER);
+                        }
+                    }
+                });
+                LRESULT(0)
+            }
             WM_TIMER if wp.0 == PREWARM_TIMER => {
                 with_app(&mut |app| {
                     for _ in 0..PREWARM_BATCH {
@@ -728,6 +868,8 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                         app.fonts.glyph(PREWARM_ORDER[i % n] as u32, i >= n, false, 1, 0);
                     }
                     if app.prewarm >= PREWARM_GLYPHS {
+                        #[cfg(feature = "bench")]
+                        crate::presentlog::mark("prewarm-done");
                         let _ = KillTimer(hwnd, PREWARM_TIMER);
                     } else {
                         SetTimer(hwnd, PREWARM_TIMER, PREWARM_EVERY_MS, None);
@@ -823,6 +965,8 @@ fn pacer_fire() {
                 } else if app.draw_due {
                     app.draw(false);
                 }
+                #[cfg(feature = "bench")]
+                app.promote_step();
             }
         }
     });
@@ -851,6 +995,60 @@ fn fatal(text: &str) -> ! {
     std::process::exit(1);
 }
 
+// A top-level window, shown maximized. In bench builds SVMONITOR=<name>
+// (DISPLAY1, from GetMonitorInfo's device name) opens it filling that
+// monitor's work area instead, without taking focus: tests run on one screen
+// while you work on another.
+pub unsafe fn create_window(class: PCWSTR, title: PCWSTR, hinst: HINSTANCE) -> Result<HWND> {
+    // A swap chain replaces the window's own surface: don't make one.
+    #[cfg(feature = "bench")]
+    let ex = if present::dxgi::mode().is_some() || gpu::backend_name().is_some_and(|n| n != "gl") { WS_EX_NOREDIRECTIONBITMAP } else { WINDOW_EX_STYLE(0) };
+    #[cfg(not(feature = "bench"))]
+    let ex = WINDOW_EX_STYLE(0);
+    unsafe {
+        #[cfg(feature = "bench")]
+        if let Some(mut r) = std::env::var("SVMONITOR").ok().and_then(|m| monitor_work_area(&m)) {
+            // SVSIZE=<w>x<h>: that window size instead, from the monitor's
+            // top right corner leftwards (a 4K window off a smaller screen's
+            // left edge, to time 4K frames on it).
+            if let Some((w, h)) = std::env::var("SVSIZE").ok().and_then(|s| s.split_once('x').and_then(|(w, h)| Some((w.parse::<i32>().ok()?, h.parse::<i32>().ok()?)))) {
+                r = RECT { left: r.right - w, top: r.top, right: r.right, bottom: r.top + h };
+            }
+            let hwnd = CreateWindowExW(ex, class, title, WS_OVERLAPPEDWINDOW, r.left, r.top, r.right - r.left, r.bottom - r.top, None, None, hinst, None)?;
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            return Ok(hwnd);
+        }
+        let hwnd = CreateWindowExW(ex, class, title, WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, 1200, 800, None, None, hinst, None)?;
+        let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+        Ok(hwnd)
+    }
+}
+
+// The work area of the monitor whose device name ends with `name`.
+#[cfg(feature = "bench")]
+fn monitor_work_area(name: &str) -> Option<RECT> {
+    unsafe extern "system" fn each(m: HMONITOR, _: HDC, _: *mut RECT, data: LPARAM) -> BOOL {
+        unsafe {
+            let (name, out) = &mut *(data.0 as *mut (&str, Option<RECT>));
+            let mut info = MONITORINFOEXW::default();
+            info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+            if GetMonitorInfoW(m, &mut info.monitorInfo as *mut MONITORINFO).as_bool() {
+                let dev = String::from_utf16_lossy(&info.szDevice);
+                if dev.trim_end_matches(char::from(0)).ends_with(*name) {
+                    *out = Some(info.monitorInfo.rcWork);
+                    return BOOL(0);
+                }
+            }
+            BOOL(1)
+        }
+    }
+    let mut data: (&str, Option<RECT>) = (name, None);
+    unsafe {
+        let _ = EnumDisplayMonitors(None, None, Some(each), LPARAM(&mut data as *mut _ as isize));
+    }
+    data.1
+}
+
 // A maximized window with its own terminal and shell on the shared connection.
 fn open_window() -> bool {
     let Some((ssh, title, id)) = SHARED.with(|s| {
@@ -863,10 +1061,9 @@ fn open_window() -> bool {
     };
     unsafe {
         let Ok(hinst) = GetModuleHandleW(None) else { return false };
-        let Ok(hwnd) = CreateWindowExW(WINDOW_EX_STYLE(0), w!("svanterm"), &title, WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, 1200, 800, None, None, hinst, None) else {
+        let Ok(hwnd) = create_window(w!("svanterm"), PCWSTR(title.as_ptr()), hinst.into()) else {
             return false;
         };
-        let _ = ShowWindow(hwnd, SW_MAXIMIZE);
         let Ok(fonts) = font::Fonts::new(GetDpiForWindow(hwnd), Some(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST))) else {
             let _ = DestroyWindow(hwnd);
             return false;
@@ -950,6 +1147,10 @@ fn open_window() -> bool {
                     monitor: MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST).0 as isize,
                     last_input: Instant::now(),
                     prewarm: 0,
+                    #[cfg(feature = "bench")]
+                    last_present: Instant::now(),
+                    #[cfg(feature = "bench")]
+                    promote: 0,
                     echo_from: None,
                     settled: (0, 0),
                     started: Instant::now(),
@@ -1049,6 +1250,8 @@ fn main() {
         if !open_window() {
             fatal("could not open a window");
         }
+        #[cfg(feature = "bench")]
+        sampler::register_current_thread("ui");
 
         // Keyboard and mouse first: GetMessage hands out posted messages
         // (output from the ssh thread) before input, so during a flood a

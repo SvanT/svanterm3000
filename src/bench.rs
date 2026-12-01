@@ -142,8 +142,7 @@ pub fn run(out: &str) {
             unsafe { DefWindowProcW(h, m, w, l) }
         }
         RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(proc), hInstance: hinst, lpszClassName: w!("svbench"), ..Default::default() });
-        let hwnd = CreateWindowExW(WINDOW_EX_STYLE(0), w!("svbench"), w!("SVTEST-bench"), WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, 1200, 800, None, None, hinst, None).unwrap();
-        let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+        let hwnd = crate::create_window(w!("svbench"), w!("SVTEST-bench"), hinst).unwrap();
         pump();
         let mut fonts = font::Fonts::new(GetDpiForWindow(hwnd), None).unwrap();
         let mut rc = RECT::default();
@@ -157,6 +156,9 @@ pub fn run(out: &str) {
         let mut rs = ghostty::RenderState::new();
         let mut renderer = render::Renderer::new(hwnd);
         renderer.resize(rc.right, rc.bottom);
+        // The CPU renderer drawing into memory: what every renderer must match.
+        let mut reference = render::Renderer::in_memory();
+        reference.resize(rc.right, rc.bottom);
 
         let (warmup, n) = (30, 300);
         let mut report = format!(
@@ -167,16 +169,34 @@ pub fn run(out: &str) {
         let mut checks = String::new();
         for s in scenarios(cols as usize, rows as usize, warmup + n) {
             term.write(&s.setup);
-            renderer.draw(hwnd, &term, &mut rs, &mut fonts, true);
+            renderer.draw(&term, &mut rs, &mut fonts, true);
             let mut cols_t: [Vec<Duration>; 7] = Default::default();
             let (mut rows_drawn, mut rows_moved) = (0, 0);
             for (i, frame) in s.frames.iter().enumerate() {
+                // Keep what the last frame really presented, for the check.
+                renderer.capture(i + 1 == s.frames.len());
+                // SVBENCHGAP=<ms>: wait between frames, so a swap chain that
+                // flips straight to the screen (overlays, independent flip)
+                // has a free buffer and the time below isn't a vsync wait.
+                // SVBENCHKICK=<ms>: wake the GPU that long before the frame,
+                // as a keypress does before its echo.
+                if let Some(ms) = std::env::var("SVBENCHGAP").ok().and_then(|v| v.parse::<f64>().ok()) {
+                    let kick = std::env::var("SVBENCHKICK").ok().and_then(|v| v.parse::<f64>().ok());
+                    let until = Instant::now() + Duration::from_secs_f64(ms / 1000.0);
+                    if let Some(k) = kick {
+                        let at = until - Duration::from_secs_f64(k.min(ms) / 1000.0);
+                        while Instant::now() < at {}
+                        renderer.kick();
+                    }
+                    while Instant::now() < until {}
+                }
                 let t = Instant::now();
                 term.write(frame);
                 let parse = t.elapsed();
                 renderer.stats = render::Stats::default();
                 let t = Instant::now();
-                renderer.draw(hwnd, &term, &mut rs, &mut fonts, false);
+                renderer.draw(&term, &mut rs, &mut fonts, false);
+                renderer.sync();
                 let total = t.elapsed();
                 pump();
                 if i >= warmup {
@@ -190,11 +210,15 @@ pub fn run(out: &str) {
             }
             // Correctness: the window must show exactly what a full redraw
             // of the final state draws.
-            let window = read_window(hwnd, rc.right, rc.bottom);
-            renderer.draw(hwnd, &term, &mut rs, &mut fonts, true);
-            let fresh = read_window(hwnd, rc.right, rc.bottom);
+            let window = renderer.read_presented().unwrap_or_else(|| read_window(hwnd, rc.right, rc.bottom));
+            renderer.capture(false);
+            renderer.draw(&term, &mut rs, &mut fonts, true);
+            let fresh = renderer.read().unwrap_or_else(|| read_window(hwnd, rc.right, rc.bottom));
             let diff = |a: &[u32]| a.iter().zip(&fresh).filter(|(x, y)| (*x & 0xffffff) != (**y & 0xffffff)).count();
             let _ = writeln!(checks, "{:<24} window vs full redraw: {} px differ", s.name, diff(&window));
+            reference.draw(&term, &mut rs, &mut fonts, true);
+            let cpu = reference.read().unwrap();
+            let _ = writeln!(checks, "{:<24} full redraw vs CPU renderer: {} px differ", s.name, diff(&cpu));
             let mut line = format!("{:<24} {:>5} {:>5}", s.name, rows_drawn / n, rows_moved / n);
             for v in cols_t.iter_mut() {
                 let _ = write!(line, " {:>5}/{:<5}", pct(v, 50), pct(v, 90));
@@ -240,8 +264,7 @@ pub fn present(out: &str) {
             unsafe { DefWindowProcW(h, m, w, l) }
         }
         RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(proc), hInstance: hinst, lpszClassName: w!("svprobe"), ..Default::default() });
-        let hwnd = CreateWindowExW(WINDOW_EX_STYLE(0), w!("svprobe"), w!("SVTEST-present"), WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, 1200, 800, None, None, hinst, None).unwrap();
-        let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+        let hwnd = crate::create_window(w!("svprobe"), w!("SVTEST-present"), hinst).unwrap();
         pump();
         let mut rc = RECT::default();
         let _ = GetClientRect(hwnd, &mut rc);

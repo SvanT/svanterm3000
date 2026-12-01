@@ -10,8 +10,10 @@ name = "svanterm3000"
 path = "src/main.rs"
 
 [dependencies]
+ash = { version = "0.38", default-features = false, features = ["loaded", "std"], optional = true }
 base64 = "0.22"
 hmac = "0.12"
+naga = { version = "30.0.2", features = ["glsl-in", "spv-out"], optional = true }
 png = "0.17"
 russh = { version = "0.65", default-features = false, features = ["ring"] }
 russh-sftp = "4.0"
@@ -24,7 +26,7 @@ windows-core = "0.58" # for #[implement] (DirectWrite text analysis callbacks)
 [features]
 # Per-stage render timing and the --bench-render mode (src/bench.rs):
 # cargo build --release --features bench. Not in the installed build.
-bench = ["windows/Win32_System_Diagnostics_Debug", "windows/Win32_System_Kernel"]
+bench = ["windows/Win32_System_Diagnostics_Debug", "windows/Win32_System_Performance", "windows/Win32_Graphics_OpenGL", "windows/Win32_System_Kernel", "windows/Win32_Graphics_Direct3D", "windows/Win32_Graphics_Direct3D11", "windows/Win32_Graphics_Direct3D_Fxc", "windows/Win32_Graphics_Direct3D12", "windows/Win32_Graphics_Dxgi", "windows/Win32_Graphics_Dxgi_Common", "dep:ash", "dep:naga"]
 
 [dependencies.windows]
 version = "0.58"
