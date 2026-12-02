@@ -1,0 +1,100 @@
+// What the window shows, behind one interface for drawing and input: one
+// terminal covering the window (direct.rs: ssh into tmux or a shell), or
+// tmux's panes drawn by the app (tmux/: control mode). The window's input
+// handling (main.rs) only deals in panes: the pane under the mouse, its
+// terminal, bytes or keys to it.
+use crate::ghostty::{SelectionGesture, Terminal};
+use crate::render::Scene;
+
+pub use crate::tmux::layout::Rect;
+
+/// A link under the mouse: its pane, the pane's row and columns (inclusive).
+pub type Hover = (u32, u16, u16, u16);
+
+pub trait Panes {
+    /// Output from the connection.
+    fn feed(&mut self, data: &[u8]);
+    /// The connection (re)started or ended.
+    fn started(&mut self) {}
+    fn ended(&mut self, _reason: &str) {}
+    /// Bytes for the connection: input, and commands (control mode).
+    fn take_out(&mut self) -> Vec<u8>;
+    /// Something shown changed since the last scene.
+    fn changed(&self) -> bool;
+    /// The window is now `cols` x `rows` cells of `cell` pixels.
+    fn resize(&mut self, cols: u16, rows: u16, cell: (u32, u32));
+    /// What to draw.
+    fn scene(&mut self) -> Scene<'_>;
+    /// The window's cursor (the active pane's), in window cells.
+    fn cursor(&self) -> (u16, u16);
+
+    /// The pane at a window cell, and where it is in window cells.
+    fn pane_at(&self, col: u16, row: u16) -> Option<(u32, Rect)>;
+    /// Where a pane is, if it's shown.
+    fn pane_rect(&self, id: u32) -> Option<Rect>;
+    /// The panes shown.
+    fn shown(&self) -> Vec<u32>;
+    fn term(&self, id: u32) -> Option<&Terminal>;
+    fn pane(&mut self, id: u32) -> Option<(&mut Terminal, &mut SelectionGesture)>;
+    fn active_pane(&self) -> Option<u32>;
+    /// Make a pane the active one (a click in it).
+    fn select(&mut self, id: u32);
+
+    /// Bytes straight to a pane's program (mouse reports).
+    fn send_bytes(&mut self, id: u32, bytes: &[u8]);
+    /// Up or Down `n` times to a pane, encoded for it (the wheel in an
+    /// alternate screen).
+    fn arrows(&mut self, id: u32, up: bool, n: usize);
+    /// Whether a pane has history to scroll through (not in an alternate
+    /// screen; a direct terminal keeps none: tmux has it).
+    fn can_scroll(&self, id: u32) -> bool;
+    /// Scroll a pane's view by `rows` (up is negative).
+    fn scroll(&mut self, id: u32, rows: isize);
+    /// The window got or lost the keyboard.
+    fn focus(&mut self, gained: bool);
+    /// A key the WM_CHAR path doesn't cover: Some(whether its WM_CHAR is to
+    /// be dropped) if handled.
+    fn key(&mut self, vk: u16, mods: crate::ghostty::bindings::GhosttyMods) -> Option<bool>;
+    /// Typed text (Alt held: as Meta).
+    fn text(&mut self, text: &str, alt: bool);
+    /// Clipboard text into the active pane.
+    fn paste(&mut self, text: &str);
+    /// Uploaded files' paths (quoted, space-separated) into the active pane.
+    fn paste_uploaded(&mut self, paths: &str);
+
+    /// A pane's program holds its screen (control mode; a direct terminal's
+    /// hold is the window's): HOLD_TIMER draws it when the wait runs out.
+    fn held_panes(&self) -> bool {
+        false
+    }
+
+    /// The link under the mouse, to underline.
+    fn set_hover(&mut self, hover: Option<Hover>);
+    fn hover(&self) -> bool;
+
+    /// The selected text, in whichever pane has a selection.
+    fn selection_text(&self) -> Option<String> {
+        self.shown().into_iter().filter_map(|id| self.term(id)).find(|t| t.has_selection()).and_then(|t| t.selection_text())
+    }
+
+    fn has_selection(&self) -> bool {
+        self.shown().into_iter().filter_map(|id| self.term(id)).any(|t| t.has_selection())
+    }
+
+    /// Clear the selection in every pane but `keep`; whether any was cleared.
+    fn clear_selection(&mut self, keep: Option<u32>) -> bool {
+        let mut cleared = false;
+        for id in self.shown() {
+            if Some(id) == keep {
+                continue;
+            }
+            if let Some((t, _)) = self.pane(id) {
+                if t.has_selection() {
+                    t.set_selection(None);
+                    cleared = true;
+                }
+            }
+        }
+        cleared
+    }
+}

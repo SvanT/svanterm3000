@@ -138,6 +138,17 @@ impl Terminal {
         q.value
     }
 
+    /// Columns and rows.
+    #[cfg(feature = "bench")]
+    pub fn size(&self) -> (u16, u16) {
+        let (mut cols, mut rows) = (0u16, 0u16);
+        unsafe {
+            ghostty_terminal_get(self.raw, GhosttyTerminalData_GHOSTTY_TERMINAL_DATA_COLS, &mut cols as *mut _ as *mut c_void);
+            ghostty_terminal_get(self.raw, GhosttyTerminalData_GHOSTTY_TERMINAL_DATA_ROWS, &mut rows as *mut _ as *mut c_void);
+        }
+        (cols, rows)
+    }
+
     /// Where the cursor is: column and row of the active area.
     pub fn cursor(&self) -> (u16, u16) {
         let (mut x, mut y) = (0u16, 0u16);

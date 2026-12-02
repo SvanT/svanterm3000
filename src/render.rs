@@ -20,8 +20,8 @@ pub struct Renderer {
     pub h: i32,
     prev_cursor: Option<(u16, u16)>,
     pub focused: bool,
-    /// The link under the mouse (row, first and last column), underlined.
-    pub hover: Option<(u16, u16, u16)>,
+    // The link underlined in the last frame: window row, first and last
+    // window column.
     prev_hover: Option<(u16, u16, u16)>,
     // The rows of the frame being drawn (kept for their allocations).
     frame: Vec<RowData>,
@@ -148,7 +148,6 @@ impl Renderer {
                 h: 0,
                 prev_cursor: None,
                 focused: true,
-                hover: None,
                 prev_hover: None,
                 frame: Vec::new(),
                 on_screen: Vec::new(),
@@ -397,129 +396,39 @@ impl Renderer {
         }
     }
 
-    /// Draw what changed since the last frame and show it. `full` forces a
-    /// complete redraw (after a resize or WM_PAINT).
-    ///
-    /// libghostty marks every row dirty when the screen scrolls (even the
-    /// untouched pane of a tmux split), so each dirty row is fingerprinted
-    /// from everything that decides its pixels. A row whose fingerprint is
-    /// already on screen at the same place is left alone; a scrolled block
-    /// is moved on the window; only the rest are drawn.
-    pub fn draw(&mut self, term: &Terminal, rs: &mut RenderState, fonts: &mut Fonts, full: bool) {
-        if !self.prepare() {
-            return;
-        }
-        unsafe {
-            mark!(t_update);
-            if ghostty_render_state_update(rs.raw, term.raw()) != GhosttyResult_GHOSTTY_SUCCESS {
-                return;
-            }
-            let mut dirty: GhosttyRenderStateDirty = 0;
-            rs.get(GhosttyRenderStateData_GHOSTTY_RENDER_STATE_DATA_DIRTY, &mut dirty);
-            let mut colors: GhosttyRenderStateColors = std::mem::zeroed();
-            colors.size = std::mem::size_of::<GhosttyRenderStateColors>();
-            rs.get(GhosttyRenderStateData_GHOSTTY_RENDER_STATE_DATA_COLORS, &mut colors);
-            let mut cursor: GhosttyRenderStateCursor = std::mem::zeroed();
-            cursor.size = std::mem::size_of::<GhosttyRenderStateCursor>();
-            rs.get(GhosttyRenderStateData_GHOSTTY_RENDER_STATE_DATA_CURSOR, &mut cursor);
-            let cur = (cursor.visible && cursor.viewport_has_value).then_some((cursor.viewport_x, cursor.viewport_y));
-            let mut full = full || dirty == GhosttyRenderStateDirty_GHOSTTY_RENDER_STATE_DIRTY_FULL;
-            if let Some(g) = self.gpu.as_mut() {
-                let (mut cols, mut rows) = (0u16, 0u16);
-                rs.get(GhosttyRenderStateData_GHOSTTY_RENDER_STATE_DATA_COLS, &mut cols);
-                rs.get(GhosttyRenderStateData_GHOSTTY_RENDER_STATE_DATA_ROWS, &mut rows);
-                full |= g.set_size(cols as u32, rows as u32); // a new size loses the cells
-                if g.nearly_full() {
-                    g.fonts_changed();
-                    full = true;
-                    crate::presentlog::mark("atlas-reset");
-                }
-            }
-            if !full && dirty == GhosttyRenderStateDirty_GHOSTTY_RENDER_STATE_DIRTY_FALSE && cur == self.prev_cursor && self.hover == self.prev_hover {
-                return;
-            }
-            if full {
-                self.on_screen.clear(); // nothing on screen can be trusted
-            }
-
-            let (cw, ch) = (fonts.cell_w, fonts.cell_h);
-            let def_fg = rgb(colors.foreground);
-            let def_bg = rgb(colors.background);
-            let ctx = CellCtx { palette: &colors.palette, def_fg, def_bg, cw, focused: self.focused, cur, hover: self.hover };
-            ghostty_render_state_get(rs.raw, GhosttyRenderStateData_GHOSTTY_RENDER_STATE_DATA_ROW_ITERATOR, &mut rs.rows as *mut _ as *mut c_void);
-            add!(self.update, t_update);
-
-            // 1. Read the rows that may have changed.
-            mark!(t_cells);
-            let mut frame = std::mem::take(&mut self.frame);
-            let mut y: u16 = 0;
-            while ghostty_render_state_row_iterator_next(rs.rows) {
-                let yi = y as usize;
-                if frame.len() <= yi {
-                    frame.push(RowData::default());
-                }
-                if self.on_screen.len() <= yi {
-                    self.on_screen.push(None);
-                }
-                let rd = &mut frame[yi];
-                rd.action = Action::Keep;
-                let mut row_dirty = false;
-                ghostty_render_state_row_get(rs.rows, GhosttyRenderStateRowData_GHOSTTY_RENDER_STATE_ROW_DATA_DIRTY, &mut row_dirty as *mut bool as *mut c_void);
-                let cursor_row = cur.map(|c| c.1) == Some(y) || self.prev_cursor.map(|c| c.1) == Some(y);
-                let hover_row = self.hover.map(|h| h.0) == Some(y) || self.prev_hover.map(|h| h.0) == Some(y);
-                if !(full || row_dirty || cursor_row || hover_row) {
-                    y += 1;
-                    continue;
-                }
-                rd.cells.clear();
-                rd.runs.clear();
-
-                // Selected cells in this row, inclusive.
-                let mut row_sel: GhosttyRenderStateRowSelection = std::mem::zeroed();
-                row_sel.size = std::mem::size_of::<GhosttyRenderStateRowSelection>();
-                let selected = (ghostty_render_state_row_get(rs.rows, GhosttyRenderStateRowData_GHOSTTY_RENDER_STATE_ROW_DATA_SELECTION, &mut row_sel as *mut _ as *mut c_void)
-                    == GhosttyResult_GHOSTTY_SUCCESS)
-                    .then_some((row_sel.start_x, row_sel.end_x));
-                ghostty_render_state_row_get(rs.rows, GhosttyRenderStateRowData_GHOSTTY_RENDER_STATE_ROW_DATA_CELLS, &mut rs.cells as *mut _ as *mut c_void);
-                let shade = read_cells(rs.cells, rd, &ctx, 0, y, selected, u16::MAX);
-                // The right-hand margin past the last column.
-                let end = rd.runs.last().map_or(0, |r| r.1);
-                if end < self.w {
-                    rd.runs.push((end, self.w, def_bg.0));
-                }
-                // Shades are pixel patterns in phase with the screen, so
-                // their pixels depend on the row's position.
-                rd.fp = fingerprint(rd, shade.then_some(y as i32 * ch & 1));
-                rd.action = if self.on_screen[yi] == Some(rd.fp) { Action::Keep } else { Action::Render };
-                y += 1;
-            }
-            let rows = y as usize;
-            self.on_screen.truncate(rows);
-            add!(self.cells, t_cells);
-
-            self.finish(frame, rows, fonts, full, def_fg, def_bg);
-            ghostty_render_state_clean(rs.raw);
-            self.prev_cursor = cur;
-            self.prev_hover = self.hover;
-        }
+    /// Draw one terminal covering the window (the benchmarks); see
+    /// draw_scene.
+    #[cfg(feature = "bench")]
+    pub fn draw(&mut self, term: &Terminal, rs: &mut RenderState, fonts: &mut Fonts, hover: Option<(u16, u16, u16)>, full: bool) {
+        let (cols, rows) = term.size();
+        let view = PaneView { term, rs, x: 0, y: 0, w: cols, h: rows, fg: None, bg: None, cursor: true, frozen: false, hover };
+        let mut scene = Scene { cols, rows, panes: vec![view], decor: &[], decor_dirty: &mut [], cursor: None, fill: None };
+        self.draw_scene(&mut scene, fonts, full);
     }
 
-    /// Draw a scene of several terminals and decoration (tmux control mode:
-    /// panes, borders, the status line), like draw(). A window row is read
-    /// again when any pane row in it changed, its decoration changed or the
-    /// cursor came or went; then it's fingerprinted as a whole.
+    /// Draw what changed since the last frame and show it: the panes (one
+    /// terminal covering the window, or tmux's panes) and decoration
+    /// (borders, titles, the status line). `full` forces a complete redraw
+    /// (after a resize or WM_PAINT).
+    ///
+    /// A window row is read again when a pane row in it changed, its
+    /// decoration changed, or the cursor or the underlined link came or
+    /// went. libghostty marks every row dirty when a screen scrolls (even the
+    /// untouched pane of a tmux split), so each row read is fingerprinted
+    /// from everything that decides its pixels: a row whose fingerprint is
+    /// already on screen at the same place is left alone, a scrolled block
+    /// is moved on the window (see finish), only the rest are drawn.
     pub fn draw_scene(&mut self, scene: &mut Scene, fonts: &mut Fonts, full: bool) {
         if !self.prepare() {
             return;
         }
         let (cols, rows) = (scene.cols as usize, scene.rows as usize);
         let (cw, ch) = (fonts.cell_w, fonts.cell_h);
-        let fill = Rgb(scene.fill);
         unsafe {
             mark!(t_update);
             let mut full = full;
             if let Some(g) = self.gpu.as_mut() {
-                full |= g.set_size(cols as u32, rows as u32);
+                full |= g.set_size(cols as u32, rows as u32); // a new size loses the cells
                 if g.nearly_full() {
                     g.fonts_changed();
                     full = true;
@@ -547,8 +456,21 @@ impl Renderer {
                         cur = Some((p.x + cursor.viewport_x, p.y + cursor.viewport_y));
                     }
                 }
-                infos.push((if p.frozen { GhosttyRenderStateDirty_GHOSTTY_RENDER_STATE_DIRTY_FALSE } else { dirty }, colors));
+                let dirty = if p.frozen { GhosttyRenderStateDirty_GHOSTTY_RENDER_STATE_DIRTY_FALSE } else { dirty };
+                // A whole window changed: nothing on screen can be trusted.
+                if dirty == GhosttyRenderStateDirty_GHOSTTY_RENDER_STATE_DIRTY_FULL && p.x == 0 && p.y == 0 && p.w as usize >= cols && p.h as usize >= rows {
+                    full = true;
+                }
+                infos.push((dirty, colors));
             }
+            // The text color for a hollow cursor and the color of what no
+            // pane covers: the scene's, or the (first) terminal's.
+            let (def_fg, fill) = match (scene.fill, infos.first()) {
+                (Some(f), _) => (Rgb(0xffffff), Rgb(f)),
+                (None, Some((_, c))) => (scene.panes[0].fg.map_or_else(|| rgb(c.foreground), Rgb), scene.panes[0].bg.map_or_else(|| rgb(c.background), Rgb)),
+                (None, None) => (Rgb(0xffffff), Rgb(0)),
+            };
+            let hover = scene.panes.iter().find_map(|p| p.hover.map(|(r, a, b)| (r, p.x + a, p.x + b)));
             // The window rows to read again.
             let mut need = vec![full; rows];
             for (y, d) in scene.decor_dirty.iter().enumerate().take(rows) {
@@ -569,9 +491,18 @@ impl Renderer {
                     }
                 }
             }
-            for c in [cur, self.prev_cursor].into_iter().flatten() {
-                if (c.1 as usize) < rows && cur != self.prev_cursor {
-                    need[c.1 as usize] = true;
+            if cur != self.prev_cursor {
+                for c in [cur, self.prev_cursor].into_iter().flatten() {
+                    if (c.1 as usize) < rows {
+                        need[c.1 as usize] = true;
+                    }
+                }
+            }
+            if hover != self.prev_hover {
+                for h in [hover, self.prev_hover].into_iter().flatten() {
+                    if (h.0 as usize) < rows {
+                        need[h.0 as usize] = true;
+                    }
                 }
             }
             if self.on_screen.len() != rows {
@@ -585,9 +516,9 @@ impl Renderer {
             }
             add!(self.update, t_update);
 
-            // 1. Read the rows: a fill, then each pane's part (in a fixed
-            // order, so the same pixels give the same fingerprint), then the
-            // decoration.
+            // 1. Read the rows: each pane's part (in a fixed order, so the
+            // same pixels give the same fingerprint), then the decoration,
+            // then a fill where neither is. Each pixel gets one background.
             mark!(t_cells);
             let mut frame = std::mem::take(&mut self.frame);
             frame.resize_with(frame.len().max(rows), RowData::default);
@@ -597,7 +528,6 @@ impl Renderer {
                 if need[yi] {
                     rd.cells.clear();
                     rd.runs.clear();
-                    rd.runs.push((0, self.w, fill.0));
                 }
             }
             let mut shade = vec![false; rows];
@@ -607,61 +537,99 @@ impl Renderer {
                 let ctx = CellCtx { palette: &colors.palette, def_fg, def_bg, cw, focused: self.focused, cur, hover: p.hover };
                 let (top, bottom) = (p.y as usize, (p.y as usize + p.h as usize).min(rows));
                 let (x0, x1) = (p.x as i32 * cw, (p.x as i32 + p.w as i32) * cw);
-                for y in top..bottom.max(top) {
-                    if need[y] {
-                        frame[y].runs.push((x0, x1, def_bg.0));
-                    }
-                }
                 ghostty_render_state_get(p.rs.raw, GhosttyRenderStateData_GHOSTTY_RENDER_STATE_DATA_ROW_ITERATOR, &mut p.rs.rows as *mut _ as *mut c_void);
                 let mut y = top;
                 while y < bottom && ghostty_render_state_row_iterator_next(p.rs.rows) {
                     if need[y] {
+                        let rd = &mut frame[y];
+                        // Selected cells in this row, inclusive.
                         let mut row_sel: GhosttyRenderStateRowSelection = std::mem::zeroed();
                         row_sel.size = std::mem::size_of::<GhosttyRenderStateRowSelection>();
                         let selected = (ghostty_render_state_row_get(p.rs.rows, GhosttyRenderStateRowData_GHOSTTY_RENDER_STATE_ROW_DATA_SELECTION, &mut row_sel as *mut _ as *mut c_void)
                             == GhosttyResult_GHOSTTY_SUCCESS)
                             .then_some((row_sel.start_x, row_sel.end_x));
                         ghostty_render_state_row_get(p.rs.rows, GhosttyRenderStateRowData_GHOSTTY_RENDER_STATE_ROW_DATA_CELLS, &mut p.rs.cells as *mut _ as *mut c_void);
-                        shade[y] |= read_cells(p.rs.cells, &mut frame[y], &ctx, p.x, y as u16, selected, p.w);
+                        let n0 = rd.runs.len();
+                        shade[y] |= read_cells(p.rs.cells, rd, &ctx, p.x, y as u16, selected, p.w);
+                        // Past the terminal's columns, if it's narrower.
+                        let end = if rd.runs.len() > n0 { rd.runs.last().map_or(x0, |r| r.1) } else { x0 };
+                        if end < x1 {
+                            rd.runs.push((end, x1, def_bg.0));
+                        }
                     }
                     y += 1;
                 }
+                // Past the terminal's rows, if it's shorter.
+                for yi in y..bottom.max(y) {
+                    if need[yi] {
+                        frame[yi].runs.push((x0, x1, def_bg.0));
+                    }
+                }
             }
+            let mut covered = vec![false; cols];
             for (yi, rd) in frame[..rows].iter_mut().enumerate() {
                 if !need[yi] {
                     continue;
                 }
-                let line = &scene.decor[yi * cols..(yi + 1) * cols];
-                // Decoration over a pane (a message over its last row, a
-                // scroll position) hides the pane's text there.
-                rd.cells.retain(|c| line.get((c.px / cw) as usize).is_none_or(|d| d.is_none()));
-                for (x, d) in line.iter().enumerate() {
-                    let Some(d) = d else { continue };
-                    let span = if d.wide { 2 } else { 1 };
-                    let px = x as i32 * cw;
-                    let (mut fg, mut bg) = (Rgb(d.fg), Rgb(d.bg));
-                    let is_cursor = cur == Some((x as u16, yi as u16));
-                    if is_cursor && self.focused {
-                        (fg, bg) = (bg, fg);
-                    }
-                    match rd.runs.last_mut() {
-                        Some(run) if run.2 == bg.0 && run.1 == px => run.1 = px + cw * span,
-                        _ => rd.runs.push((px, px + cw * span, bg.0)),
-                    }
-                    let cp = (d.ch > ' ' as u32).then_some(d.ch);
-                    let hollow_cursor = is_cursor && !self.focused;
-                    if cp.is_some() || d.underline || hollow_cursor {
-                        shade[yi] |= cp.is_some_and(crate::boxdraw::is_shade);
-                        let emoji = cp.is_some_and(crate::font::emoji_presentation);
-                        rd.cells.push(CellDraw { glyph: std::ptr::null(), cluster: None, px, span, fg, cp, bold: d.bold, emoji, underline: d.underline, strike: false, hollow_cursor });
+                covered.iter_mut().for_each(|c| *c = false);
+                for p in scene.panes.iter() {
+                    if yi >= p.y as usize && yi < (p.y + p.h) as usize {
+                        covered[(p.x as usize).min(cols)..((p.x + p.w) as usize).min(cols)].iter_mut().for_each(|c| *c = true);
                     }
                 }
+                if !scene.decor.is_empty() {
+                    let line = &scene.decor[yi * cols..(yi + 1) * cols];
+                    // Decoration over a pane (a message over its last row, a
+                    // scroll position) hides the pane's text there.
+                    rd.cells.retain(|c| line.get((c.px / cw) as usize).is_none_or(|d| d.is_none()));
+                    for (x, d) in line.iter().enumerate() {
+                        let Some(d) = d else { continue };
+                        let span = if d.wide { 2 } else { 1 };
+                        covered[x..(x + span).min(cols)].iter_mut().for_each(|c| *c = true);
+                        let px = x as i32 * cw;
+                        let (mut fg, mut bg) = (Rgb(d.fg), Rgb(d.bg));
+                        let is_cursor = cur == Some((x as u16, yi as u16));
+                        if is_cursor && self.focused {
+                            (fg, bg) = (bg, fg);
+                        }
+                        match rd.runs.last_mut() {
+                            Some(run) if run.2 == bg.0 && run.1 == px => run.1 = px + cw * span as i32,
+                            _ => rd.runs.push((px, px + cw * span as i32, bg.0)),
+                        }
+                        let cp = (d.ch > ' ' as u32).then_some(d.ch);
+                        let hollow_cursor = is_cursor && !self.focused;
+                        if cp.is_some() || d.underline || hollow_cursor {
+                            shade[yi] |= cp.is_some_and(crate::boxdraw::is_shade);
+                            let emoji = cp.is_some_and(crate::font::emoji_presentation);
+                            rd.cells.push(CellDraw { glyph: std::ptr::null(), cluster: None, px, span: span as i32, fg, cp, bold: d.bold, emoji, underline: d.underline, strike: false, hollow_cursor });
+                        }
+                    }
+                }
+                // The fill: cells nothing covers, and the margin past the
+                // last column.
+                let mut x = 0;
+                while x < cols {
+                    if covered[x] {
+                        x += 1;
+                        continue;
+                    }
+                    let a = x;
+                    while x < cols && !covered[x] {
+                        x += 1;
+                    }
+                    rd.runs.push((a as i32 * cw, x as i32 * cw, fill.0));
+                }
+                if (cols as i32 * cw) < self.w {
+                    rd.runs.push((cols as i32 * cw, self.w, fill.0));
+                }
+                // Shades are pixel patterns in phase with the screen, so
+                // their pixels depend on the row's position.
                 rd.fp = fingerprint(rd, shade[yi].then_some(yi as i32 * ch & 1));
                 rd.action = if self.on_screen[yi] == Some(rd.fp) { Action::Keep } else { Action::Render };
             }
             add!(self.cells, t_cells);
 
-            self.finish(frame, rows, fonts, full, Rgb(0xffffff), fill);
+            self.finish(frame, rows, fonts, full, def_fg, fill);
             for p in scene.panes.iter() {
                 if !p.frozen {
                     ghostty_render_state_clean(p.rs.raw);
@@ -669,6 +637,7 @@ impl Renderer {
             }
             scene.decor_dirty.iter_mut().for_each(|d| *d = false);
             self.prev_cursor = cur;
+            self.prev_hover = hover;
         }
     }
 }
@@ -716,8 +685,9 @@ pub struct Scene<'a> {
     pub decor_dirty: &'a mut [bool],
     /// The cursor's cell when it's in the decoration (a prompt).
     pub cursor: Option<(u16, u16)>,
-    /// Anything not covered by a pane or decoration.
-    pub fill: u32,
+    /// Anything not covered by a pane or decoration; None: the first
+    /// pane's background.
+    pub fill: Option<u32>,
 }
 
 // What reading a terminal row needs to know.

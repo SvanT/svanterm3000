@@ -170,7 +170,7 @@ pub fn run(out: &str) {
         let mut checks = String::new();
         for s in scenarios(cols as usize, rows as usize, warmup + n) {
             term.write(&s.setup);
-            renderer.draw(&term, &mut rs, &mut fonts, true);
+            renderer.draw(&term, &mut rs, &mut fonts, None, true);
             let mut cols_t: [Vec<Duration>; 7] = Default::default();
             let (mut rows_drawn, mut rows_moved) = (0, 0);
             for (i, frame) in s.frames.iter().enumerate() {
@@ -196,7 +196,7 @@ pub fn run(out: &str) {
                 let parse = t.elapsed();
                 renderer.stats = render::Stats::default();
                 let t = Instant::now();
-                renderer.draw(&term, &mut rs, &mut fonts, false);
+                renderer.draw(&term, &mut rs, &mut fonts, None, false);
                 renderer.sync();
                 let total = t.elapsed();
                 pump();
@@ -213,11 +213,11 @@ pub fn run(out: &str) {
             // of the final state draws.
             let window = renderer.read_presented().unwrap_or_else(|| read_window(hwnd, rc.right, rc.bottom));
             renderer.capture(false);
-            renderer.draw(&term, &mut rs, &mut fonts, true);
+            renderer.draw(&term, &mut rs, &mut fonts, None, true);
             let fresh = renderer.read().unwrap_or_else(|| read_window(hwnd, rc.right, rc.bottom));
             let diff = |a: &[u32]| a.iter().zip(&fresh).filter(|(x, y)| (*x & 0xffffff) != (**y & 0xffffff)).count();
             let _ = writeln!(checks, "{:<24} window vs full redraw: {} px differ", s.name, diff(&window));
-            reference.draw(&term, &mut rs, &mut fonts, true);
+            reference.draw(&term, &mut rs, &mut fonts, None, true);
             let cpu = reference.read().unwrap();
             let _ = writeln!(checks, "{:<24} full redraw vs CPU renderer: {} px differ", s.name, diff(&cpu));
             let mut line = format!("{:<24} {:>5} {:>5}", s.name, rows_drawn / n, rows_moved / n);
@@ -613,8 +613,6 @@ pub fn features_check(out: &str) {
                     term.set_selection(s.as_ref());
                 };
                 let apply = |r: &mut render::Renderer, reference: &mut render::Renderer, st: (Option<(u16, u16, u16)>, bool, Option<(u16, u16, u16, u16)>)| {
-                    r.hover = st.0;
-                    reference.hover = st.0;
                     r.focused = st.1;
                     reference.focused = st.1;
                 };
@@ -623,16 +621,16 @@ pub fn features_check(out: &str) {
                 apply(&mut renderer, &mut reference, f.state[0]);
                 select(&mut term, f.state[0].2);
                 renderer.capture(true);
-                renderer.draw(&term, &mut rs, &mut fonts, true);
+                renderer.draw(&term, &mut rs, &mut fonts, f.state[0].0, true);
                 renderer.sync();
                 let mut diffs = Vec::new();
-                let mut compare = |renderer: &mut render::Renderer, reference: &mut render::Renderer, term: &ghostty::Terminal, rs: &mut ghostty::RenderState, fonts: &mut font::Fonts| {
+                let mut compare = |renderer: &mut render::Renderer, reference: &mut render::Renderer, term: &ghostty::Terminal, rs: &mut ghostty::RenderState, fonts: &mut font::Fonts, hover: Option<(u16, u16, u16)>| {
                     let shown = renderer.read_presented().unwrap_or_else(|| read_window(hwnd, rc.right, rc.bottom));
-                    reference.draw(term, rs, fonts, true);
+                    reference.draw(term, rs, fonts, hover, true);
                     let cpu = reference.read().unwrap();
                     diffs.push(shown.iter().zip(&cpu).filter(|(a, b)| (*a & 0xffffff) != (**b & 0xffffff)).count());
                 };
-                compare(&mut renderer, &mut reference, &term, &mut rs, &mut fonts);
+                compare(&mut renderer, &mut reference, &term, &mut rs, &mut fonts, f.state[0].0);
                 for (i, change) in f.changes.iter().enumerate() {
                     term.write(change.as_bytes());
                     // The app draws everything again when focus changes.
@@ -640,10 +638,10 @@ pub fn features_check(out: &str) {
                     apply(&mut renderer, &mut reference, f.state[i + 1]);
                     select(&mut term, f.state[i + 1].2);
                     renderer.capture(true);
-                    renderer.draw(&term, &mut rs, &mut fonts, refocused);
+                    renderer.draw(&term, &mut rs, &mut fonts, f.state[i + 1].0, refocused);
                     renderer.sync();
                     pump();
-                    compare(&mut renderer, &mut reference, &term, &mut rs, &mut fonts);
+                    compare(&mut renderer, &mut reference, &term, &mut rs, &mut fonts, f.state[i + 1].0);
                 }
                 renderer.capture(false);
                 bad += diffs.iter().filter(|&&d| d > 0).count();

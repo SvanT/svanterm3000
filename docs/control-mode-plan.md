@@ -92,6 +92,14 @@ draws what tmux describes, with nothing of our own design yet.
   `\e[I`/`\e[O` itself when panes change (with `focus-events` on); the
   window gaining or losing focus is sent to the active pane, if its program
   asked for mode 1004.
+- **One path for both modes** (`src/panes.rs`): the window deals only in
+  panes. Normal mode is one pane covering the window (`src/direct.rs`:
+  its terminal, bytes straight to the connection); control mode is
+  tmux's panes (`tmux::Client`). main.rs's drawing, keys, paste, focus
+  and mouse (selection, links, reports, wheel, Shift+PgUp) are the same
+  code for both; `render.rs` draws both through `draw_scene`. A
+  direct terminal keeps no history, so the wheel and Shift+PgUp go to
+  the program as before.
 
 Not yet: scrolling further back than 10,000 lines, dragging borders,
 tmux's right-click menus and middle-click paste, multi-line status, and
@@ -118,6 +126,15 @@ panel):
 
 - Mouse and scrollback (A/B against the build before them, control mode,
   base64 flood, 3 rounds): p50 17.5-20.1 vs 16.8-20.9 ms, CPU 21-22% both.
+- One path for both modes (A/B against the build before it, 3 rounds,
+  DISPLAY1 at ~17 ms that day for both builds): idle p50 normal 16.6-19.8
+  -> 16.6-17.8, control 17.2-17.4 -> 17.7-19.3 ms; flood normal
+  18.6-20.2 -> 18.1-21.9 (CPU 18-20 -> 15-19%), control 17.0-21.2 ->
+  16.3-20.8 (CPU 22-24 -> 21-25%). `--bench-render` (GDI, the steady
+  one): every scenario within 2-3% and 0 px differ. Normal-mode selection
+  draws pixel-identical to before. One change: mouse motion reports
+  now come once per cell (per pixel in mode 1016) in normal mode too, as
+  xterm and tmux send them; before, every WM_MOUSEMOVE sent one.
 
 - Same latency. The flood stalls normal mode had in `ccprobe.ps1` (88-94
   ms) didn't show at these window sizes, so there's nothing to win back
