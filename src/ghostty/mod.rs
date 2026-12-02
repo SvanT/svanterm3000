@@ -360,6 +360,118 @@ impl Drop for Terminal {
     }
 }
 
+/// A match drawn on screen: viewport row, first and last column
+/// (inclusive), and whether it's the selected match.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Mark {
+    pub row: u16,
+    pub a: u16,
+    pub b: u16,
+    pub current: bool,
+}
+
+/// A text search through a terminal's screen and scrollback (libghostty's:
+/// ASCII letters match either case). It may outlive its terminal: calls
+/// then do nothing.
+pub struct Search {
+    raw: GhosttySearch,
+}
+
+impl Search {
+    pub fn new(term: &Terminal) -> Option<Search> {
+        let mut raw = null_mut();
+        (unsafe { ghostty_search_new(std::ptr::null(), &mut raw, term.raw) } == GhosttyResult_GHOSTTY_SUCCESS).then_some(Search { raw })
+    }
+
+    /// Look for `needle` instead (empty: nothing), from scratch unless it's
+    /// the same.
+    pub fn set_needle(&mut self, needle: &str) {
+        let s = GhosttyString { ptr: needle.as_ptr(), len: needle.len() };
+        let p = if needle.is_empty() { std::ptr::null() } else { &s as *const _ as *const c_void };
+        unsafe { ghostty_search_set(self.raw, GhosttySearchOption_GHOSTTY_SEARCH_OPT_NEEDLE, p) };
+    }
+
+    /// Catch up with the terminal (new output, a scroll).
+    pub fn run(&mut self) {
+        unsafe { ghostty_search_run(self.raw) };
+    }
+
+    /// Select the next match toward older output (`older`) or newer,
+    /// wrapping around, and scroll it into view; whether there is one.
+    pub fn select(&mut self, older: bool) -> bool {
+        let r = unsafe { if older { ghostty_search_select_next(self.raw) } else { ghostty_search_select_prev(self.raw) } };
+        r == GhosttyResult_GHOSTTY_SUCCESS
+    }
+
+    fn get<T>(&self, key: GhosttySearchData, out: &mut T) -> bool {
+        unsafe { ghostty_search_get(self.raw, key, out as *mut T as *mut c_void) == GhosttyResult_GHOSTTY_SUCCESS }
+    }
+
+    /// How many matches there are, and the selected one's place among
+    /// them (0: the newest).
+    pub fn count(&self) -> (usize, Option<usize>) {
+        let (mut total, mut index) = (0usize, 0usize);
+        self.get(GhosttySearchData_GHOSTTY_SEARCH_DATA_TOTAL_MATCHES, &mut total);
+        let selected = self.get(GhosttySearchData_GHOSTTY_SEARCH_DATA_SELECTED_INDEX, &mut index);
+        (total, selected.then_some(index))
+    }
+
+    /// The matches in the terminal's view, row by row (a match across a
+    /// wrapped line is one mark per row), as of the last run.
+    pub fn marks(&self, term: &Terminal, cols: u16, rows: u16) -> Vec<Mark> {
+        unsafe {
+            let mut buf = GhosttySelectionBuffer { ptr: null_mut(), cap: 0, len: 0 };
+            let r = ghostty_search_get(self.raw, GhosttySearchData_GHOSTTY_SEARCH_DATA_VIEWPORT_MATCHES, &mut buf as *mut _ as *mut c_void);
+            if r != GhosttyResult_GHOSTTY_OUT_OF_SPACE || buf.len == 0 {
+                return Vec::new();
+            }
+            let mut sels: Vec<GhosttySelection> = vec![std::mem::zeroed(); buf.len];
+            buf = GhosttySelectionBuffer { ptr: sels.as_mut_ptr(), cap: sels.len(), len: 0 };
+            if ghostty_search_get(self.raw, GhosttySearchData_GHOSTTY_SEARCH_DATA_VIEWPORT_MATCHES, &mut buf as *mut _ as *mut c_void) != GhosttyResult_GHOSTTY_SUCCESS {
+                return Vec::new();
+            }
+            sels.truncate(buf.len);
+            let mut current: GhosttySelection = std::mem::zeroed();
+            let has_current = self.get(GhosttySearchData_GHOSTTY_SEARCH_DATA_SELECTED_MATCH, &mut current);
+            let point = |r: &GhosttyGridRef| {
+                let mut c = GhosttyPointCoordinate { x: 0, y: 0 };
+                (ghostty_terminal_point_from_grid_ref(term.raw, r, GhosttyPointTag_GHOSTTY_POINT_TAG_VIEWPORT, &mut c) == GhosttyResult_GHOSTTY_SUCCESS).then_some(c)
+            };
+            // The selected match, by where it starts and ends.
+            let cur = if has_current { (point(&current.start), point(&current.end)) } else { (None, None) };
+            let at = |c: Option<GhosttyPointCoordinate>| c.map(|c| (c.x, c.y));
+            let mut marks = Vec::new();
+            for s in &sels {
+                // A match partly above or below the view: from its first
+                // or to its last row in view.
+                let (start, end) = (point(&s.start), point(&s.end));
+                let (x0, y0) = match start {
+                    Some(c) => (c.x, c.y),
+                    None if end.is_some() => (0, 0),
+                    None => continue,
+                };
+                let (x1, y1) = match end {
+                    Some(c) => (c.x, c.y),
+                    None => (cols.saturating_sub(1), rows.saturating_sub(1) as u32),
+                };
+                let current = has_current && at(start) == at(cur.0) && at(end) == at(cur.1) && start.is_some();
+                for y in y0..=y1.min(rows.saturating_sub(1) as u32) {
+                    let a = if y == y0 { x0 } else { 0 };
+                    let b = if y == y1 { x1 } else { cols.saturating_sub(1) };
+                    marks.push(Mark { row: y as u16, a, b, current });
+                }
+            }
+            marks
+        }
+    }
+}
+
+impl Drop for Search {
+    fn drop(&mut self) {
+        unsafe { ghostty_search_free(self.raw) }
+    }
+}
+
 /// A frame's worth of terminal state with dirty tracking (see render.rs).
 /// The 256-color palette (xterm.js's), as 0xRRGGBB.
 pub fn xterm_palette() -> [u32; 256] {
@@ -609,3 +721,93 @@ pub fn focus_report(gained: bool) -> Vec<u8> {
     Vec::new()
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    fn term(cols: u16, rows: u16) -> Terminal {
+        let effects = Effects { reply: Box::new(|_| {}), clipboard_write: Box::new(|_| {}), clipboard_read: Box::new(|| None), render_hold: Box::new(|_| {}) };
+        Terminal::new(cols, rows, effects)
+    }
+
+    #[test]
+    fn search_marks() {
+        let mut t = term(20, 5);
+        t.set_scrollback(1000);
+        // Line 3 wraps: "...needle" across columns 18-19 and the next row.
+        t.write(b"one Needle\r\nnothing\r\n0123456789012345678needle\r\nlast needle\r\n");
+        let mut s = Search::new(&t).unwrap();
+        s.set_needle("needle");
+        s.run();
+        assert_eq!(s.count(), (3, None));
+        assert!(s.select(true));
+        assert_eq!(s.count(), (3, Some(0)));
+        let m = s.marks(&t, 20, 5);
+        // The first line scrolled into history (6 rows of text, 5 shown);
+        // the newest match ("last needle", row 3) is selected.
+        assert_eq!(m, [Mark { row: 1, a: 19, b: 19, current: false }, Mark { row: 2, a: 0, b: 4, current: false }, Mark { row: 3, a: 5, b: 10, current: true }]);
+        // Older: the wrapped one, then the one in history (scrolled to).
+        assert!(s.select(true));
+        assert_eq!(s.count(), (3, Some(1)));
+        assert!(s.select(true));
+        assert_eq!(s.count(), (3, Some(2)));
+        s.run();
+        assert!(s.marks(&t, 20, 5).contains(&Mark { row: 0, a: 4, b: 9, current: true }));
+        assert_eq!(t.scrolled().0, 1);
+        s.set_needle("");
+        s.run();
+        assert_eq!(s.count().0, 0);
+    }
+
+    // cargo test --release search_cost -- --nocapture --ignored
+    #[test]
+    #[ignore]
+    fn search_cost() {
+        let (cols, rows) = (200u16, 60u16);
+        let mut t = term(cols, rows);
+        t.set_scrollback(10000);
+        let mut v = Vec::new();
+        for i in 0..10000 {
+            v.extend_from_slice(format!("{i:05} the quick brown fox jumps over the lazy dog {} error: something {}\r\n", "x".repeat(i % 90), i % 7).as_bytes());
+        }
+        t.write(&v);
+        let mut s = Search::new(&t).unwrap();
+        for needle in ["error", "e", "zzzz", "fox jumps over"] {
+            let t0 = Instant::now();
+            s.set_needle(needle);
+            s.run();
+            let ran = t0.elapsed();
+            let t1 = Instant::now();
+            s.select(true);
+            let sel = t1.elapsed();
+            let t2 = Instant::now();
+            let m = s.marks(&t, cols, rows);
+            println!("{needle:>15}: {} matches, search {:?}, select {:?}, marks {:?} ({} marks)", s.count().0, ran, sel, t2.elapsed(), m.len());
+        }
+        s.set_needle("error");
+        s.run();
+        // New output each frame (a flood): catching up.
+        let line = b"flood line with an error in it and more text to fill the row out a bit\r\n".repeat(50);
+        let mut worst = std::time::Duration::ZERO;
+        let mut sum = std::time::Duration::ZERO;
+        for _ in 0..200 {
+            t.write(&line);
+            let t0 = Instant::now();
+            s.run();
+            let _ = s.marks(&t, cols, rows);
+            let d = t0.elapsed();
+            worst = worst.max(d);
+            sum += d;
+        }
+        println!("catch-up after 50 lines, 200 frames: mean {:?}, worst {:?}, {} matches", sum / 200, worst, s.count().0);
+        // Nothing new: the per-frame cost while idle.
+        let t0 = Instant::now();
+        for _ in 0..200 {
+            s.run();
+            let _ = s.marks(&t, cols, rows);
+        }
+        println!("idle frame: {:?}", t0.elapsed() / 200);
+    }
+}

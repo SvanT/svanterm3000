@@ -67,7 +67,7 @@ impl Panes for Direct {
     fn scene(&mut self) -> Scene<'_> {
         self.changed = false;
         let hover = self.hover.map(|(_, row, a, b)| (row, a, b));
-        let view = PaneView { term: &self.term, rs: &mut self.rs, x: 0, y: 0, w: self.cols, h: self.rows, sx: 0, sy: 0, fg: None, bg: None, cursor: true, frozen: false, hover };
+        let view = PaneView { id: 0, term: &self.term, rs: &mut self.rs, x: 0, y: 0, w: self.cols, h: self.rows, sx: 0, sy: 0, fg: None, bg: None, cursor: true, frozen: false, hover, marks: Vec::new() };
         Scene { cols: self.cols, rows: self.rows, panes: vec![view], decor: &[], decor_dirty: &mut [], cursor: None, fill: None }
     }
 

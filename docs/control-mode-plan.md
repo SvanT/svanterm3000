@@ -131,6 +131,11 @@ draws what tmux describes, with nothing of our own design yet.
   passes (working set 89 MB). Before windows dropped their history when
   hidden, that came to 186 MB and grew with every window scrolled.
 
+- **Find** (Ctrl+Shift+F, in both modes): a bar at the top right; the
+  active pane's history is loaded and searched with libghostty's search
+  as the query is typed, every match in view highlighted, Enter/F3 to
+  older ones (see the README's Find).
+
 Not yet: scrolling further back than 10,000 lines, dragging borders, tmux's right-click menus and
 middle-click paste, multi-line status, copy-mode bindings (`C-f`) opening
 the app's scrollback view, and phase 2.
@@ -315,7 +320,8 @@ These need design choices and can come one at a time:
   `v`/`V`, `y`, `/`), per pane, instant on the app's own scrollback.
   Faithful to tmux's copy mode as the baseline, then better.
 - **Search:** incremental, every match highlighted in the pane's
-  scrollback, `n`/`N`, optional regex.
+  scrollback, `n`/`N`, optional regex. First part done: the find bar
+  (Ctrl+Shift+F); left: `n`/`N` from copy mode, regex, all panes.
 - **Hints:** one key labels URLs, paths, git hashes and IPs in the visible
   pane; typing a label copies or opens it.
 - **Prompt jumps:** with zsh marking prompts (OSC 133), jump between

@@ -17,6 +17,7 @@ mod bench;
 mod boxdraw;
 mod clipboard;
 mod direct;
+mod find;
 mod font;
 mod gpu;
 mod presentlog;
@@ -54,6 +55,10 @@ use windows::core::*;
 
 const WM_APP_OUTPUT: u32 = WM_APP + 1;
 const WM_APP_NEW_WINDOW: u32 = WM_APP + 2;
+// Bench builds: Ctrl+Shift+F for test scripts, whose posted keys can't
+// carry modifiers.
+#[cfg(feature = "bench")]
+const WM_APP_FIND: u32 = WM_APP + 16;
 // Not in the windows crate's WindowsAndMessaging module.
 const WM_MOUSELEAVE: u32 = 0x02A3;
 // Fires if a program holds the screen (synchronized output) for too long.
@@ -234,6 +239,11 @@ struct App {
     // it), and the last motion reported (pane, cell or pixel, buttons).
     mouse_pane: Option<u32>,
     last_motion: Option<(u32, i32, i32, u8)>,
+    // The find bar (Ctrl+Shift+F), if open, and the decoration drawn with
+    // it: the panes' with the bar over it.
+    find: Option<find::Find>,
+    find_decor: Vec<Option<render::DecorCell>>,
+    find_dirty: Vec<bool>,
 }
 
 // A window pixel in a pane, clamped to its part in view: the pane's cell
@@ -311,7 +321,38 @@ impl App {
         let t0 = Instant::now();
         #[cfg(feature = "bench")]
         let (s0, m0) = (self.renderer.stats, self.fonts.misses);
+        // The find bar's pane: its size, for matches across wrapped lines.
+        let find_size = self.find.as_ref().and_then(|f| self.panes.pane_rect(f.pane)).map(|p| (p.w, p.h));
         let mut scene = self.panes.scene();
+        if let Some(f) = self.find.as_mut() {
+            let pane = f.pane;
+            for v in scene.panes.iter_mut().filter(|v| v.id == pane) {
+                let (w, h) = find_size.unwrap_or((v.w, v.h));
+                v.marks = f.marks(v.term, w, h);
+            }
+            // The bar over the decoration, on the top row (always read
+            // again: an unchanged row is left alone by its fingerprint).
+            let (cols, rows) = (scene.cols as usize, scene.rows as usize);
+            self.find_decor.clear();
+            if scene.decor.len() == cols * rows {
+                self.find_decor.extend_from_slice(scene.decor);
+            } else {
+                self.find_decor.resize(cols * rows, None);
+            }
+            self.find_dirty.clear();
+            self.find_dirty.resize(rows, false);
+            for (y, d) in scene.decor_dirty.iter_mut().enumerate().take(rows) {
+                self.find_dirty[y] = std::mem::take(d);
+            }
+            let (bar, x0, cursor) = f.bar(scene.cols);
+            if rows > 0 {
+                self.find_decor[x0 as usize..x0 as usize + bar.len()].copy_from_slice(&bar);
+                self.find_dirty[0] = true;
+            }
+            scene.decor = &self.find_decor;
+            scene.decor_dirty = &mut self.find_dirty;
+            scene.cursor = Some((cursor, 0));
+        }
         self.renderer.draw_scene(&mut scene, &mut self.fonts, full);
         if self.cloaked {
             self.cloaked = false;
@@ -553,7 +594,11 @@ impl App {
         let ctrl = mods as u32 & GHOSTTY_MODS_CTRL != 0;
         let shift = mods as u32 & GHOSTTY_MODS_SHIFT != 0;
         let alt = mods as u32 & GHOSTTY_MODS_ALT != 0;
-        if vk == b'N' as u16 && ctrl && shift {
+        if vk == b'F' as u16 && ctrl && shift {
+            self.toggle_find();
+        } else if self.find.is_some() && self.find_key(vk, ctrl, shift) {
+            return true;
+        } else if vk == b'N' as u16 && ctrl && shift {
             // A new window, created outside this handler (see WM_APP_NEW_WINDOW).
             unsafe {
                 let _ = PostMessageW(self.hwnd, WM_APP_NEW_WINDOW, WPARAM(0), LPARAM(0));
@@ -856,8 +901,64 @@ impl App {
             units.push(unit);
         }
         let text = String::from_utf16_lossy(&units);
+        if let Some(f) = self.find.as_mut() {
+            if !alt {
+                f.type_text(&text);
+                self.request_draw();
+            }
+            return;
+        }
         self.panes.text(&text, alt);
         self.after_input();
+    }
+
+    // Ctrl+Shift+F: open the find bar on the active pane (loading its
+    // history in control mode), or close it.
+    fn toggle_find(&mut self) {
+        if self.find.take().is_some() {
+            self.draw(true); // what the bar covered
+            return;
+        }
+        let Some(id) = self.panes.active_pane() else { return };
+        self.panes.load_history(id);
+        self.flush();
+        self.find = self.panes.term(id).and_then(|t| find::Find::new(id, t));
+        self.request_draw();
+    }
+
+    // A key while the find bar is open: Esc closes it, Enter / F3 go to
+    // the next older match (Shift: newer), Backspace (Ctrl: a word) and
+    // Ctrl+V edit the query. Whether it's handled here: Ctrl+C (a
+    // selection), Shift+PgUp/PgDn and Ctrl+Shift+N work as always; every
+    // other key stays here, and its WM_CHAR, if any, types into the query
+    // (control characters don't: AltGr ones like @ do).
+    fn find_key(&mut self, vk: u16, ctrl: bool, shift: bool) -> bool {
+        let Some(f) = self.find.as_mut() else { return false };
+        // Keys that also make a WM_CHAR, which is then dropped.
+        let mut chars = true;
+        if vk == VK_ESCAPE.0 {
+            self.find = None;
+            self.suppress_char = true;
+            self.draw(true);
+            return true;
+        } else if vk == VK_RETURN.0 || vk == VK_F3.0 {
+            f.step(!shift);
+            chars = vk == VK_RETURN.0;
+        } else if vk == VK_BACK.0 {
+            f.backspace(ctrl);
+        } else if vk == b'V' as u16 && ctrl && !shift {
+            if let Some(text) = clipboard::get_text(self.hwnd) {
+                f.type_text(&text);
+            }
+        } else if (vk == b'C' as u16 && ctrl && !shift && self.panes.has_selection()) || (vk == b'N' as u16 && ctrl && shift) || (shift && !ctrl && (vk == VK_PRIOR.0 || vk == VK_NEXT.0)) {
+            return false;
+        } else {
+            self.suppress_char = false;
+            return true;
+        }
+        self.suppress_char = chars;
+        self.request_draw();
+        true
     }
 }
 
@@ -1075,6 +1176,11 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             }
             WM_APP_NEW_WINDOW => {
                 open_window();
+                LRESULT(0)
+            }
+            #[cfg(feature = "bench")]
+            WM_APP_FIND => {
+                with_app(&mut |app| app.toggle_find());
                 LRESULT(0)
             }
             // The GPU renderer, made on another thread, takes over from GDI.
@@ -1403,6 +1509,9 @@ fn open_window() -> bool {
                     press_cell: None,
                     mouse_pane: None,
                     last_motion: None,
+                    find: None,
+                    find_decor: Vec::new(),
+                    find_dirty: Vec::new(),
                     press_selected: false,
                     cloaked: true,
                 },

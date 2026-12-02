@@ -1149,6 +1149,7 @@ impl Panes for Client {
             let hover = hover.filter(|h| h.0 == *id && h.1 >= sy && h.1 - sy < pl.view.h).map(|(_, row, a, b)| (pl.view.y + row - sy, a, b));
             let frozen = p.held.get().is_some_and(|t| t.elapsed() < HOLD_TIMEOUT);
             views.push(PaneView {
+                id: *id,
                 term: &p.term,
                 rs: &mut p.rs,
                 x: pl.view.x,
@@ -1162,6 +1163,7 @@ impl Panes for Client {
                 cursor: is_active && !prompt,
                 frozen,
                 hover,
+                marks: Vec::new(),
             });
         }
         if std::mem::take(&mut self.moved) {
@@ -1267,6 +1269,12 @@ impl Panes for Client {
         p.term.scroll(rows);
         self.changed = true;
         self.update_positions();
+    }
+
+    fn load_history(&mut self, id: u32) {
+        if self.panes.get(&id).is_some_and(|p| !p.history && p.seeding == 0 && !p.term.alt_screen()) {
+            self.seed_with(id, true);
+        }
     }
 
     /// The window got or lost the keyboard: tell the active pane, if its

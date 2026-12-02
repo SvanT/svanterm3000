@@ -9,7 +9,7 @@
 use crate::font::{Fonts, Glyph, Layer, Lut};
 use crate::pool::Pool;
 use crate::ghostty::bindings::*;
-use crate::ghostty::{RenderState, Terminal};
+use crate::ghostty::{Mark, RenderState, Terminal};
 use std::collections::HashMap;
 use std::ffi::c_void;
 use windows::Win32::Foundation::*;
@@ -23,6 +23,9 @@ pub struct Renderer {
     // The link underlined in the last frame: window row, first and last
     // window column.
     prev_hover: Option<(u16, u16, u16)>,
+    // The search matches highlighted in the last frame: window row, first
+    // and last window column, selected.
+    prev_marks: Vec<(u16, u16, u16, bool)>,
     // The rows of the frame being drawn (kept for their allocations).
     frame: Vec<RowData>,
     // The fingerprint of what each row of the window shows, if known.
@@ -127,6 +130,11 @@ unsafe impl Sync for CellDraw {}
 #[derive(Clone, Copy)]
 struct Rgb(u32);
 
+// Search matches, in Ghostty's default colors: black on light yellow, the
+// selected one on orange.
+const MATCH_BG: Rgb = Rgb(0xffe082);
+const MATCH_SELECTED_BG: Rgb = Rgb(0xf2a57e);
+
 fn selection_bg(bg: Rgb) -> Rgb {
     let mix = |v: u32| (v * 7 + 255 * 3) / 10;
     Rgb(mix(bg.0 >> 16 & 255) << 16 | mix(bg.0 >> 8 & 255) << 8 | mix(bg.0 & 255))
@@ -149,6 +157,7 @@ impl Renderer {
                 prev_cursor: None,
                 focused: true,
                 prev_hover: None,
+                prev_marks: Vec::new(),
                 frame: Vec::new(),
                 on_screen: Vec::new(),
                 at: HashMap::new(),
@@ -401,7 +410,7 @@ impl Renderer {
     #[cfg(feature = "bench")]
     pub fn draw(&mut self, term: &Terminal, rs: &mut RenderState, fonts: &mut Fonts, hover: Option<(u16, u16, u16)>, full: bool) {
         let (cols, rows) = term.size();
-        let view = PaneView { term, rs, x: 0, y: 0, w: cols, h: rows, sx: 0, sy: 0, fg: None, bg: None, cursor: true, frozen: false, hover };
+        let view = PaneView { id: 0, term, rs, x: 0, y: 0, w: cols, h: rows, sx: 0, sy: 0, fg: None, bg: None, cursor: true, frozen: false, hover, marks: Vec::new() };
         let mut scene = Scene { cols, rows, panes: vec![view], decor: &[], decor_dirty: &mut [], cursor: None, fill: None };
         self.draw_scene(&mut scene, fonts, full);
     }
@@ -507,6 +516,24 @@ impl Renderer {
                     }
                 }
             }
+            // Search matches, in window cells: rows where they came or went.
+            let mut marks: Vec<(u16, u16, u16, bool)> = Vec::new();
+            for p in scene.panes.iter() {
+                for m in &p.marks {
+                    if m.row < p.sy || m.row - p.sy >= p.h || m.b < p.sx || m.a - m.a.min(p.sx) >= p.w {
+                        continue;
+                    }
+                    let (a, b) = (m.a.max(p.sx) - p.sx, (m.b - p.sx).min(p.w - 1));
+                    marks.push((p.y + m.row - p.sy, p.x + a, p.x + b, m.current));
+                }
+            }
+            if marks != self.prev_marks {
+                for m in marks.iter().chain(self.prev_marks.iter()) {
+                    if (m.0 as usize) < rows {
+                        need[m.0 as usize] = true;
+                    }
+                }
+            }
             if self.on_screen.len() != rows {
                 need.iter_mut().for_each(|n| *n = true);
             }
@@ -553,7 +580,11 @@ impl Renderer {
                             .then_some((row_sel.start_x, row_sel.end_x));
                         ghostty_render_state_row_get(p.rs.rows, GhosttyRenderStateRowData_GHOSTTY_RENDER_STATE_ROW_DATA_CELLS, &mut p.rs.cells as *mut _ as *mut c_void);
                         let n0 = rd.runs.len();
-                        shade[y] |= read_cells(p.rs.cells, rd, &ctx, p.x, y as u16, selected, p.sx, p.w);
+                        // This row's search matches (marks are sorted by row).
+                        let row = (y - top) as u16 + p.sy;
+                        let first = p.marks.partition_point(|m| m.row < row);
+                        let last = p.marks.partition_point(|m| m.row <= row);
+                        shade[y] |= read_cells(p.rs.cells, rd, &ctx, p.x, y as u16, selected, &p.marks[first..last], p.sx, p.w);
                         // Past the terminal's columns, if it's narrower.
                         let end = if rd.runs.len() > n0 { rd.runs.last().map_or(x0, |r| r.1) } else { x0 };
                         if end < x1 {
@@ -641,12 +672,15 @@ impl Renderer {
             scene.decor_dirty.iter_mut().for_each(|d| *d = false);
             self.prev_cursor = cur;
             self.prev_hover = hover;
+            self.prev_marks = marks;
         }
     }
 }
 
 /// A terminal shown in part of the window (a tmux pane).
 pub struct PaneView<'a> {
+    /// Which pane (Panes' id).
+    pub id: u32,
     pub term: &'a Terminal,
     pub rs: &'a mut RenderState,
     /// Where, in window cells: the part of the pane in view.
@@ -667,6 +701,8 @@ pub struct PaneView<'a> {
     pub frozen: bool,
     /// The link under the mouse: window row, pane columns (inclusive).
     pub hover: Option<(u16, u16, u16)>,
+    /// Search matches to highlight, in the terminal's view, sorted by row.
+    pub marks: Vec<Mark>,
 }
 
 /// One cell of decoration: borders, titles, the status line.
@@ -731,7 +767,7 @@ fn resolve(ctx: &CellCtx, c: &GhosttyStyleColor, fallback: Rgb, bright: bool) ->
 // A row's cells from column `sx` (the first in view), `max_cols` of them,
 // at window column `x0`.
 #[allow(clippy::too_many_arguments)]
-unsafe fn read_cells(cells: GhosttyRenderStateRowCells, rd: &mut RowData, ctx: &CellCtx, x0: u16, y: u16, selected: Option<(u16, u16)>, sx: u16, max_cols: u16) -> bool {
+unsafe fn read_cells(cells: GhosttyRenderStateRowCells, rd: &mut RowData, ctx: &CellCtx, x0: u16, y: u16, selected: Option<(u16, u16)>, marks: &[Mark], sx: u16, max_cols: u16) -> bool {
     let cw = ctx.cw;
     let seg_px = x0 as i32 * cw;
     let mut x: u16 = 0;
@@ -773,6 +809,9 @@ unsafe fn read_cells(cells: GhosttyRenderStateRowCells, rd: &mut RowData, ctx: &
             };
             if flags & (1 << 4) != 0 {
                 std::mem::swap(&mut fg, &mut bg); // inverse
+            }
+            if let Some(m) = marks.iter().find(|m| x >= m.a && x <= m.b) {
+                (fg, bg) = (Rgb(0), if m.current { MATCH_SELECTED_BG } else { MATCH_BG });
             }
             let is_cursor = ctx.cur == Some((wx, y));
             if is_cursor && ctx.focused {

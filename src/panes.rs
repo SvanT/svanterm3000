@@ -78,6 +78,9 @@ pub trait Panes {
     fn can_scroll(&self, id: u32) -> bool;
     /// Scroll a pane's view by `rows` (up is negative).
     fn scroll(&mut self, id: u32, rows: isize);
+    /// Have a pane's history in its terminal, to search it (control mode
+    /// loads it from tmux; a direct terminal keeps none).
+    fn load_history(&mut self, _id: u32) {}
     /// The window got or lost the keyboard.
     fn focus(&mut self, gained: bool);
     /// A key the WM_CHAR path doesn't cover: Some(whether its WM_CHAR is to

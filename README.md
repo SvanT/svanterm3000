@@ -69,9 +69,29 @@ borders, titles and status line itself, so a flooding pane can't stall the
 others. Keys go to tmux by name and run its bindings. The mouse goes to
 panes that ask for it (vim, Claude Code); elsewhere it selects within a
 pane, opens links, and the wheel or Shift+PgUp/PgDn scroll the pane's
-history (its last 10,000 lines). Copy mode, menus and popups aren't shown
-yet; see `docs/control-mode-plan.md`. Keypress latency, CPU and memory are
+history (its last 10,000 lines), and Ctrl+Shift+F finds text in it (see
+Find, below). Copy mode, menus and popups aren't shown yet; see
+`docs/control-mode-plan.md`. Keypress latency, CPU and memory are
 measured with `tools\latency` (see its README).
+
+## Find
+
+Ctrl+Shift+F opens a find bar at the window's top right for the active
+pane. Matches are highlighted as you type (black on light yellow, the
+selected one on orange, Ghostty's colors); letters match either case.
+Enter or F3 goes to the next older match and scrolls to it, Shift+Enter or
+Shift+F3 to a newer one, Backspace (Ctrl: a word) and Ctrl+V edit the
+query, Esc or Ctrl+Shift+F closes it. While it's open, keys go to the bar;
+the mouse, Ctrl+C on a selection and Shift+PgUp/PgDn work as always. In
+control mode it searches the pane's last 10,000 lines of history (loaded
+when the bar opens); in normal mode tmux holds the history, so it searches
+the screen. tmux's own copy mode (`C-f`, `prefix [`) is untouched.
+
+Measured (`cargo test --release search_cost -- --ignored --nocapture`, a
+200-column terminal with 10,000 lines): a new query takes 16-20 ms, then
+each frame of new output 0.35 ms (0.7 ms at worst) to keep the matches
+current; with the bar closed drawing is unchanged (render benchmark within
+noise, 0 px differ).
 
 ## Renderer
 
