@@ -1104,3 +1104,128 @@ pub fn handoff(monitor: &str) {
         let _ = DestroyWindow(hwnd);
     }
 }
+
+// gpuprobe tearscan <monitor> <variant> [samples]: where on the screen a
+// present lands. A thread polls the monitor's scanline (D3DKMTGetScanLine)
+// with QPC times; each sample changes a full-width band of 40 rows at a
+// random moment of the refresh and presents it (with DXGI_PRESENT_ALLOW_TEARING
+// when the variant has "tear"), recording the scanline around the Present
+// call. Run under PresentMon (--qpc_time) for when each flip happened.
+// Variant as for lat, e.g. d3d11-seq-tear-max; gapN: N ms without presents
+// before each sample (the first key after a pause). GPUPROBE_OUT=<file>:
+// the samples go there, and the scanline trace to <file>.scan.
+pub fn tearscan(monitor: &str, variant: &str, samples: usize) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use windows::Wdk::Graphics::Direct3D::*;
+    unsafe {
+        let (hwnd, show, output) = setup(variant, monitor);
+        let Show::Swap { ctx, rtv, sc, tear, .. } = &show else { unreachable!() };
+        let mut rc = RECT::default();
+        let _ = GetClientRect(hwnd, &mut rc);
+        let mut origin = POINT::default();
+        let _ = ClientToScreen(hwnd, &mut origin);
+        let (whole, _) = monitor_rects(monitor);
+        // The screen line of the client area's first row.
+        let top_line = origin.y - whole.top;
+        let od = output.GetDesc().unwrap();
+        let mut open = D3DKMT_OPENADAPTERFROMGDIDISPLAYNAME { DeviceName: od.DeviceName, ..Default::default() };
+        assert!(D3DKMTOpenAdapterFromGdiDisplayName(&mut open).is_ok(), "D3DKMTOpenAdapterFromGdiDisplayName");
+        let (ha, src) = (open.hAdapter, open.VidPnSourceId);
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let stop2 = stop.clone();
+        let poller = std::thread::spawn(move || {
+            let mut v: Vec<(i64, u32, u8)> = Vec::with_capacity(2_000_000);
+            while !stop2.load(Ordering::Relaxed) {
+                let mut s = D3DKMT_GETSCANLINE { hAdapter: ha, VidPnSourceId: src, ..Default::default() };
+                let t0 = qpc();
+                let _ = D3DKMTGetScanLine(&mut s);
+                let t1 = qpc();
+                v.push(((t0 + t1) / 2, s.ScanLine, s.InVerticalBlank.0));
+                let until = t1 + 100; // ~10 µs
+                while qpc() < until {
+                    std::hint::spin_loop();
+                }
+            }
+            v
+        });
+        // The refresh period.
+        let _ = output.WaitForVBlank();
+        let v0 = qpc();
+        for _ in 0..60 {
+            let _ = output.WaitForVBlank();
+        }
+        let period = (qpc() - v0) as f64 / 60.0;
+        println!("refresh {:.3} ms, client {}x{} from screen line {top_line}, tear {tear}", qpc_ms(period as i64), rc.right, rc.bottom);
+        let band = 40;
+        let mut seed = qpc() as u64 | 1;
+        let mut rnd = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let present = |y: i32, g: u32, flags: DXGI_PRESENT| -> (i64, u32, i64, u32) {
+            let c = g as f32 / 255.0;
+            let r = RECT { left: 0, top: y, right: rc.right, bottom: y + band };
+            ctx.ClearView(rtv, &[c, c, c, 1.0], Some(&[r]));
+            let mut rects = [r];
+            let params = DXGI_PRESENT_PARAMETERS { DirtyRectsCount: 1, pDirtyRects: rects.as_mut_ptr(), pScrollRect: std::ptr::null_mut(), pScrollOffset: std::ptr::null_mut() };
+            let scan = || {
+                let mut s = D3DKMT_GETSCANLINE { hAdapter: ha, VidPnSourceId: src, ..Default::default() };
+                let _ = D3DKMTGetScanLine(&mut s);
+                s.ScanLine
+            };
+            let (t0, s0) = (qpc(), scan());
+            let _ = sc.Present1(0, flags, &params);
+            let (t1, s1) = (qpc(), scan());
+            (t0, s0, t1, s1)
+        };
+        // Onto the direct path: a present at every vblank for 2 s.
+        let promote = (2000.0 / qpc_ms(period as i64)) as usize;
+        for i in 0..promote {
+            let _ = output.WaitForVBlank();
+            present(rc.bottom / 2, GRAYS[i % 2], DXGI_PRESENT(0));
+            pump();
+        }
+        let flags = if *tear { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) };
+        let gap: u64 = variant.split('-').find_map(|o| o.strip_prefix("gap")).and_then(|n| n.parse().ok()).unwrap_or(0);
+        let mut out = Vec::new();
+        for i in 0..samples {
+            let until = std::time::Instant::now() + std::time::Duration::from_millis(gap);
+            while std::time::Instant::now() < until {
+                pump();
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            let _ = output.WaitForVBlank();
+            let at = qpc() + (rnd() * period) as i64;
+            let y = (rnd() * (rc.bottom - band) as f64) as i32;
+            while qpc() < at {
+                std::hint::spin_loop();
+            }
+            let (t0, s0, t1, s1) = present(y, 0x30 + (i as u32 % 2) * 0x30, flags);
+            out.push(format!("{i} {t0} {s0} {t1} {s1} {}", y + top_line));
+            // Two refreshes apart, presenting in between to stay direct.
+            for _ in 0..2 {
+                let _ = output.WaitForVBlank();
+                pump();
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+        let trace = poller.join().unwrap();
+        let max_line = trace.iter().map(|t| t.1).max().unwrap_or(0);
+        println!("{} samples, {} scanline readings, highest line {max_line}", out.len(), trace.len());
+        if let Ok(path) = std::env::var("GPUPROBE_OUT") {
+            let mut f = std::fs::File::create(&path).unwrap();
+            use std::io::Write;
+            writeln!(f, "# period_qpc {period} top_line {top_line} band {band} tear {tear}").unwrap();
+            for l in &out {
+                writeln!(f, "{l}").unwrap();
+            }
+            let mut f = std::io::BufWriter::new(std::fs::File::create(format!("{path}.scan")).unwrap());
+            for (t, l, vb) in &trace {
+                writeln!(f, "{t} {l} {vb}").unwrap();
+            }
+        }
+        let _ = DestroyWindow(hwnd);
+    }
+}

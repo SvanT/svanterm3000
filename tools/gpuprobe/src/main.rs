@@ -554,6 +554,11 @@ fn main() {
         lat::formats(which);
         return;
     }
+    if api == "tearscan" {
+        // gpuprobe tearscan <monitor> <variant> [samples]: see lat.rs.
+        lat::tearscan(which, monitor.unwrap_or("d3d11-seq-tear-max"), args.get(3).and_then(|s| s.parse().ok()).unwrap_or(200));
+        return;
+    }
     if api == "promote" {
         // gpuprobe promote <monitor> <phases> [variant]: see lat.rs.
         lat::promote(which, monitor.unwrap_or("10:300"), args.get(3).map_or("d3d11-seq", |s| s.as_str()));
