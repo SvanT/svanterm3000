@@ -232,6 +232,7 @@ thread_local! {
 impl App {
     fn send(&self, data: &[u8]) {
         if !data.is_empty() {
+            crate::presentlog::mark("send");
             self.ssh.send(ssh::Command::Data(self.id, data.to_vec()));
         }
     }

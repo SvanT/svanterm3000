@@ -369,6 +369,9 @@ impl Presenter for Comp {
             self.ctx.OMSetRenderTargets(None, None);
             self.ctx.Flush();
             let id = self.mgr.GetNextPresentId();
+            // Present submits the frame to the driver right here (~0.5 ms;
+            // a DXGI swap chain leaves that to a driver thread): measured,
+            // the frame still reaches the screen sooner than through DXGI.
             let r = self.surf.SetBuffer(&self.bufs[i].buf).and_then(|_| self.mgr.Present());
             if r.is_ok() {
                 crate::presentlog::present_numbered(crate::presentlog::now(), id);

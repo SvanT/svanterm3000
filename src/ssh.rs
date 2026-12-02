@@ -358,6 +358,7 @@ async fn shell(
     loop {
         tokio::select! {
             msg = rd.wait() => {
+                crate::presentlog::mark("ssh-read");
                 // Output already queued behind this message goes to the window
                 // as one chunk: in a flood the server sends small packets
                 // (measured with no tmux: ~336 bytes each, ~270k a second),
@@ -389,9 +390,11 @@ async fn shell(
             }
             cmd = rx.recv() => match cmd {
                 Some(ShellCommand::Data(d)) => {
+                    crate::presentlog::mark("ssh-write");
                     if wr.data(&d[..]).await.is_err() {
                         break;
                     }
+                    crate::presentlog::mark("ssh-written");
                 }
                 Some(ShellCommand::Resize(c, r)) => {
                     *size = (c, r);
