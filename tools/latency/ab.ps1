@@ -7,7 +7,7 @@
 # flood-beside (a flood right beside a narrow echo pane).
 # -Present gdi, d3d11, d3d11+dxgi, warp: one build, once per renderer
 # (SVRENDERER; "+dxgi": SVPRESENTER=dxgi).
-# -Modes normal, control: one build, attached to tmux normally and as a
+# -Modes normal, control: each build attached to tmux normally and/or as a
 # control-mode client (tmux -C, panes drawn by the app).
 # -Post: post the characters to the window (no focus needed, so the
 # keyboard stays free; the window must be unobscured), skipping the OS input
@@ -48,7 +48,9 @@ function Measure-Build([string]$exe, [string]$label, [int]$count, [string]$prese
     }
 }
 $builds = @(if ($Present) { $Present | ForEach-Object { @{ Exe = $Exe[0]; Present = $_; Name = $_ } } }
-          elseif ($Modes) { $Modes | ForEach-Object { @{ Exe = $Exe[0]; Present = $null; Name = $_; Control = $_ -eq 'control' } } }
+          elseif ($Modes) { foreach ($e in $Exe) { foreach ($m in $Modes) {
+              $name = if ($Exe.Count -gt 1) { "$(Split-Path (Split-Path (Split-Path $e)) -Leaf) $m" } else { $m }
+              @{ Exe = $e; Present = $null; Name = $name; Control = $m -eq 'control' } } } }
           else { $Exe | ForEach-Object { @{ Exe = $_; Present = $null; Name = Split-Path (Split-Path $_) -Leaf } } })
 "$Scenario, $Rounds round(s) of $Samples samples"
 if (-not $NoWarmUp) { Measure-Build $builds[0].Exe 'warm-up (ignore)' 10 $builds[0].Present ([bool]$builds[0].Control) | Out-Null }

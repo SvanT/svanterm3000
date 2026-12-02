@@ -307,6 +307,40 @@ impl Terminal {
     pub fn raw(&self) -> GhosttyTerminal {
         self.raw
     }
+
+    /// Keep up to `lines` of scrollback (roughly: whole pages are kept);
+    /// 0 keeps none and drops what's kept.
+    pub fn set_scrollback(&self, lines: usize) {
+        let (bytes, lines) = if lines == 0 { (0, usize::MAX) } else { (usize::MAX, lines) };
+        unsafe {
+            ghostty_terminal_set(self.raw, GhosttyTerminalOption_GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_BYTES, &bytes as *const usize as *const c_void);
+            ghostty_terminal_set(self.raw, GhosttyTerminalOption_GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_LINES, &lines as *const usize as *const c_void);
+        }
+    }
+
+    /// Move the view into the scrollback by `delta` rows (up is negative).
+    pub fn scroll(&mut self, delta: isize) {
+        let s = GhosttyTerminalScrollViewport { tag: GhosttyTerminalScrollViewportTag_GHOSTTY_TERMINAL_SCROLL_VIEWPORT_DELTA, value: GhosttyTerminalScrollViewportValue { delta } };
+        unsafe { ghostty_terminal_scroll_viewport(self.raw, s) };
+    }
+
+    pub fn scroll_to_bottom(&mut self) {
+        let s = GhosttyTerminalScrollViewport { tag: GhosttyTerminalScrollViewportTag_GHOSTTY_TERMINAL_SCROLL_VIEWPORT_BOTTOM, value: GhosttyTerminalScrollViewportValue { delta: 0 } };
+        unsafe { ghostty_terminal_scroll_viewport(self.raw, s) };
+    }
+
+    /// How far the view is scrolled back, in rows (0 at the bottom), and
+    /// how many rows of scrollback there are.
+    pub fn scrolled(&self) -> (u64, u64) {
+        unsafe {
+            let mut s: GhosttyTerminalScrollbar = std::mem::zeroed();
+            if ghostty_terminal_get(self.raw, GhosttyTerminalData_GHOSTTY_TERMINAL_DATA_SCROLLBAR, &mut s as *mut _ as *mut c_void) != GhosttyResult_GHOSTTY_SUCCESS {
+                return (0, 0);
+            }
+            let back = s.total.saturating_sub(s.len);
+            (back.saturating_sub(s.offset), back)
+        }
+    }
 }
 
 impl Drop for Terminal {
@@ -563,3 +597,4 @@ pub fn focus_report(gained: bool) -> Vec<u8> {
     }
     Vec::new()
 }
+

@@ -48,7 +48,8 @@ draws what tmux describes, with nothing of our own design yet.
   string; in tmux 3.8 a normal client's `#{window_layout}` is JSON.
 - **Panes** (`mod.rs`): a libghostty terminal per pane, replies off,
   seeded in one command line (both screens with `capture-pane -e -N`,
-  then cursor and mouse modes) on attach, on resize and after a `%pause`
+  then the cursor and `#{pane_private_modes}`: mouse, focus, bracketed
+  paste, cursor keys) on attach, on resize and after a `%pause`
   (`pause-after=1`, continued at once).
 - **Drawing** (`render.rs` `draw_scene`): the panes at their places with
   `window-style`/`window-active-style` backgrounds; borders with tmux 3.8's
@@ -65,12 +66,45 @@ draws what tmux describes, with nothing of our own design yet.
   (labels and `-I` input expanded by tmux, `%%` templates); bindings for
   UI tmux doesn't show a control client (copy mode, choose-tree, menus,
   popups) say so in the status line instead.
-- **Mouse and paste**: a click selects a pane; paste goes through a tmux
-  buffer (`set-buffer` + `paste-buffer -p -d`, so bracketed paste follows
-  the pane), with its quoting checked against tmux's own parser.
+- **Paste** goes through a tmux buffer (`set-buffer` + `paste-buffer -p
+  -d`, so bracketed paste follows the pane), with its quoting checked
+  against tmux's own parser.
+- **Mouse** (per pane, as tmux's default mouse bindings do it): any button
+  selects the pane under it. A pane whose program asked for the mouse (vim,
+  Claude Code) gets its events, encoded for the pane's own cells and sent
+  with `send-keys -H` (presses, releases, drags, wheel; motion once per
+  cell); Shift keeps the mouse local. Otherwise the left button selects
+  within the pane (drag, double and triple click), Ctrl+C copies, a click
+  opens a link and hovering underlines it.
+- **Scrollback**: the wheel (3 rows a notch) and Shift+PgUp/PgDn (a page,
+  the pane under the mouse or the active one) scroll a pane's history; in
+  an alternate screen without the mouse (less, man) the wheel sends Up/Down
+  as normal mode does. The first scroll back loads the last 10,000 lines
+  of tmux's history (`capture-pane -J`, wrapped lines joined so the pane
+  wraps them again; tmux takes ~30 ms for 10,000 lines, ~240 ms for its
+  100,000 and holds up every client meanwhile, so not the whole of it).
+  Until then panes keep no scrollback: it would go unused, and keeping it
+  cost ~25% more parse time in a flood. The position shows at the pane's
+  top right in `mode-style`, like copy mode's. Typing or pasting returns
+  the active pane to the bottom; a reseed (resize, `%continue`) drops the
+  history and the next scroll loads it again.
+- **Focus**: tmux counts a control client as always focused and sends
+  `\e[I`/`\e[O` itself when panes change (with `focus-events` on); the
+  window gaining or losing focus is sent to the active pane, if its program
+  asked for mode 1004.
 
-Not yet: scrollback, selection and copy, mouse events into panes (vim,
-Claude Code), focus events, the wheel, multi-line status, and phase 2.
+Not yet: scrolling further back than 10,000 lines, dragging borders,
+tmux's right-click menus and middle-click paste, multi-line status, and
+phase 2.
+
+Checked live (mouse input posted to the window, a throwaway tmux server):
+reports arrive in the pane with its own coordinates (cell 5,3 as SGR
+`6;4`), wheel and focus reports too; the wheel moves `less` by 3 rows a
+notch; history loads on the first notch and shows `[6/2953]`, scrolls to
+its top and back; selections stay in their pane, scrolled or not. Not
+checked live: hover (a posted mouse move gets an immediate
+WM_MOUSELEAVE), Ctrl+C (the clipboard), Shift+PgUp (posted keys don't
+carry Shift).
 
 **Measured** (2026-12-02, `ab.ps1 -Modes normal, control -Post`, the same
 build both ways, 3 rounds of 30 samples, keypress to screen on the 240 Hz
@@ -81,6 +115,9 @@ panel):
 | idle | 8.7-9.3 / 12.5 ms | 8.9-9.7 / 14.3 ms | 1% / 1% |
 | base64 flood below | 10.9-12.2 / 28 ms | 11.0-12.2 / 27 ms | 27-34% / 37-41% |
 | flood beside | 11.2-11.6 / 21 ms | 11.9-12.6 / 26 ms | 27-32% / 40-47% |
+
+- Mouse and scrollback (A/B against the build before them, control mode,
+  base64 flood, 3 rounds): p50 17.5-20.1 vs 16.8-20.9 ms, CPU 21-22% both.
 
 - Same latency. The flood stalls normal mode had in `ccprobe.ps1` (88-94
   ms) didn't show at these window sizes, so there's nothing to win back
@@ -97,6 +134,13 @@ panel):
   big window (with 512 KB tmux fell behind: p50 60-127 ms). The connection
   is shared by all windows, so it gets 512 KB when control mode is
   configured (`ssh::WINDOW_CONTROL`), 2 MB otherwise.
+- On the 4K (60 Hz, so results come in ~16.7 ms frames), same runs:
+  idle 16.4-19.9 vs 16.3-16.6 ms p50; flood below normal 20.6-22.2 p50,
+  max 30-42 ms, control 16.5-18.1 p50, max 27-28 ms; flood beside
+  17.6-18.1 vs 16.2-19.1 p50, max 23-30 vs 23-29 ms. No stalls in either
+  mode: normal mode's tmux never fell behind in the app (it did in
+  `ccprobe.ps1`'s raw pipes). So control mode's case is the per-pane
+  features, not latency.
 - Startup race in the tools, not the app: a test server killed while
   flooding takes seconds to exit, and a new one on its socket meanwhile
   ended with "server exited unexpectedly"; `Stop-RemoteTmux` now waits

@@ -604,7 +604,7 @@ impl Renderer {
             for (p, (_, colors)) in scene.panes.iter_mut().zip(&infos) {
                 let def_fg = p.fg.map_or_else(|| rgb(colors.foreground), Rgb);
                 let def_bg = p.bg.map_or_else(|| rgb(colors.background), Rgb);
-                let ctx = CellCtx { palette: &colors.palette, def_fg, def_bg, cw, focused: self.focused, cur, hover: None };
+                let ctx = CellCtx { palette: &colors.palette, def_fg, def_bg, cw, focused: self.focused, cur, hover: p.hover };
                 let (top, bottom) = (p.y as usize, (p.y as usize + p.h as usize).min(rows));
                 let (x0, x1) = (p.x as i32 * cw, (p.x as i32 + p.w as i32) * cw);
                 for y in top..bottom.max(top) {
@@ -616,8 +616,13 @@ impl Renderer {
                 let mut y = top;
                 while y < bottom && ghostty_render_state_row_iterator_next(p.rs.rows) {
                     if need[y] {
+                        let mut row_sel: GhosttyRenderStateRowSelection = std::mem::zeroed();
+                        row_sel.size = std::mem::size_of::<GhosttyRenderStateRowSelection>();
+                        let selected = (ghostty_render_state_row_get(p.rs.rows, GhosttyRenderStateRowData_GHOSTTY_RENDER_STATE_ROW_DATA_SELECTION, &mut row_sel as *mut _ as *mut c_void)
+                            == GhosttyResult_GHOSTTY_SUCCESS)
+                            .then_some((row_sel.start_x, row_sel.end_x));
                         ghostty_render_state_row_get(p.rs.rows, GhosttyRenderStateRowData_GHOSTTY_RENDER_STATE_ROW_DATA_CELLS, &mut p.rs.cells as *mut _ as *mut c_void);
-                        shade[y] |= read_cells(p.rs.cells, &mut frame[y], &ctx, p.x, y as u16, None, p.w);
+                        shade[y] |= read_cells(p.rs.cells, &mut frame[y], &ctx, p.x, y as u16, selected, p.w);
                     }
                     y += 1;
                 }
@@ -627,6 +632,9 @@ impl Renderer {
                     continue;
                 }
                 let line = &scene.decor[yi * cols..(yi + 1) * cols];
+                // Decoration over a pane (a message over its last row, a
+                // scroll position) hides the pane's text there.
+                rd.cells.retain(|c| line.get((c.px / cw) as usize).is_none_or(|d| d.is_none()));
                 for (x, d) in line.iter().enumerate() {
                     let Some(d) = d else { continue };
                     let span = if d.wide { 2 } else { 1 };
@@ -681,6 +689,8 @@ pub struct PaneView<'a> {
     pub cursor: bool,
     /// Keep showing what was last drawn (its program holds the screen).
     pub frozen: bool,
+    /// The link under the mouse: window row, pane columns (inclusive).
+    pub hover: Option<(u16, u16, u16)>,
 }
 
 /// One cell of decoration: borders, titles, the status line.

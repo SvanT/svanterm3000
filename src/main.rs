@@ -229,9 +229,21 @@ struct App {
     // made a selection there: a plain click opens a link on release.
     press_cell: Option<(u16, u16)>,
     press_selected: bool,
+    // Control mode: the pane the mouse buttons went down in (drags and
+    // releases go to it), and the last motion reported (pane, cell, buttons).
+    mouse_pane: Option<u32>,
+    last_motion: Option<(u32, u16, u16, u8)>,
     // tmux control mode: the panes, layout and status line (then `term`
     // isn't used).
     tmux: Option<tmux::Client>,
+}
+
+// A window pixel in a pane (control mode), clamped to it: the pane's cell
+// and pixel.
+fn pane_point(r: tmux::layout::Rect, x: i32, y: i32, cw: i32, ch: i32) -> (u16, u16, i32, i32) {
+    let px = (x - r.x as i32 * cw).clamp(0, (r.w as i32 * cw - 1).max(0));
+    let py = (y - r.y as i32 * ch).clamp(0, (r.h as i32 * ch - 1).max(0));
+    ((px / cw) as u16, (py / ch) as u16, px, py)
 }
 
 // Names as the old app made them: screenshots get pasted-<ms>-<n>.<ext>,
@@ -578,6 +590,21 @@ impl App {
         let mods = Self::mods();
         let ctrl = mods as u32 & GHOSTTY_MODS_CTRL != 0;
         let shift = mods as u32 & GHOSTTY_MODS_SHIFT != 0;
+        if let Some(t) = self.tmux.as_mut() {
+            if vk == b'C' as u16 && ctrl && !shift && t.has_selection() {
+                if let Some(text) = t.selection_text() {
+                    clipboard::set_text(self.hwnd, &text);
+                }
+                t.clear_selection(None);
+                self.draw(true);
+                self.suppress_char = true;
+                return true;
+            }
+            let alt = mods as u32 & GHOSTTY_MODS_ALT != 0;
+            if shift && !ctrl && !alt && (vk == VK_PRIOR.0 || vk == VK_NEXT.0) && self.tmux_page(vk == VK_PRIOR.0) {
+                return true;
+            }
+        }
         // Control mode: keys by their tmux names (tmux runs its bindings
         // and encodes them for the pane).
         if self.tmux.is_some() && !(vk == b'N' as u16 && ctrl && shift) && !(vk == b'V' as u16 && ctrl) {
@@ -689,6 +716,10 @@ impl App {
 
     fn on_focus(&mut self, gained: bool) {
         self.renderer.focused = gained;
+        if let Some(t) = self.tmux.as_mut() {
+            t.focus(gained);
+            self.flush_tmux();
+        }
         if self.tmux.is_none() && self.term.mode(1004) {
             self.send(&ghostty::focus_report(gained));
         }
@@ -713,15 +744,8 @@ impl App {
 
     // bit: 0 left, 1 middle, 2 right
     fn on_button(&mut self, bit: u8, down: bool, x: i32, y: i32) {
-        // Control mode, for now: a click makes a pane the active one.
         if self.tmux.is_some() {
-            if down && bit == 0 {
-                let (col, row) = self.cell_at(x, y);
-                if let Some(t) = self.tmux.as_mut() {
-                    t.click(col, row);
-                }
-                self.tmux_input();
-            }
+            self.tmux_button(bit, down, x, y);
             return;
         }
         let button = [GhosttyMouseButton_GHOSTTY_MOUSE_BUTTON_LEFT, GhosttyMouseButton_GHOSTTY_MOUSE_BUTTON_MIDDLE, GhosttyMouseButton_GHOSTTY_MOUSE_BUTTON_RIGHT][bit as usize];
@@ -768,6 +792,7 @@ impl App {
     // would open it (not while a program has the mouse, not mid-drag).
     fn update_hover(&mut self, x: i32, y: i32) {
         if self.tmux.is_some() {
+            self.tmux_hover(x, y);
             return;
         }
         let hover = if self.buttons == 0 && !self.term.mouse_tracking() && x >= 0 && y >= 0 {
@@ -781,14 +806,19 @@ impl App {
             self.draw(false);
         }
         if hover.is_some() {
-            // Hear about the mouse leaving, to drop the underline.
-            let mut tme = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: self.hwnd, dwHoverTime: 0 };
-            let _ = unsafe { TrackMouseEvent(&mut tme) };
+            self.track_leave();
         }
+    }
+
+    // Hear about the mouse leaving, to drop a link's underline.
+    fn track_leave(&self) {
+        let mut tme = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: self.hwnd, dwHoverTime: 0 };
+        let _ = unsafe { TrackMouseEvent(&mut tme) };
     }
 
     fn on_move(&mut self, x: i32, y: i32) {
         if self.tmux.is_some() {
+            self.tmux_move(x, y);
             return;
         }
         self.update_hover(x, y);
@@ -813,6 +843,7 @@ impl App {
     // notches > 0 is up.
     fn on_wheel(&mut self, notches: i32, x: i32, y: i32) {
         if self.tmux.is_some() {
+            self.tmux_wheel(notches, x, y);
             return;
         }
         let shift = Self::mods() as u32 & GHOSTTY_MODS_SHIFT != 0;
@@ -830,6 +861,211 @@ impl App {
                 self.send(&bytes);
             }
         }
+    }
+
+    // Control mode's mouse, per pane: like the normal mode's for one
+    // terminal, with the pane's cells and pixels. A program that asked for
+    // the mouse gets its events (straight from here, as tmux's default
+    // mouse bindings pass them on); otherwise the left button selects, a
+    // click opens a link and the wheel scrolls the pane's history.
+    fn tmux_button(&mut self, bit: u8, down: bool, x: i32, y: i32) {
+        let shift = Self::mods() as u32 & GHOSTTY_MODS_SHIFT != 0;
+        let (col, row) = self.cell_at(x, y);
+        let (cw, ch) = (self.fonts.cell_w, self.fonts.cell_h);
+        let Some(t) = self.tmux.as_mut() else { return };
+        if down {
+            if self.buttons == 0 {
+                let hit = t.pane_at(col, row).map(|h| h.0);
+                self.mouse_pane = hit;
+                // Shift forces local selection, as in normal mode.
+                self.reporting = !shift && hit.and_then(|id| t.pane(id)).is_some_and(|p| p.term.mouse_tracking());
+                if let Some(id) = hit {
+                    t.select(id);
+                }
+                unsafe { SetCapture(self.hwnd) };
+            }
+            self.buttons |= 1 << bit;
+        } else {
+            self.buttons &= !(1 << bit);
+            if self.buttons == 0 {
+                let _ = unsafe { ReleaseCapture() };
+            }
+        }
+        let Some(id) = self.mouse_pane else {
+            self.tmux_input();
+            return;
+        };
+        if self.reporting {
+            let button = [GhosttyMouseButton_GHOSTTY_MOUSE_BUTTON_LEFT, GhosttyMouseButton_GHOSTTY_MOUSE_BUTTON_MIDDLE, GhosttyMouseButton_GHOSTTY_MOUSE_BUTTON_RIGHT][bit as usize];
+            let action = if down { GhosttyMouseAction_GHOSTTY_MOUSE_ACTION_PRESS } else { GhosttyMouseAction_GHOSTTY_MOUSE_ACTION_RELEASE };
+            self.pane_report(id, action, Some(button), x, y);
+            if let Some(r) = self.tmux.as_ref().and_then(|t| t.pane_rect(id)) {
+                let (pc, pr, _, _) = pane_point(r, x, y, cw, ch);
+                self.last_motion = Some((id, pc, pr, self.buttons));
+            }
+            self.tmux_input();
+            return;
+        }
+        if bit != 0 {
+            self.tmux_input();
+            return;
+        }
+        let Some(r) = t.pane_rect(id) else { return };
+        let (pc, pr, px, py) = pane_point(r, x, y, cw, ch);
+        let now = self.started.elapsed().as_nanos() as u64;
+        let repeat = unsafe { GetDoubleClickTime() } as u64 * 1_000_000;
+        let geo = (r.w as u32, cw as u32, r.h as u32 * ch as u32);
+        if down {
+            t.clear_selection(Some(id));
+        }
+        let mut redraw = false;
+        if let Some(p) = t.pane(id) {
+            let kind = if down { ghostty::GestureKind::Press } else { ghostty::GestureKind::Release };
+            let sel = p.gesture.event(&p.term, kind, pc, pr, px as f64, py as f64, now, repeat, geo);
+            if down {
+                // A single click clears; a double or triple click selects.
+                self.press_cell = Some((pc, pr));
+                self.press_selected = sel.is_some();
+                p.term.set_selection(sel.as_ref());
+                redraw = true;
+            } else if self.press_cell == Some((pc, pr)) && !self.press_selected && !p.term.has_selection() {
+                if let Some(uri) = p.term.link_at(pc, pr, r.w) {
+                    open_link(&uri);
+                }
+            }
+        }
+        self.tmux_input();
+        if redraw {
+            self.draw(true);
+        }
+    }
+
+    // A mouse report to a pane's program, at a window pixel.
+    fn pane_report(&mut self, id: u32, action: GhosttyMouseAction, button: Option<GhosttyMouseButton>, x: i32, y: i32) {
+        let (cw, ch) = (self.fonts.cell_w, self.fonts.cell_h);
+        let Some(t) = self.tmux.as_mut() else { return };
+        let Some(r) = t.pane_rect(id) else { return };
+        let (_, _, px, py) = pane_point(r, x, y, cw, ch);
+        let g = ghostty::MouseGeometry { width: r.w as u32 * cw as u32, height: r.h as u32 * ch as u32, cell_w: cw as u32, cell_h: ch as u32 };
+        let Some(p) = t.pane(id) else { return };
+        let bytes = self.mouse.encode(&p.term, action, button, self.buttons != 0, px as f32, py as f32, Self::mods(), &g);
+        t.send_bytes(id, &bytes);
+    }
+
+    fn tmux_move(&mut self, x: i32, y: i32) {
+        self.update_hover(x, y);
+        let (col, row) = self.cell_at(x, y);
+        let (cw, ch) = (self.fonts.cell_w, self.fonts.cell_h);
+        let Some(t) = self.tmux.as_mut() else { return };
+        // The pane a held button went down in, or the one under the mouse.
+        let (id, r) = match self.mouse_pane.filter(|_| self.buttons != 0) {
+            Some(id) => match t.pane_rect(id) {
+                Some(r) => (id, r),
+                None => return,
+            },
+            None => match t.pane_at(col, row) {
+                Some(h) => h,
+                None => return,
+            },
+        };
+        let (pc, pr, px, py) = pane_point(r, x, y, cw, ch);
+        let tracking = t.pane(id).is_some_and(|p| p.term.mouse_tracking());
+        if tracking && (self.reporting || self.buttons == 0) && !(self.buttons == 0 && Self::mods() as u32 & GHOSTTY_MODS_SHIFT != 0) {
+            // One report per cell moved into (tmux reports by cell too).
+            let at = Some((id, pc, pr, self.buttons));
+            if at == self.last_motion {
+                return;
+            }
+            self.last_motion = at;
+            let held = [GhosttyMouseButton_GHOSTTY_MOUSE_BUTTON_LEFT, GhosttyMouseButton_GHOSTTY_MOUSE_BUTTON_MIDDLE, GhosttyMouseButton_GHOSTTY_MOUSE_BUTTON_RIGHT]
+                .into_iter()
+                .enumerate()
+                .find(|(i, _)| self.buttons & (1 << i) != 0)
+                .map(|(_, b)| b);
+            self.pane_report(id, GhosttyMouseAction_GHOSTTY_MOUSE_ACTION_MOTION, held, x, y);
+            self.tmux_input();
+        } else if !self.reporting && self.buttons & 1 != 0 {
+            let now = self.started.elapsed().as_nanos() as u64;
+            let geo = (r.w as u32, cw as u32, r.h as u32 * ch as u32);
+            let mut redraw = false;
+            if let Some(p) = t.pane(id) {
+                if let Some(sel) = p.gesture.event(&p.term, ghostty::GestureKind::Drag, pc, pr, px as f64, py as f64, now, 0, geo) {
+                    p.term.set_selection(Some(&sel));
+                    redraw = true;
+                }
+            }
+            if redraw {
+                self.draw(true);
+            }
+        }
+    }
+
+    // Underline the link under the mouse in a pane, when a click would open
+    // it.
+    fn tmux_hover(&mut self, x: i32, y: i32) {
+        let (col, row) = self.cell_at(x, y);
+        let buttons = self.buttons;
+        let Some(t) = self.tmux.as_mut() else { return };
+        let hover = if buttons == 0 && x >= 0 && y >= 0 {
+            t.pane_at(col, row).and_then(|(id, r)| {
+                let p = t.pane(id)?;
+                if p.term.mouse_tracking() {
+                    return None;
+                }
+                let (pc, pr) = (col - r.x, row - r.y);
+                p.term.link_span(pc, pr, r.w).map(|(_, a, b)| (id, pr, a, b))
+            })
+        } else {
+            None
+        };
+        t.set_hover(hover);
+        let changed = t.changed;
+        if changed {
+            self.request_draw();
+        }
+        if hover.is_some() {
+            self.track_leave();
+        }
+    }
+
+    // notches > 0 is up.
+    fn tmux_wheel(&mut self, notches: i32, x: i32, y: i32) {
+        let shift = Self::mods() as u32 & GHOSTTY_MODS_SHIFT != 0;
+        let (col, row) = self.cell_at(x, y);
+        let Some(t) = self.tmux.as_mut() else { return };
+        let Some((id, _)) = t.pane_at(col, row) else { return };
+        let Some(p) = t.pane(id) else { return };
+        if p.term.mouse_tracking() && !shift {
+            let button = if notches > 0 { GhosttyMouseButton_GHOSTTY_MOUSE_BUTTON_FOUR } else { GhosttyMouseButton_GHOSTTY_MOUSE_BUTTON_FIVE };
+            for _ in 0..notches.abs() {
+                self.pane_report(id, GhosttyMouseAction_GHOSTTY_MOUSE_ACTION_PRESS, Some(button), x, y);
+            }
+        } else if p.term.alt_screen() {
+            // As in normal mode: arrow keys (3 a notch), here encoded by tmux.
+            let key = if notches > 0 { "Up" } else { "Down" };
+            t.send_pane_keys(id, &vec![key; notches.unsigned_abs() as usize * 3]);
+        } else {
+            t.scroll(id, -(notches as isize) * 3);
+        }
+        self.tmux_input();
+    }
+
+    // Shift+PgUp/PgDn: a page of history in the pane under the mouse (or
+    // the active one), unless its program has the alternate screen up.
+    fn tmux_page(&mut self, up: bool) -> bool {
+        let mut pt = POINT::default();
+        let under = unsafe { GetCursorPos(&mut pt).is_ok() && ScreenToClient(self.hwnd, &mut pt).as_bool() && pt.x >= 0 && pt.y >= 0 && pt.x < self.renderer.w && pt.y < self.renderer.h };
+        let (col, row) = self.cell_at(pt.x, pt.y);
+        let Some(t) = self.tmux.as_mut() else { return false };
+        let Some(id) = under.then(|| t.pane_at(col, row).map(|h| h.0)).flatten().or(t.active_pane()) else { return false };
+        let Some(r) = t.pane_rect(id) else { return false };
+        if t.pane(id).is_none_or(|p| p.term.alt_screen()) {
+            return false;
+        }
+        let page = r.h.saturating_sub(1).max(1) as isize;
+        t.scroll(id, if up { -page } else { page });
+        self.tmux_input();
+        true
     }
 
     fn on_char(&mut self, unit: u16, alt: bool) {
@@ -970,7 +1206,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             }
             WM_SETCURSOR if (lp.0 & 0xffff) as u32 == HTCLIENT => {
                 let mut on_link = false;
-                with_app(&mut |app| on_link = app.renderer.hover.is_some());
+                with_app(&mut |app| on_link = app.renderer.hover.is_some() || app.tmux.as_ref().is_some_and(|t| t.hover()));
                 SetCursor(LoadCursorW(None, if on_link { IDC_HAND } else { IDC_IBEAM }).unwrap_or_default());
                 LRESULT(1)
             }
@@ -1407,6 +1643,8 @@ fn open_window() -> bool {
                     settled: (0, 0),
                     started: Instant::now(),
                     press_cell: None,
+                    mouse_pane: None,
+                    last_motion: None,
                     press_selected: false,
                     cloaked: true,
                     tmux,

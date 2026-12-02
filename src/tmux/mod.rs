@@ -27,6 +27,13 @@ use style::{Color, Style};
 /// this is drawn anyway.
 const HOLD_TIMEOUT: Duration = Duration::from_millis(1000);
 
+/// Lines of a pane's history loaded when it's first scrolled back (tmux
+/// takes ~30 ms for 10000 lines and ~240 ms for 100000, and holds up
+/// every client meanwhile). Until then a pane's terminal keeps no
+/// scrollback: it would go unused (the first scroll loads tmux's), and
+/// costs memory and ~25% more parsing time in a flood.
+const HISTORY: usize = 10000;
+
 pub struct Pane {
     pub term: Terminal,
     pub rs: RenderState,
@@ -40,10 +47,23 @@ pub struct Pane {
     held: Rc<StdCell<Option<Instant>>>,
     // Its pane-border-format, expanded.
     title: String,
+    pub gesture: ghostty::SelectionGesture,
+    // tmux's history is in the terminal's scrollback (loaded on the first
+    // scroll back; a new seed drops it).
+    history: bool,
+    // Rows to scroll once the history is in (up is negative).
+    scroll_wanted: isize,
+}
+
+impl Drop for Pane {
+    fn drop(&mut self) {
+        self.gesture.free(&self.term);
+    }
 }
 
 #[derive(Default)]
 struct Seed {
+    history: Option<Vec<Vec<u8>>>,
     alt: Vec<Vec<u8>>,
     screen: Vec<Vec<u8>>,
 }
@@ -66,6 +86,7 @@ enum Req {
     Windows,
     Status,
     Titles,
+    SeedHistory(u32),
     SeedAlt(u32),
     SeedScreen(u32),
     SeedState(u32),
@@ -81,8 +102,10 @@ struct Styles {
     border_active: Style,
     status: Style,
     message: Style,
+    mode: Style,
     prefix: String,
     prefix2: String,
+    focus_events: bool,
 }
 
 enum PromptKind {
@@ -128,6 +151,10 @@ pub struct Client {
     decor_dirty: Vec<bool>,
     prompt_cursor: Option<(u16, u16)>,
     palette: [u32; 256],
+    // The link under the mouse: its pane, row and columns (inclusive).
+    hover: Option<(u32, u16, u16, u16)>,
+    // Each scrolled-back pane's position, as shown at its top right.
+    positions: Vec<(u32, u64, u64)>,
     // Something shown changed: draw. Panes moved: read every row again.
     pub changed: bool,
     pub moved: bool,
@@ -136,7 +163,8 @@ pub struct Client {
 
 // The options shown, in one format; message-style last: it can hold
 // formats with | in them.
-const STYLES: &str = "#{window-style}|#{window-active-style}|#{pane-border-style}|#{pane-active-border-style}|#{status-style}|#{prefix}|#{prefix2}|#{pane-border-status}|#{status}|#{status-position}|#{message-style}";
+const STYLES: &str = "#{window-style}|#{window-active-style}|#{pane-border-style}|#{pane-active-border-style}|#{status-style}|#{prefix}|#{prefix2}|#{pane-border-status}|#{status}|#{status-position}|#{focus-events}|#{mode-style}|#{message-style}";
+const STYLE_FIELDS: usize = 13;
 
 impl Client {
     /// `on_hold` hears of a pane's program starting to hold its screen.
@@ -168,6 +196,8 @@ impl Client {
             decor_dirty: Vec::new(),
             prompt_cursor: None,
             palette: ghostty::xterm_palette(),
+            hover: None,
+            positions: Vec::new(),
             changed: true,
             moved: true,
             on_hold,
@@ -431,6 +461,11 @@ impl Client {
                 }
                 self.rebuild_decor();
             }
+            Req::SeedHistory(id) => {
+                if let Some(p) = self.panes.get_mut(&id) {
+                    p.seed.history = Some(if error { Vec::new() } else { body });
+                }
+            }
             Req::SeedAlt(id) => {
                 if let Some(p) = self.panes.get_mut(&id) {
                     p.seed.alt = if error { Vec::new() } else { body };
@@ -447,6 +482,9 @@ impl Client {
                 if let Some(p) = self.panes.get_mut(&id) {
                     p.seeding = p.seeding.saturating_sub(1);
                     apply_seed(p, &state, cell);
+                    if p.history && p.seeding == 0 {
+                        p.term.scroll(std::mem::take(&mut p.scroll_wanted));
+                    }
                     self.changed = true;
                     self.moved = true;
                 }
@@ -472,8 +510,8 @@ impl Client {
             return;
         }
         self.styles_raw = line.to_string();
-        let f: Vec<&str> = line.splitn(11, '|').collect();
-        if f.len() >= 11 {
+        let f: Vec<&str> = line.splitn(STYLE_FIELDS, '|').collect();
+        if f.len() >= STYLE_FIELDS {
             let st = |s: &str, base: Style| {
                 let mut v = base;
                 style::apply(&mut v, s, &base);
@@ -486,9 +524,12 @@ impl Client {
                 border: st(f[2], Style::default()),
                 border_active: st(f[3], Style::default()),
                 status,
-                message: st(f[10], Style::default()),
+                message: st(f[12], Style::default()),
+                mode: st(f[11], Style::default()),
                 prefix: f[5].to_string(),
                 prefix2: f[6].to_string(),
+                // A flag option: 1 in a format.
+                focus_events: f[10] == "1" || f[10] == "on",
             };
             let titles = match f[7] {
                 "top" => Titles::Top,
@@ -579,20 +620,40 @@ impl Client {
             },
         );
         term.resize(size.0, size.1, self.cell.0, self.cell.1);
-        Pane { term, rs: RenderState::new(), size, seeding: 0, seed: Seed::default(), held, title: String::new() }
+        Pane {
+            term,
+            rs: RenderState::new(),
+            size,
+            seeding: 0,
+            seed: Seed::default(),
+            held,
+            title: String::new(),
+            gesture: ghostty::SelectionGesture::new(),
+            history: false,
+            scroll_wanted: 0,
+        }
     }
 
     // Ask for a pane's screen (and the normal screen behind an alternate
     // one) with its cursor and modes, in one go: no output in between.
     fn seed(&mut self, id: u32) {
+        self.seed_with(id, false);
+    }
+
+    // A seed, and with `history` the last HISTORY lines of tmux's history
+    // too (wrapped lines joined: the terminal wraps them again).
+    fn seed_with(&mut self, id: u32, history: bool) {
         let Some(p) = self.panes.get_mut(&id) else { return };
         p.seeding += 1;
-        self.out.extend_from_slice(
-            format!(
-                "capture-pane -p -e -N -a -q -t %{id} ; capture-pane -p -e -N -t %{id} ; display-message -p -t %{id} '#{{alternate_on}} #{{cursor_x}} #{{cursor_y}} #{{cursor_flag}} #{{mouse_standard_flag}} #{{mouse_button_flag}} #{{mouse_all_flag}} #{{mouse_sgr_flag}} #{{mouse_utf8_flag}} #{{pane_width}} #{{pane_height}}'\n"
-            )
-            .as_bytes(),
-        );
+        let mut line = String::new();
+        if history {
+            line.push_str(&format!("capture-pane -p -e -J -S -{HISTORY} -E -1 -t %{id} ; "));
+            self.reqs.push_back(Req::SeedHistory(id));
+        }
+        line.push_str(&format!(
+            "capture-pane -p -e -N -a -q -t %{id} ; capture-pane -p -e -N -t %{id} ; display-message -p -t %{id} '#{{alternate_on}} #{{cursor_x}} #{{cursor_y}} #{{cursor_flag}} #{{pane_width}} #{{pane_height}} #{{pane_private_modes}}'\n"
+        ));
+        self.out.extend_from_slice(line.as_bytes());
         self.reqs.extend([Req::SeedAlt(id), Req::SeedScreen(id), Req::SeedState(id)]);
     }
 
@@ -649,6 +710,8 @@ impl Client {
 
     /// What to draw: the current window's panes, the decoration.
     pub fn scene(&mut self) -> Scene<'_> {
+        // Scroll positions move with output (and switching windows).
+        self.update_positions();
         let (window, window_active) = (self.styles.window, self.styles.window_active);
         let resolve_bg = |s: &Style| match s.bg {
             Color::Default => None,
@@ -668,9 +731,11 @@ impl Client {
         let prompt = self.prompt_cursor.is_some();
         let mut panes: Vec<(&u32, &mut Pane)> = self.panes.iter_mut().filter(|(id, _)| rects.iter().any(|(r, _)| r == *id)).collect();
         panes.sort_by_key(|(id, _)| rects.iter().position(|(r, _)| r == *id));
+        let hover = self.hover;
         for (id, p) in panes {
             let r = rects.iter().find(|(i, _)| i == id).unwrap().1;
             let is_active = active == Some(*id);
+            let hover = hover.filter(|h| h.0 == *id).map(|(_, row, a, b)| (r.y + top + row, a, b));
             let frozen = p.held.get().is_some_and(|t| t.elapsed() < HOLD_TIMEOUT);
             views.push(PaneView {
                 term: &p.term,
@@ -683,6 +748,7 @@ impl Client {
                 bg: if is_active { bg_act } else { bg_in },
                 cursor: is_active && !prompt,
                 frozen,
+                hover,
             });
         }
         if std::mem::take(&mut self.moved) {
@@ -807,6 +873,19 @@ impl Client {
                 }
             }
         }
+        // Scrolled-back panes' positions, at their top right.
+        for &(id, back, total) in &self.positions {
+            let Some(r) = self.pane_rect(id) else { continue };
+            let text = format!("[{back}/{total}]");
+            let n = text.chars().count();
+            if (r.w as usize) < n || (r.y as usize) >= rows {
+                continue;
+            }
+            let x0 = (r.x + r.w) as usize - n;
+            for (i, ch) in text.chars().enumerate() {
+                d[r.y as usize * cols + x0 + i] = Some(cell(&style::Cell { ch: Some(ch), style: self.styles.mode }));
+            }
+        }
         // The status line, or a prompt or message (over the last row when
         // the status line is off, as tmux shows them).
         self.prompt_cursor = None;
@@ -840,15 +919,160 @@ impl Client {
         self.changed = true;
     }
 
-    /// The pane at a window cell, made the active one (a click).
-    pub fn click(&mut self, col: u16, row: u16) {
-        let Some(y) = row.checked_sub(self.top()) else { return };
-        let hit = self.current_layout().and_then(|(l, active)| {
-            let x = col;
-            l.panes.iter().find(|(_, r)| x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h).map(|(id, _)| *id).filter(|id| Some(*id) != active)
-        });
-        if let Some(id) = hit {
+    /// The current window's pane at a window cell: its id and where it is,
+    /// in window cells.
+    pub fn pane_at(&self, col: u16, row: u16) -> Option<(u32, Rect)> {
+        let top = self.top();
+        let (l, _) = self.current_layout()?;
+        let pane_rows = self.pane_rows();
+        l.panes.iter().find_map(|(id, r)| {
+            let r = Rect { x: r.x, y: r.y + top, w: r.w, h: r.h.min(pane_rows.saturating_sub(r.y)) };
+            (col >= r.x && col < r.x + r.w && row >= r.y && row < r.y + r.h).then_some((*id, r))
+        })
+    }
+
+    /// Where a pane of the current window is, in window cells.
+    pub fn pane_rect(&self, id: u32) -> Option<Rect> {
+        let top = self.top();
+        let (l, _) = self.current_layout()?;
+        let pane_rows = self.pane_rows();
+        l.panes.iter().find(|(i, _)| *i == id).map(|(_, r)| Rect { x: r.x, y: r.y + top, w: r.w, h: r.h.min(pane_rows.saturating_sub(r.y)) })
+    }
+
+    pub fn pane(&mut self, id: u32) -> Option<&mut Pane> {
+        self.panes.get_mut(&id)
+    }
+
+    pub fn active_pane(&self) -> Option<u32> {
+        self.current_layout().and_then(|(_, a)| a)
+    }
+
+    /// Make a pane the active one (a click in it).
+    pub fn select(&mut self, id: u32) {
+        if self.active_pane() != Some(id) {
             self.send(&format!("select-pane -t %{id}"), Req::Ignore);
+        }
+    }
+
+    /// Bytes straight to a pane's program (mouse reports), past tmux's
+    /// key bindings.
+    pub fn send_bytes(&mut self, id: u32, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        let hex: Vec<String> = bytes.iter().map(|b| format!("{b:02x}")).collect();
+        self.send(&format!("send-keys -t %{id} -H {}", hex.join(" ")), Req::Ignore);
+    }
+
+    /// Keys to a pane, by name, encoded by tmux for it, past its bindings.
+    pub fn send_pane_keys(&mut self, id: u32, names: &[&str]) {
+        if !names.is_empty() {
+            self.send(&format!("send-keys -t %{id} {}", names.join(" ")), Req::Ignore);
+        }
+    }
+
+    /// The window got or lost the keyboard: tell the active pane, if its
+    /// program asked (tmux itself only does so when panes change, as it
+    /// counts a control client as always focused).
+    pub fn focus(&mut self, gained: bool) {
+        if !self.styles.focus_events {
+            return;
+        }
+        let Some(id) = self.active_pane() else { return };
+        if self.panes.get(&id).is_some_and(|p| p.term.mode(1004)) {
+            self.send_bytes(id, if gained { b"\x1b[I" } else { b"\x1b[O" });
+        }
+    }
+
+    /// Scroll a pane through its history by `rows` (up is negative). The
+    /// first scroll back loads the history from tmux.
+    pub fn scroll(&mut self, id: u32, rows: isize) {
+        let Some(p) = self.panes.get_mut(&id) else { return };
+        if p.term.alt_screen() {
+            return;
+        }
+        if !p.history || p.seeding > 0 {
+            if rows < 0 || p.scroll_wanted < 0 {
+                p.scroll_wanted = (p.scroll_wanted + rows).min(0);
+                if !p.history && p.seeding == 0 {
+                    self.seed_with(id, true);
+                }
+            }
+            return;
+        }
+        p.term.scroll(rows);
+        self.changed = true;
+        self.update_positions();
+    }
+
+    /// Back to the bottom (typing into the active pane).
+    fn scroll_to_bottom(&mut self) {
+        let Some(id) = self.active_pane() else { return };
+        if let Some(p) = self.panes.get_mut(&id) {
+            p.scroll_wanted = 0;
+            if p.term.scrolled().0 > 0 {
+                p.term.scroll_to_bottom();
+                self.changed = true;
+                self.update_positions();
+            }
+        }
+    }
+
+    /// The selected text, in whichever pane has a selection.
+    pub fn selection_text(&self) -> Option<String> {
+        self.panes.values().find(|p| p.term.has_selection()).and_then(|p| p.term.selection_text())
+    }
+
+    pub fn has_selection(&self) -> bool {
+        self.panes.values().any(|p| p.term.has_selection())
+    }
+
+    /// Clear the selection in every pane but `keep`.
+    pub fn clear_selection(&mut self, keep: Option<u32>) {
+        for (id, p) in self.panes.iter_mut() {
+            if Some(*id) != keep && p.term.has_selection() {
+                p.term.set_selection(None);
+                self.changed = true;
+                self.moved = true;
+            }
+        }
+    }
+
+    /// The link under the mouse, to underline: a pane, its row, columns.
+    pub fn set_hover(&mut self, hover: Option<(u32, u16, u16, u16)>) {
+        if hover != self.hover {
+            for (id, row, _, _) in [self.hover, hover].into_iter().flatten() {
+                if let Some(r) = self.pane_rect(id) {
+                    if let Some(d) = self.decor_dirty.get_mut((r.y + row) as usize) {
+                        *d = true;
+                    }
+                }
+            }
+            self.hover = hover;
+            self.changed = true;
+        }
+    }
+
+    pub fn hover(&self) -> bool {
+        self.hover.is_some()
+    }
+
+    // Each scrolled-back pane's position: drawn at its top right (as
+    // tmux's copy mode shows it).
+    fn update_positions(&mut self) {
+        let rects: Vec<u32> = self.current_layout().map_or(Vec::new(), |(l, _)| l.panes.iter().map(|(id, _)| *id).collect());
+        let mut positions: Vec<(u32, u64, u64)> = Vec::new();
+        for id in rects {
+            if let Some(p) = self.panes.get(&id) {
+                let (back, total) = p.term.scrolled();
+                if back > 0 {
+                    positions.push((id, back, total));
+                }
+            }
+        }
+        if positions != self.positions {
+            self.positions = positions;
+            self.rebuild_decor();
         }
     }
 
@@ -859,6 +1083,7 @@ impl Client {
         if text.is_empty() {
             return;
         }
+        self.scroll_to_bottom();
         let chars: Vec<char> = text.chars().collect();
         for (i, chunk) in chars.chunks(4096).enumerate() {
             let s: String = chunk.iter().collect();
@@ -877,6 +1102,7 @@ impl Client {
             self.prompt_key(name);
             return;
         }
+        self.scroll_to_bottom();
         let table = std::mem::replace(&mut self.table, "root".into());
         let binding = self.bindings.get(&(table.clone(), name.to_string())).cloned();
         if table == "root" && binding.is_none() && (name == self.styles.prefix || name == self.styles.prefix2) {
@@ -1067,20 +1293,41 @@ fn resolve(c: Color, palette: &[u32; 256], default: u32) -> u32 {
     }
 }
 
-// A seed's three replies are in: reset the pane's terminal to the captured
-// screen (the normal one first if an alternate one is up), cursor and modes.
+// A seed's replies are in: reset the pane's terminal to the captured
+// screen (the normal one first if an alternate one is up), cursor and modes;
+// the history, if asked for, goes into the scrollback first.
 fn apply_seed(p: &mut Pane, state: &str, cell: (u32, u32)) {
-    let f: Vec<u32> = state.split(' ').map(|v| v.parse().unwrap_or(0)).collect();
-    if f.len() < 11 {
+    let f: Vec<&str> = state.splitn(7, ' ').collect();
+    if f.len() < 6 {
         return;
     }
-    let (alt, cx, cy, cursor, m1000, m1002, m1003, sgr, utf8, w, h) = (f[0] == 1, f[1], f[2], f[3] == 1, f[4] == 1, f[5] == 1, f[6] == 1, f[7] == 1, f[8] == 1, f[9] as u16, f[10] as u16);
+    let num = |i: usize| f[i].parse::<u32>().unwrap_or(0);
+    let (alt, cx, cy, cursor, w, h) = (num(0) == 1, num(1), num(2), num(3) == 1, num(4) as u16, num(5) as u16);
+    let modes: Vec<u32> = f.get(6).map_or(Vec::new(), |m| m.split(',').filter_map(|v| v.trim().parse().ok()).collect());
     if (w, h) != p.size && w > 0 && h > 0 {
         p.size = (w, h);
         p.term.resize(w, h, cell.0, cell.1);
     }
     let seed = std::mem::take(&mut p.seed);
-    let mut v: Vec<u8> = b"\x1bc".to_vec();
+    p.term.write(b"\x1bc");
+    // The history (not behind an alternate screen: tmux can't capture
+    // it there), written from the top line by line, then scrolled off.
+    p.history = false;
+    let history = seed.history.filter(|_| !alt);
+    p.term.set_scrollback(if history.is_some() { HISTORY } else { 0 });
+    if let Some(lines) = history {
+        let mut v = Vec::new();
+        for l in &lines {
+            v.extend_from_slice(b"\x1b[0m");
+            v.extend_from_slice(l);
+            v.extend_from_slice(b"\x1b[0m\r\n");
+        }
+        p.term.write(&v);
+        let row = p.term.cursor().1;
+        p.term.write(format!("\x1b[{};1H{}", h.max(1), "\n".repeat(row as usize)).as_bytes());
+        p.history = true;
+    }
+    let mut v: Vec<u8> = Vec::new();
     let put = |v: &mut Vec<u8>, lines: &[Vec<u8>]| {
         for (i, l) in lines.iter().enumerate().take(h as usize) {
             v.extend_from_slice(format!("\x1b[{};1H\x1b[0m", i + 1).as_bytes());
@@ -1097,10 +1344,15 @@ fn apply_seed(p: &mut Pane, state: &str, cell: (u32, u32)) {
     if !cursor {
         v.extend_from_slice(b"\x1b[?25l");
     }
-    for (on, mode) in [(m1000, 1000), (m1002, 1002), (m1003, 1003), (sgr, 1006), (utf8, 1005)] {
-        if on {
-            v.extend_from_slice(format!("\x1b[?{mode}h").as_bytes());
+    // The pane's DEC private modes (mouse, focus, bracketed paste, cursor
+    // keys...); autowrap is on after a reset, so it's turned off if unlisted.
+    for m in &modes {
+        if !matches!(m, 25 | 47 | 1047 | 1048 | 1049) {
+            v.extend_from_slice(format!("\x1b[?{m}h").as_bytes());
         }
+    }
+    if !modes.contains(&7) {
+        v.extend_from_slice(b"\x1b[?7l");
     }
     p.term.write(&v);
 }

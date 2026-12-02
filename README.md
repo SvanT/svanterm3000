@@ -66,9 +66,11 @@ With `"tmux": { "mode": "control", "session": "main" }` in `config.json`
 (or `--control` on the command line), a window attaches as a tmux
 control-mode client (`tmux -C new-session -A -s main`) and draws the panes,
 borders, titles and status line itself, so a flooding pane can't stall the
-others. Keys go to tmux by name and run its bindings. Scrollback, selection
-and mouse input to panes aren't there yet; see
-`docs/control-mode-plan.md`. Keypress latency, CPU and memory are
+others. Keys go to tmux by name and run its bindings. The mouse goes to
+panes that ask for it (vim, Claude Code); elsewhere it selects within a
+pane, opens links, and the wheel or Shift+PgUp/PgDn scroll the pane's
+history (its last 10,000 lines). Copy mode, menus and popups aren't shown
+yet; see `docs/control-mode-plan.md`. Keypress latency, CPU and memory are
 measured with `tools\latency` (see its README).
 
 ## Renderer
