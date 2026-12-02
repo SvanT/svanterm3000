@@ -10,6 +10,8 @@
 //                                  a tmux -C client (testing: a throwaway server);
 //                                  config.json's "tmux": {"mode": "control"} turns
 //                                  it on for the configured session
+//   svanterm3000.exe --exec-other "<cmd>"  with --exec: the other mode's
+//                                  command, for Ctrl+Shift+M (testing)
 //   svanterm3000.exe --startup-check   load config, fonts and libghostty-vt, then
 //                                  exit 0 (build.ps1 runs it before installing)
 #[cfg(feature = "bench")]
@@ -55,6 +57,8 @@ use windows::core::*;
 
 const WM_APP_OUTPUT: u32 = WM_APP + 1;
 const WM_APP_NEW_WINDOW: u32 = WM_APP + 2;
+// Ctrl+Shift+M: every window to the other mode (normal / tmux control).
+const WM_APP_TOGGLE_MODE: u32 = WM_APP + 4;
 // Bench builds: Ctrl+Shift+F for test scripts, whose posted keys can't
 // carry modifiers.
 #[cfg(feature = "bench")]
@@ -244,6 +248,10 @@ struct App {
     find: Option<find::Find>,
     find_decor: Vec<Option<render::DecorCell>>,
     find_dirty: Vec<bool>,
+    // Bench builds: when the mode was switched, until a frame shows the
+    // active pane's content (its cursor off the top left), for the trace.
+    #[cfg(feature = "bench")]
+    switched: Option<Instant>,
 }
 
 // A window pixel in a pane, clamped to its part in view: the pane's cell
@@ -275,6 +283,51 @@ struct Shared {
     title: HSTRING,
     next_id: ssh::WindowId,
     control: bool,
+    // Each mode's command (normal, control; None: a login shell), if both
+    // are known: Ctrl+Shift+M switches between them.
+    execs: Option<[Option<String>; 2]>,
+    exec: Option<String>,
+    // Switched since starting: the title says which mode is on.
+    toggled: bool,
+}
+
+impl Shared {
+    fn window_title(&self) -> HSTRING {
+        if !self.toggled {
+            return self.title.clone();
+        }
+        HSTRING::from(format!("{} ({})", self.title, if self.control { "control" } else { "normal" }))
+    }
+}
+
+// Ctrl+Shift+M: switch every window to the other mode. The connection is
+// made again with the mode's channel window (see ssh::WINDOW) and each
+// window attaches to the same tmux session the other way; tmux keeps all
+// the state, so this is like a reconnect.
+fn toggle_mode() {
+    let Some((ssh, control, exec, title)) = SHARED.with(|s| {
+        let mut s = s.borrow_mut();
+        let s = s.as_mut()?;
+        let execs = s.execs.clone()?;
+        s.control = !s.control;
+        s.toggled = true;
+        s.exec = execs[s.control as usize].clone();
+        Some((s.ssh.clone(), s.control, s.exec.clone(), s.window_title()))
+    }) else {
+        return;
+    };
+    trace!(mark(format!("mode {}", if control { "control" } else { "normal" })));
+    APPS.with(|a| {
+        let mut a = a.borrow_mut();
+        // Every shell closes before the connection does.
+        for app in a.values() {
+            ssh.send(ssh::Command::Close(app.id));
+        }
+        ssh.send(ssh::Command::Reconnect(if control { ssh::WINDOW_CONTROL } else { ssh::WINDOW }));
+        for app in a.values_mut() {
+            app.switch_mode(control, exec.clone(), &title);
+        }
+    });
 }
 
 thread_local! {
@@ -354,6 +407,14 @@ impl App {
             scene.cursor = Some((cursor, 0));
         }
         self.renderer.draw_scene(&mut scene, &mut self.fonts, full);
+        drop(scene);
+        #[cfg(feature = "bench")]
+        if let Some(t) = self.switched {
+            if self.panes.active_pane().and_then(|id| self.panes.term(id)).is_some_and(|t| t.cursor() != (0, 0)) {
+                trace!(mark(format!("switched: content drawn after {} ms", t.elapsed().as_millis())));
+                self.switched = None;
+            }
+        }
         if self.cloaked {
             self.cloaked = false;
             uncloak(self.hwnd);
@@ -596,6 +657,11 @@ impl App {
         let alt = mods as u32 & GHOSTTY_MODS_ALT != 0;
         if vk == b'F' as u16 && ctrl && shift {
             self.toggle_find();
+        } else if vk == b'M' as u16 && ctrl && shift {
+            // Every window switches, outside this handler (see toggle_mode).
+            unsafe {
+                let _ = PostMessageW(self.hwnd, WM_APP_TOGGLE_MODE, WPARAM(0), LPARAM(0));
+            }
         } else if self.find.is_some() && self.find_key(vk, ctrl, shift) {
             return true;
         } else if vk == b'N' as u16 && ctrl && shift {
@@ -912,6 +978,36 @@ impl App {
         self.after_input();
     }
 
+    // The other mode (toggle_mode): new panes, and a shell for them on the
+    // new connection; what the old mode had going (find, a press, a hold)
+    // is dropped.
+    fn switch_mode(&mut self, control: bool, exec: Option<String>, title: &HSTRING) {
+        let cell = (self.fonts.cell_w as u32, self.fonts.cell_h as u32);
+        let at = unsafe { attach(&self.ssh, self.id, self.hwnd.0 as isize, control, exec, self.cols, self.rows, cell) };
+        self.panes = at.panes;
+        self.events = at.events;
+        self.wake_pending = at.wake_pending;
+        self.held = at.held;
+        self.hold_since = at.hold_since;
+        self.hold_armed = at.hold_armed;
+        self.find = None;
+        self.buttons = 0;
+        self.reporting = false;
+        self.mouse_pane = None;
+        self.last_motion = None;
+        self.press_cell = None;
+        self.press_selected = false;
+        self.echo_from = None;
+        #[cfg(feature = "bench")]
+        {
+            self.switched = Some(Instant::now());
+        }
+        unsafe {
+            let _ = SetWindowTextW(self.hwnd, title);
+        }
+        self.draw(true);
+    }
+
     // Ctrl+Shift+F: open the find bar on the active pane (loading its
     // history in control mode), or close it.
     fn toggle_find(&mut self) {
@@ -1178,6 +1274,10 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 open_window();
                 LRESULT(0)
             }
+            WM_APP_TOGGLE_MODE => {
+                toggle_mode();
+                LRESULT(0)
+            }
             #[cfg(feature = "bench")]
             WM_APP_FIND => {
                 with_app(&mut |app| app.toggle_find());
@@ -1393,13 +1493,80 @@ fn monitor_work_area(name: &str) -> Option<RECT> {
     data.1
 }
 
+// What a window needs to show a mode: its panes, and the output for them
+// from its shell, opened here on the connection.
+struct Attached {
+    panes: Box<dyn panes::Panes>,
+    events: Receiver<ssh::Event>,
+    wake_pending: Arc<AtomicBool>,
+    held: Rc<Cell<bool>>,
+    hold_since: Rc<Cell<Option<Instant>>>,
+    hold_armed: Rc<Cell<bool>>,
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn attach(ssh: &ssh::Ssh, id: ssh::WindowId, h: isize, control: bool, exec: Option<String>, cols: u16, rows: u16, cell: (u32, u32)) -> Attached {
+    let (ev_tx, ev_rx) = channel();
+    let wake_pending = Arc::new(AtomicBool::new(false));
+    let wake_flag = wake_pending.clone();
+    ssh.send(ssh::Command::Open {
+        id,
+        size: (cols, rows),
+        control,
+        exec,
+        events: ev_tx,
+        // One queued wake-up at a time, not one per packet: a flood would
+        // otherwise fill the queue, and posted messages are handed out
+        // before keyboard input.
+        wake: Box::new(move || {
+            if wake_flag.swap(true, Ordering::AcqRel) {
+                return;
+            }
+            let _ = unsafe { PostMessageW(HWND(h as *mut _), WM_APP_OUTPUT, WPARAM(0), LPARAM(0)) };
+        }),
+    });
+    let reply_ssh = ssh.clone();
+    let held = Rc::new(Cell::new(false));
+    let held_cb = held.clone();
+    let hold_since = Rc::new(Cell::new(None));
+    let hold_armed = Rc::new(Cell::new(false));
+    let (since_cb, armed_cb) = (hold_since.clone(), hold_armed.clone());
+    let panes: Box<dyn panes::Panes> = if control {
+        let on_hold: Rc<dyn Fn(bool)> = Rc::new(move |on: bool| {
+            if on {
+                unsafe { SetTimer(HWND(h as *mut _), HOLD_TIMER, HOLD_TIMEOUT_MS, None) };
+            }
+        });
+        Box::new(tmux::Client::new(h, cols, rows, cell, on_hold))
+    } else {
+        let term = ghostty::Terminal::new(
+            cols,
+            rows,
+            ghostty::Effects {
+                reply: Box::new(move |d: &[u8]| reply_ssh.send(ssh::Command::Data(id, d.to_vec()))),
+                clipboard_write: Box::new(move |text: &str| clipboard::set_text(HWND(h as *mut _), text)),
+                clipboard_read: Box::new(move || clipboard::get_text(HWND(h as *mut _))),
+                render_hold: Box::new(move |on: bool| {
+                    held_cb.set(on);
+                    since_cb.set(on.then(Instant::now));
+                    if on && !armed_cb.replace(true) {
+                        unsafe { SetTimer(HWND(h as *mut _), HOLD_TIMER, HOLD_TIMEOUT_MS, None) };
+                    }
+                }),
+            },
+        );
+        Box::new(direct::Direct::new(term, cols, rows, cell))
+    };
+    Attached { panes, events: ev_rx, wake_pending, held, hold_since, hold_armed }
+}
+
 // A maximized window with its own terminal and shell on the shared connection.
 fn open_window() -> bool {
-    let Some((ssh, title, id, control)) = SHARED.with(|s| {
+    let Some((ssh, title, id, control, exec)) = SHARED.with(|s| {
         let mut s = s.borrow_mut();
         let s = s.as_mut()?;
         s.next_id += 1;
-        Some((s.ssh.clone(), s.title.clone(), s.next_id, s.control))
+        Some((s.ssh.clone(), s.window_title(), s.next_id, s.control, s.exec.clone()))
     }) else {
         return false;
     };
@@ -1418,58 +1585,9 @@ fn open_window() -> bool {
         let rows = (rc.bottom / fonts.cell_h).max(1) as u16;
         windows::Win32::UI::Shell::DragAcceptFiles(hwnd, true);
 
-        let (ev_tx, ev_rx) = channel();
-        let wake_pending = Arc::new(AtomicBool::new(false));
-        let wake_flag = wake_pending.clone();
         let h = hwnd.0 as isize;
-        ssh.send(ssh::Command::Open {
-            id,
-            size: (cols, rows),
-            control,
-            events: ev_tx,
-            // One queued wake-up at a time, not one per packet: a flood
-            // would otherwise fill the queue, and posted messages are
-            // handed out before keyboard input.
-            wake: Box::new(move || {
-                if wake_flag.swap(true, Ordering::AcqRel) {
-                    return;
-                }
-                let _ = PostMessageW(HWND(h as *mut _), WM_APP_OUTPUT, WPARAM(0), LPARAM(0));
-            }),
-        });
-        let reply_ssh = ssh.clone();
-        let held = Rc::new(Cell::new(false));
-        let held_cb = held.clone();
-        let hold_since = Rc::new(Cell::new(None));
-        let hold_armed = Rc::new(Cell::new(false));
-        let (since_cb, armed_cb) = (hold_since.clone(), hold_armed.clone());
         let cell = (fonts.cell_w as u32, fonts.cell_h as u32);
-        let panes: Box<dyn panes::Panes> = if control {
-            let on_hold: Rc<dyn Fn(bool)> = Rc::new(move |on: bool| {
-                if on {
-                    SetTimer(HWND(h as *mut _), HOLD_TIMER, HOLD_TIMEOUT_MS, None);
-                }
-            });
-            Box::new(tmux::Client::new(h, cols, rows, cell, on_hold))
-        } else {
-            let term = ghostty::Terminal::new(
-                cols,
-                rows,
-                ghostty::Effects {
-                    reply: Box::new(move |d: &[u8]| reply_ssh.send(ssh::Command::Data(id, d.to_vec()))),
-                    clipboard_write: Box::new(move |text: &str| clipboard::set_text(HWND(h as *mut _), text)),
-                    clipboard_read: Box::new(move || clipboard::get_text(HWND(h as *mut _))),
-                    render_hold: Box::new(move |on: bool| {
-                        held_cb.set(on);
-                        since_cb.set(on.then(Instant::now));
-                        if on && !armed_cb.replace(true) {
-                            SetTimer(HWND(h as *mut _), HOLD_TIMER, HOLD_TIMEOUT_MS, None);
-                        }
-                    }),
-                },
-            );
-            Box::new(direct::Direct::new(term, cols, rows, cell))
-        };
+        let at = attach(&ssh, id, h, control, exec, cols, rows, cell);
         let mut renderer = render::Renderer::new(hwnd);
         renderer.resize(rc.right, rc.bottom);
         APPS.with(|a| {
@@ -1478,11 +1596,11 @@ fn open_window() -> bool {
                 App {
                     id,
                     hwnd,
-                    panes,
+                    panes: at.panes,
                     fonts,
                     renderer,
                     ssh,
-                    events: ev_rx,
+                    events: at.events,
                     cols,
                     rows,
                     high_surrogate: None,
@@ -1490,10 +1608,10 @@ fn open_window() -> bool {
                     mouse: ghostty::MouseEncoder::new(),
                     buttons: 0,
                     reporting: false,
-                    held,
-                    hold_since,
-                    hold_armed,
-                    wake_pending,
+                    held: at.held,
+                    hold_since: at.hold_since,
+                    hold_armed: at.hold_armed,
+                    wake_pending: at.wake_pending,
                     last_draw: Instant::now(),
                     draw_due: false,
                     frame: refresh_interval(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)),
@@ -1512,6 +1630,8 @@ fn open_window() -> bool {
                     find: None,
                     find_decor: Vec::new(),
                     find_dirty: Vec::new(),
+                    #[cfg(feature = "bench")]
+                    switched: None,
                     press_selected: false,
                     cloaked: true,
                 },
@@ -1589,8 +1709,18 @@ fn main() {
     // config's tmux mode (a client of its session, made if it's missing).
     let tmux = config.tmux.as_ref().filter(|t| t.mode == "control");
     let control = args.iter().any(|a| a == "--control") || tmux.is_some();
+    // The command each mode runs, if both are known (for Ctrl+Shift+M):
+    // without --exec, a login shell (which attaches tmux) or a control
+    // client of the config's session (default "main"); with --exec, that
+    // and --exec-other.
+    let session = config.tmux.as_ref().map_or_else(default_session, |t| t.session.clone()).replace('\'', "");
+    let execs: Option<[Option<String>; 2]> = match (&exec, arg("--exec-other")) {
+        (None, _) => Some([None, Some(format!("tmux -C new-session -A -s '{session}'"))]),
+        (Some(e), Some(other)) => Some(if control { [Some(other), Some(e.clone())] } else { [Some(e.clone()), Some(other)] }),
+        (Some(_), None) => None,
+    };
     let exec = match (exec, tmux) {
-        (None, Some(t)) => Some(format!("tmux -C new-session -A -s '{}'", t.session.replace('\'', ""))),
+        (None, Some(_)) => execs.as_ref().and_then(|e| e[1].clone()),
         (exec, _) => exec,
     };
     let forwards = ssh::Forwards { local: config.forward_ports.clone(), remote: config.reverse_forward_ports.clone() };
@@ -1618,8 +1748,8 @@ fn main() {
         });
         // Connecting starts with the first window's Open, right below.
         // One connection for all windows, so its window suits the mode.
-        let ssh = ssh::spawn(target, exec, forwards, if control { ssh::WINDOW_CONTROL } else { ssh::WINDOW });
-        SHARED.with(|s| *s.borrow_mut() = Some(Shared { ssh, title, next_id: 0, control }));
+        let ssh = ssh::spawn(target, forwards, if control { ssh::WINDOW_CONTROL } else { ssh::WINDOW });
+        SHARED.with(|s| *s.borrow_mut() = Some(Shared { ssh, title, next_id: 0, control, execs, exec, toggled: false }));
         if !open_window() {
             fatal("could not open a window");
         }

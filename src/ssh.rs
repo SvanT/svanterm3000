@@ -22,10 +22,13 @@ use tokio::sync::mpsc;
 pub type WindowId = u64;
 
 pub enum Command {
-    /// A new window: open a shell for it. `control`: the command is a tmux
-    /// control client (no pty; Started/Ended instead of messages in the
-    /// output).
-    Open { id: WindowId, size: (u16, u16), control: bool, events: std::sync::mpsc::Sender<Event>, wake: Box<dyn Fn() + Send + Sync> },
+    /// A new window: open a shell for it, or run `exec` instead (a tmux
+    /// client). `control`: the command is a tmux control client (no pty;
+    /// Started/Ended instead of messages in the output).
+    Open { id: WindowId, size: (u16, u16), control: bool, exec: Option<String>, events: std::sync::mpsc::Sender<Event>, wake: Box<dyn Fn() + Send + Sync> },
+    /// Close the connection and make the next one with this channel window
+    /// (see WINDOW): switching modes, after closing every window's shell.
+    Reconnect(u32),
     Data(WindowId, Vec<u8>),
     Resize(WindowId, u16, u16),
     /// Upload (file name, contents) pairs to /tmp/upload-XXXXXXXX/.
@@ -144,7 +147,7 @@ impl client::Handler for Handler {
 struct Connection {
     target: Target,
     forwards: Forwards,
-    window: u32,
+    window: std::sync::atomic::AtomicU32,
     current: Mutex<Option<Arc<Handle>>>,
     connecting: tokio::sync::Mutex<()>,
 }
@@ -159,7 +162,8 @@ impl Connection {
         if let Some(h) = self.current() {
             return Ok(h);
         }
-        let h = Arc::new(connect(&self.target, &self.forwards, self.window).await?);
+        let window = self.window.load(std::sync::atomic::Ordering::Relaxed);
+        let h = Arc::new(connect(&self.target, &self.forwards, window).await?);
         // -R: ask the server to listen on "localhost", like OpenSSH without
         // a bind address. A port another client already holds fails quietly.
         for &port in &self.forwards.remote {
@@ -260,9 +264,8 @@ impl Ssh {
 pub const WINDOW: u32 = 2 * 1024 * 1024;
 pub const WINDOW_CONTROL: u32 = 512 * 1024;
 
-/// Start the connection thread. `exec` runs a command instead of a login
-/// shell in every window (testing); `window`: see WINDOW.
-pub fn spawn(target: Target, exec: Option<String>, forwards: Forwards, window: u32) -> Ssh {
+/// Start the connection thread; `window`: see WINDOW.
+pub fn spawn(target: Target, forwards: Forwards, window: u32) -> Ssh {
     let (tx, mut rx) = mpsc::unbounded_channel::<Command>();
     std::thread::Builder::new()
         .name("ssh".into())
@@ -271,17 +274,26 @@ pub fn spawn(target: Target, exec: Option<String>, forwards: Forwards, window: u
             crate::sampler::register_current_thread("ssh");
             let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
             rt.block_on(async move {
-                let conn = Arc::new(Connection { target, forwards: forwards.clone(), window, current: Mutex::new(None), connecting: tokio::sync::Mutex::new(()) });
+                let conn = Arc::new(Connection { target, forwards: forwards.clone(), window: window.into(), current: Mutex::new(None), connecting: tokio::sync::Mutex::new(()) });
                 for &port in &forwards.local {
                     listen_local(port, conn.clone());
                 }
                 let mut windows: HashMap<WindowId, mpsc::UnboundedSender<ShellCommand>> = HashMap::new();
                 while let Some(cmd) = rx.recv().await {
                     match cmd {
-                        Command::Open { id, size, control, events, wake } => {
+                        Command::Open { id, size, control, exec, events, wake } => {
                             let (wtx, wrx) = mpsc::unbounded_channel();
                             windows.insert(id, wtx);
-                            tokio::spawn(window_task(conn.clone(), exec.clone(), control, size, wrx, events, Arc::from(wake)));
+                            tokio::spawn(window_task(conn.clone(), exec, control, size, wrx, events, Arc::from(wake)));
+                        }
+                        Command::Reconnect(window) => {
+                            conn.window.store(window, std::sync::atomic::Ordering::Relaxed);
+                            let old = conn.current.lock().unwrap().take();
+                            if let Some(h) = old {
+                                tokio::spawn(async move {
+                                    let _ = h.disconnect(russh::Disconnect::ByApplication, "", "en").await;
+                                });
+                            }
                         }
                         Command::Data(id, d) => {
                             windows.get(&id).map(|w| w.send(ShellCommand::Data(d)));

@@ -70,7 +70,12 @@ others. Keys go to tmux by name and run its bindings. The mouse goes to
 panes that ask for it (vim, Claude Code); elsewhere it selects within a
 pane, opens links, and the wheel or Shift+PgUp/PgDn scroll the pane's
 history (its last 10,000 lines), and Ctrl+Shift+F finds text in it (see
-Find, below). Copy mode, menus and popups aren't shown yet; see
+Find, below). Ctrl+Shift+M switches every window between normal and
+control mode for this run, without editing `config.json`: the connection
+is made again with the mode's channel window and each window attaches to
+the same session the other way (content back after 124-158 ms, measured;
+almost all of it the new connection). After a switch the title says which
+mode is on. Copy mode, menus and popups aren't shown yet; see
 `docs/control-mode-plan.md`. Keypress latency, CPU and memory are
 measured with `tools\latency` (see its README).
 
