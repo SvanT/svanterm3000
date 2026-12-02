@@ -1629,7 +1629,9 @@ fn place(r: Rect, offset: (u16, u16), top: u16, cols: u16, pane_rows: u16) -> Op
 
 pub fn char_key(c: char, alt: bool) -> String {
     let base = match c {
-        '\r' | '\n' => "Enter".to_string(),
+        // Enter is CR; Ctrl+J comes as LF, which tmux calls C-j (a pane
+        // binding for many: C-hjkl).
+        '\r' => "Enter".to_string(),
         '\t' => "Tab".to_string(),
         '\x1b' => "Escape".to_string(),
         ' ' => "Space".to_string(),
@@ -1648,6 +1650,17 @@ pub fn char_key(c: char, alt: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn typed_keys() {
+        assert_eq!(char_key('\r', false), "Enter");
+        assert_eq!(char_key('\n', false), "C-j");
+        assert_eq!(char_key('\x08', false), "C-h");
+        assert_eq!(char_key('\x0b', false), "C-k");
+        assert_eq!(char_key('\x0c', false), "C-l");
+        assert_eq!(char_key('\t', false), "Tab");
+        assert_eq!(char_key('a', true), "M-a");
+    }
 
     #[test]
     fn places() {
