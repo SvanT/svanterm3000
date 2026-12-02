@@ -23,7 +23,11 @@ use std::collections::HashMap;
 pub mod d3d11;
 mod present11;
 
+/// The atlas: always this wide, and as tall as its glyphs need, up to this
+/// (the full 4096x4096 is 64 MB of GPU memory per window; a session's
+/// glyphs usually fit in the first rows).
 pub const ATLAS: u32 = 4096;
+const ATLAS_FIRST_ROWS: u32 = 256;
 pub const MAX_LAYERS: usize = 1 << 16;
 pub const MAX_LUTS: u32 = 1024;
 
@@ -52,6 +56,10 @@ pub trait Backend {
     fn cells_capacity(&mut self, count: usize);
     fn write_cells(&mut self, first: usize, cells: &[[u32; 4]]);
     fn write_layers(&mut self, first: usize, layers: &[[u32; 8]]);
+    /// Make the atlas `rows` tall (ATLAS wide), keeping the pixels of the
+    /// rows the old and new atlas share. False when it couldn't (out of GPU
+    /// memory): the old one stays.
+    fn atlas_rows(&mut self, rows: u32) -> bool;
     /// A rectangle of the atlas, 4 bytes per pixel.
     fn write_atlas(&mut self, x: u32, y: u32, w: u32, h: u32, rgba: &[u8]);
     /// Blend table rows (4 per table) from `first_row`.
@@ -143,8 +151,9 @@ pub struct Grid {
     // Each glyph's layers, as the cell's glyph word.
     glyphs: HashMap<*const Glyph, u32>,
     layers: usize,
-    // Shelf packing of the atlas.
+    // Shelf packing of the atlas, and its height now.
     shelf: (u32, u32, u32), // x, y, height of the current shelf
+    atlas_rows: u32,
     luts: HashMap<u32, u32>,
     lut_count: u32,
     // When the atlas (its height in use), the layers or the blend tables
@@ -250,6 +259,7 @@ impl Grid {
             glyphs: HashMap::new(),
             layers: 0,
             shelf: (0, 0, 0),
+            atlas_rows: 0,
             luts: HashMap::new(),
             lut_count: 0,
             limits: Self::limits(),
@@ -260,7 +270,26 @@ impl Grid {
             dirty: Vec::new(),
         };
         g.add_lut_rows(&Lut::linear());
+        g.set_atlas_rows(Self::first_atlas_rows());
         Ok(g)
+    }
+
+    /// Bench builds: SVATLASROWS=<rows> starts the atlas that tall instead,
+    /// to test growing it.
+    fn first_atlas_rows() -> u32 {
+        #[cfg(feature = "bench")]
+        if let Some(r) = std::env::var("SVATLASROWS").ok().and_then(|v| v.parse::<u32>().ok()) {
+            return r.clamp(1, ATLAS);
+        }
+        ATLAS_FIRST_ROWS
+    }
+
+    fn set_atlas_rows(&mut self, rows: u32) {
+        if rows != self.atlas_rows && self.backend.atlas_rows(rows) {
+            self.atlas_rows = rows;
+            #[cfg(feature = "bench")]
+            crate::presentlog::mark_n("atlas-rows", rows as u64);
+        }
     }
 
     pub fn resize(&mut self, w: i32, h: i32) {
@@ -272,6 +301,8 @@ impl Grid {
         self.glyphs.clear();
         self.layers = 0;
         self.shelf = (0, 0, 0);
+        // Back to the first size: it grows again with the glyphs in use.
+        self.set_atlas_rows(Self::first_atlas_rows());
         self.luts.clear();
         self.lut_count = 0;
         self.reach = (0, 1);
@@ -346,6 +377,18 @@ impl Grid {
             }
             if self.shelf.1 + h > ATLAS {
                 break; // full: the glyph is drawn without its other layers
+            }
+            // Taller when the glyph doesn't fit: twice as tall (a GPU copy
+            // of the rows in use), the places of glyphs already in it kept.
+            if self.shelf.1 + h > self.atlas_rows {
+                let mut rows = self.atlas_rows.max(1);
+                while rows < self.shelf.1 + h {
+                    rows *= 2;
+                }
+                self.set_atlas_rows(rows.min(ATLAS));
+                if self.shelf.1 + h > self.atlas_rows {
+                    break; // no bigger atlas: as when it's full
+                }
             }
             let (ax, ay) = (self.shelf.0, self.shelf.1);
             self.shelf.0 += w;

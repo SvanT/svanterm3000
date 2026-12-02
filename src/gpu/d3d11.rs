@@ -182,7 +182,8 @@ impl D3d11 {
             let mut cb = None;
             dev.CreateBuffer(&cbd, None, Some(&mut cb))?;
             let layers = structured(&dev, MAX_LAYERS * 2, 16)?;
-            let atlas = texture(&dev, ATLAS, ATLAS, DXGI_FORMAT_R8G8B8A8_UINT)?;
+            // One row until the grid sizes it (Backend::atlas_rows).
+            let atlas = texture(&dev, ATLAS, 1, DXGI_FORMAT_R8G8B8A8_UINT)?;
             let luts = texture(&dev, 256, MAX_LUTS * 4, DXGI_FORMAT_R8_UINT)?;
             Ok(D3d11 {
                 dev,
@@ -297,6 +298,16 @@ impl Backend for D3d11 {
         }
         let bx = D3D11_BOX { left: first as u32 * 32, right: (first + layers.len()) as u32 * 32, top: 0, bottom: 1, front: 0, back: 1 };
         unsafe { self.ctx.UpdateSubresource(&self.layers.0, 0, Some(&bx), layers.as_ptr() as *const _, 0, 0) };
+    }
+
+    fn atlas_rows(&mut self, rows: u32) -> bool {
+        let mut old = D3D11_TEXTURE2D_DESC::default();
+        unsafe { self.atlas.0.GetDesc(&mut old) };
+        let Ok(new) = texture(&self.dev, ATLAS, rows, DXGI_FORMAT_R8G8B8A8_UINT) else { return false };
+        let keep = D3D11_BOX { left: 0, right: ATLAS, top: 0, bottom: old.Height.min(rows), front: 0, back: 1 };
+        unsafe { self.ctx.CopySubresourceRegion(&new.0, 0, 0, 0, 0, &self.atlas.0, 0, Some(&keep)) };
+        self.atlas = new;
+        true
     }
 
     fn write_atlas(&mut self, x: u32, y: u32, w: u32, h: u32, rgba: &[u8]) {

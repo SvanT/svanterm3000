@@ -282,7 +282,8 @@ read back every second, the present log:
   of 140 presents direct.
 - **A second window** (same process): both made with the composition
   presenter, 129 of 141 presents direct; +100 MB for the second window
-  (one device per window).
+  (one device per window; +43 MB since the atlas grows as needed, see
+  gpu-renderer-plan.md).
 - Not tested here (need the user or another machine): sleep/resume and
   the display turning off and on, a DPI change (both screens are at 150%,
   so moving doesn't change it), Remote Desktop, hybrid GPU mode.

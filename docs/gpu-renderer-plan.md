@@ -145,6 +145,17 @@ Done 2026-12-01 except one device for all windows (deferred: memory only):
   device and glyph atlas today (D3D12 ~93 MB, D3D11 ~17 MB, plus the atlas,
   per window). Share the device, queue and glyph atlas; keep a swap chain and
   cells per window.
+  2026-12-02, measured first (panel, a window filling the work area, GPU
+  Process Memory counters): each D3D11 window held 127 MB of GPU memory,
+  of which 64 MB was the 4096x4096 atlas allocated in full, ~47 MB the
+  three composition buffers and ~13 MB the device itself. The atlas now
+  starts 4096x256 (4 MB) and doubles in height when a glyph doesn't fit
+  (a GPU copy; glyphs keep their places), back to 256 rows on a reset;
+  `--bench-features` and `--bench-render` stayed pixel-exact, also from 8
+  rows (grown 8, 16, 32: their screens fit in 32 rows). Private memory: one
+  window 140 -> 82 MB, each further window +101 -> +43 MB (GPU memory 127
+  -> 67 MB). Sharing the device would save only its ~13 MB per further
+  window, so it stays per window.
 - **Device lost** (driver update, TDR, GPU switch): `Present` returns
   `DXGI_ERROR_DEVICE_REMOVED`; recreate the device on the same window, and
   if no GPU device can be made, use D3D11's software rasterizer (WARP)
