@@ -61,6 +61,10 @@ const TRIM_TIMER: usize = 2;
 // characters (base64's alphabet, a first screen of code) made 47-71 of them
 // at once, a 6.5-11 ms draw (measured with SVPRESENTLOG's SLOW lines).
 const PREWARM_TIMER: usize = 4;
+// A new window stays cloaked (invisible) until its first frame is drawn; at
+// the latest this long after it was made.
+const UNCLOAK_TIMER: usize = 5;
+const UNCLOAK_AFTER_MS: u32 = 500;
 const PREWARM_FIRST_MS: u32 = 1;
 const PREWARM_EVERY_MS: u32 = 10;
 const PREWARM_BATCH: u32 = 48;
@@ -148,6 +152,8 @@ fn load_config() -> std::result::Result<Config, String> {
 struct App {
     id: ssh::WindowId,
     hwnd: HWND,
+    // Not shown yet: uncloaked after the first frame (see before_showing).
+    cloaked: bool,
     term: ghostty::Terminal,
     rs: ghostty::RenderState,
     keys: ghostty::KeyEncoder,
@@ -257,6 +263,10 @@ impl App {
         #[cfg(feature = "bench")]
         let (s0, m0) = (self.renderer.stats, self.fonts.misses);
         self.renderer.draw(&self.term, &mut self.rs, &mut self.fonts, full);
+        if self.cloaked {
+            self.cloaked = false;
+            uncloak(self.hwnd);
+        }
         // SVPRESENTLOG: a draw over 2.5 ms logs its stages (µs) and the
         // glyphs it had to make (see tools: slow draws).
         #[cfg(feature = "bench")]
@@ -897,6 +907,11 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 });
                 LRESULT(0)
             }
+            WM_TIMER if wp.0 == UNCLOAK_TIMER => {
+                with_app(&mut |app| app.cloaked = false);
+                uncloak(hwnd);
+                LRESULT(0)
+            }
             WM_TIMER if wp.0 == PREWARM_TIMER => {
                 with_app(&mut |app| {
                     for _ in 0..PREWARM_BATCH {
@@ -1064,12 +1079,52 @@ pub unsafe fn create_window(class: PCWSTR, title: PCWSTR, hinst: HINSTANCE) -> R
                 r = RECT { left: r.right - w, top: r.top, right: r.right, bottom: r.top + h };
             }
             let hwnd = CreateWindowExW(ex, class, title, WS_OVERLAPPEDWINDOW, r.left, r.top, r.right - r.left, r.bottom - r.top, None, None, hinst, None)?;
+            before_showing(hwnd);
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             return Ok(hwnd);
         }
-        let hwnd = CreateWindowExW(ex, class, title, WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, 1200, 800, None, None, hinst, None)?;
-        let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+        // Made maximized and the size of the screen it opens on (the work
+        // area of the monitor with the foreground window, the taskbar when it
+        // was clicked): maximizing a window made at its default size left it
+        // visible at that size for ~50 ms (filmed). It restores to 1200x800.
+        let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        let _ = GetMonitorInfoW(MonitorFromWindow(GetForegroundWindow(), MONITOR_DEFAULTTOPRIMARY), &mut mi);
+        let r = mi.rcWork;
+        let hwnd = CreateWindowExW(ex, class, title, WS_OVERLAPPEDWINDOW | WS_MAXIMIZE, r.left, r.top, r.right - r.left, r.bottom - r.top, None, None, hinst, None)?;
+        before_showing(hwnd);
+        let _ = ShowWindow(hwnd, SW_SHOWMAXIMIZED);
+        let mut wp = WINDOWPLACEMENT { length: std::mem::size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+        if GetWindowPlacement(hwnd, &mut wp).is_ok() {
+            let (x, y) = (r.left + 100, r.top + 100);
+            wp.rcNormalPosition = RECT { left: x, top: y, right: x + 1200, bottom: y + 800 };
+            let _ = SetWindowPlacement(hwnd, &wp);
+        }
         Ok(hwnd)
+    }
+}
+
+// Opening without a flash (filmed: the window appeared at its default size,
+// Windows animated it to maximized, the title bar went from dark to light
+// over the black terminal, and the window showed a grey or white surface
+// for ~50 ms before its first frame): no open animation, a dark title bar,
+// and cloaked (Windows doesn't show it at all) until the first frame.
+unsafe fn before_showing(hwnd: HWND) {
+    use windows::Win32::Graphics::Dwm::{DWMWA_CLOAK, DWMWA_TRANSITIONS_FORCEDISABLED, DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
+    let on = BOOL(1);
+    unsafe {
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, &on as *const BOOL as *const _, std::mem::size_of::<BOOL>() as u32);
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &on as *const BOOL as *const _, std::mem::size_of::<BOOL>() as u32);
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_CLOAK, &on as *const BOOL as *const _, std::mem::size_of::<BOOL>() as u32);
+    }
+}
+
+/// Show a window made cloaked (see before_showing).
+fn uncloak(hwnd: HWND) {
+    use windows::Win32::Graphics::Dwm::{DWMWA_CLOAK, DwmSetWindowAttribute};
+    let off = BOOL(0);
+    unsafe {
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_CLOAK, &off as *const BOOL as *const _, std::mem::size_of::<BOOL>() as u32);
+        let _ = KillTimer(hwnd, UNCLOAK_TIMER);
     }
 }
 
@@ -1204,11 +1259,13 @@ fn open_window() -> bool {
                     started: Instant::now(),
                     press_cell: None,
                     press_selected: false,
+                    cloaked: true,
                 },
             )
         });
         let _ = InvalidateRect(hwnd, None, false);
         SetTimer(hwnd, PREWARM_TIMER, PREWARM_FIRST_MS, None);
+        SetTimer(hwnd, UNCLOAK_TIMER, UNCLOAK_AFTER_MS, None);
     }
     true
 }
