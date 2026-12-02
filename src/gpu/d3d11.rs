@@ -2,6 +2,10 @@
 // composition swapchain API where the system can show it directly, else (or
 // with SVPRESENTER=dxgi, and on WARP) a DXGI swap chain.
 //
+// One device for all windows on a GPU (Device, below): each window has its
+// own presenter, cells, atlas and blend tables on it. All windows run on one
+// thread, so the device is never used by two threads at once.
+//
 // Only changed rows are drawn: each buffer keeps its pixels, and the
 // presenter says how many frames ago the one to draw was drawn; a frame
 // draws the rows that changed since then (scissored) and tells the
@@ -16,6 +20,7 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
 use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromWindow};
 use windows::core::*;
+use std::rc::{Rc, Weak};
 
 const SHADER: &str = include_str!("grid.hlsl");
 
@@ -23,6 +28,8 @@ const SHADER: &str = include_str!("grid.hlsl");
 const HISTORY: usize = 8;
 
 pub struct D3d11 {
+    // Keeps the shared device alive (dev, ctx, vs, ps and raster are its).
+    device: Rc<Device>,
     dev: ID3D11Device,
     ctx: ID3D11DeviceContext,
     out: Box<dyn Presenter>,
@@ -47,6 +54,91 @@ pub struct D3d11 {
     kick: Option<ID3D11RenderTargetView>,
     w: u32,
     h: u32,
+}
+
+/// A D3D11 device and what every window's pass on it shares.
+pub struct Device {
+    dev: ID3D11Device,
+    ctx: ID3D11DeviceContext,
+    vs: ID3D11VertexShader,
+    ps: ID3D11PixelShader,
+    raster: ID3D11RasterizerState,
+    // Its windows present through the composition swapchain (else DXGI).
+    comp: bool,
+    // The GPU (None: WARP, never shared).
+    luid: Option<i64>,
+    // Bench: lost on purpose (SVLOSE), for every window on it.
+    gone: std::cell::Cell<bool>,
+}
+
+thread_local! {
+    // The device new windows use, while some window holds it.
+    static SHARED: std::cell::RefCell<Weak<Device>> = const { std::cell::RefCell::new(Weak::new()) };
+}
+
+impl Device {
+    /// On the GPU driving the window's monitor, or on the CPU (WARP). Takes
+    /// ~0.2 s: made on another thread (Grid::start).
+    pub fn new(hwnd: HWND, warp: bool) -> Result<Device> {
+        unsafe {
+            let adapter = if warp { None } else { adapter_for(hwnd) };
+            let driver = match (warp, adapter.is_some()) {
+                (true, _) => D3D_DRIVER_TYPE_WARP,
+                (false, true) => D3D_DRIVER_TYPE_UNKNOWN,
+                (false, false) => D3D_DRIVER_TYPE_HARDWARE,
+            };
+            let (mut dev, mut ctx) = (None, None);
+            // The composition swapchain API asks for a device without the
+            // driver's internal threading (measured: frames reach the screen
+            // ~1 ms sooner, less CPU). Bench: SVD3D11NOTHREADS=1 for DXGI too.
+            let comp = !warp && std::env::var_os("SVPRESENTER").is_none_or(|v| v != "dxgi");
+            let mut flags = D3D11_CREATE_DEVICE_SINGLETHREADED;
+            if comp || (cfg!(feature = "bench") && std::env::var_os("SVD3D11NOTHREADS").is_some_and(|v| v == "1")) {
+                flags |= D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS;
+            }
+            D3D11CreateDevice(adapter.as_ref(), driver, HMODULE::default(), flags, None, D3D11_SDK_VERSION, Some(&mut dev), None, Some(&mut ctx))?;
+            let (dev, ctx): (ID3D11Device, ID3D11DeviceContext) = (dev.unwrap(), ctx.unwrap());
+            dev.cast::<IDXGIDevice1>()?.SetMaximumFrameLatency(1)?;
+            let rd = D3D11_RASTERIZER_DESC { FillMode: D3D11_FILL_SOLID, CullMode: D3D11_CULL_NONE, DepthClipEnable: true.into(), ScissorEnable: true.into(), ..Default::default() };
+            let mut raster = None;
+            dev.CreateRasterizerState(&rd, Some(&mut raster))?;
+            let (vsb, psb) = shaders()?;
+            let (mut vs, mut ps) = (None, None);
+            dev.CreateVertexShader(&vsb, None, Some(&mut vs))?;
+            dev.CreatePixelShader(&psb, None, Some(&mut ps))?;
+            let luid = if warp { None } else { dev.cast::<IDXGIDevice>()?.GetAdapter()?.GetDesc().ok().filter(|a| a.VendorId != 0x1414).map(|a| super::luid(a.AdapterLuid)) };
+            Ok(Device { dev, ctx, vs: vs.unwrap(), ps: ps.unwrap(), raster: raster.unwrap(), comp, luid, gone: std::cell::Cell::new(false) })
+        }
+    }
+
+    fn removed(&self) -> bool {
+        self.gone.get() || unsafe { self.dev.GetDeviceRemovedReason() }.is_err()
+    }
+
+    /// The shared device, if there is one for the GPU driving the window's
+    /// monitor and it isn't lost. Bench: SVSHAREDEVICE=0 never shares.
+    pub fn shared_for(hwnd: HWND) -> Option<Rc<Device>> {
+        if cfg!(feature = "bench") && std::env::var_os("SVSHAREDEVICE").is_some_and(|v| v == "0") {
+            return None;
+        }
+        let d = SHARED.with(|s| s.borrow().upgrade())?;
+        let theirs = adapter_for(hwnd).and_then(|a| unsafe { a.GetDesc() }.ok()).map(|d| super::luid(d.AdapterLuid));
+        (!d.removed() && d.luid.is_some() && d.luid == theirs).then_some(d)
+    }
+
+    /// Offer the device to windows made from now on (on the windows'
+    /// thread), unless they have a working one already.
+    fn offer(d: &Rc<Device>) {
+        if d.luid.is_none() || d.removed() {
+            return;
+        }
+        SHARED.with(|s| {
+            let mut s = s.borrow_mut();
+            if s.upgrade().is_none_or(|old| old.removed()) {
+                *s = Rc::downgrade(d);
+            }
+        });
+    }
 }
 
 // The adapter that drives the window's monitor.
@@ -143,41 +235,18 @@ fn texture(dev: &ID3D11Device, w: u32, h: u32, format: DXGI_FORMAT) -> Result<(I
 }
 
 impl D3d11 {
-    /// On the GPU driving the window's monitor, or on the CPU (WARP).
-    pub fn new_on(hwnd: HWND, warp: bool) -> Result<D3d11> {
+    /// The window's pass on `device`: its presenter, cells, atlas and blend
+    /// tables (a few ms; the device is what takes long to make).
+    pub fn on(device: Rc<Device>, hwnd: HWND) -> Result<D3d11> {
         unsafe {
-            let adapter = if warp { None } else { adapter_for(hwnd) };
-            let driver = match (warp, adapter.is_some()) {
-                (true, _) => D3D_DRIVER_TYPE_WARP,
-                (false, true) => D3D_DRIVER_TYPE_UNKNOWN,
-                (false, false) => D3D_DRIVER_TYPE_HARDWARE,
-            };
-            let (mut dev, mut ctx) = (None, None);
-            // The composition swapchain API asks for a device without the
-            // driver's internal threading (measured: frames reach the screen
-            // ~1 ms sooner, less CPU). Bench: SVD3D11NOTHREADS=1 for DXGI too.
-            let comp = !warp && std::env::var_os("SVPRESENTER").is_none_or(|v| v != "dxgi");
-            let mut flags = D3D11_CREATE_DEVICE_SINGLETHREADED;
-            if comp || (cfg!(feature = "bench") && std::env::var_os("SVD3D11NOTHREADS").is_some_and(|v| v == "1")) {
-                flags |= D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS;
-            }
-            D3D11CreateDevice(adapter.as_ref(), driver, HMODULE::default(), flags, None, D3D11_SDK_VERSION, Some(&mut dev), None, Some(&mut ctx))?;
-            let (dev, ctx): (ID3D11Device, ID3D11DeviceContext) = (dev.unwrap(), ctx.unwrap());
-            dev.cast::<IDXGIDevice1>()?.SetMaximumFrameLatency(1)?;
-            let out: Box<dyn Presenter> = match comp.then(|| Comp::new(&dev, hwnd)).flatten() {
+            let (dev, ctx) = (device.dev.clone(), device.ctx.clone());
+            let out: Box<dyn Presenter> = match device.comp.then(|| Comp::new(&dev, hwnd)).flatten() {
                 Some(c) => {
                     crate::presentlog::mark("presenter-comp");
                     Box::new(c)
                 }
                 None => Box::new(Dxgi::new(&dev, hwnd)?),
             };
-            let rd = D3D11_RASTERIZER_DESC { FillMode: D3D11_FILL_SOLID, CullMode: D3D11_CULL_NONE, DepthClipEnable: true.into(), ScissorEnable: true.into(), ..Default::default() };
-            let mut raster = None;
-            dev.CreateRasterizerState(&rd, Some(&mut raster))?;
-            let (vsb, psb) = shaders()?;
-            let (mut vs, mut ps) = (None, None);
-            dev.CreateVertexShader(&vsb, None, Some(&mut vs))?;
-            dev.CreatePixelShader(&psb, None, Some(&mut ps))?;
             let cbd = D3D11_BUFFER_DESC { ByteWidth: std::mem::size_of::<Frame>() as u32, Usage: D3D11_USAGE_DEFAULT, BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32, ..Default::default() };
             let mut cb = None;
             dev.CreateBuffer(&cbd, None, Some(&mut cb))?;
@@ -186,13 +255,14 @@ impl D3d11 {
             let atlas = texture(&dev, ATLAS, 1, DXGI_FORMAT_R8G8B8A8_UINT)?;
             let luts = texture(&dev, 256, MAX_LUTS * 4, DXGI_FORMAT_R8_UINT)?;
             Ok(D3d11 {
+                vs: device.vs.clone(),
+                ps: device.ps.clone(),
+                raster: device.raster.clone(),
+                device,
                 dev,
                 ctx,
                 out,
-                vs: vs.unwrap(),
-                ps: ps.unwrap(),
                 cb: cb.unwrap(),
-                raster: raster.unwrap(),
                 cells: None,
                 layers,
                 atlas,
@@ -366,8 +436,12 @@ impl Backend for D3d11 {
     }
 
     fn lost(&mut self) -> bool {
-        self.lost |= unsafe { self.dev.GetDeviceRemovedReason() }.is_err() || self.out.lost();
+        self.lost |= self.device.removed() || self.out.lost();
         self.lost
+    }
+
+    fn share(&self) {
+        Device::offer(&self.device);
     }
 
     fn adapter(&mut self) -> Option<i64> {
@@ -377,8 +451,10 @@ impl Backend for D3d11 {
     }
 
     fn lose(&mut self) {
-        // D3D11 has no way to remove its device: only the app's side of it.
+        // D3D11 has no way to remove its device: only the app's side of it,
+        // for every window on it (as when a GPU really goes).
         self.lost = true;
+        self.device.gone.set(true);
     }
 
     fn keep_alive(&mut self, f: &Frame) {

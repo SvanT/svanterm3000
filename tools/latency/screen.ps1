@@ -9,7 +9,8 @@
 # (SVKEEPALIVE=0), which keep the window on a hardware overlay while typing;
 # "+nopromote" only the refresh-rate presents that get it there after a
 # quiet spell (SVPROMOTE=0); "d3d11+dxgi" D3D11 through a DXGI swap chain
-# instead of the composition swapchain (SVPRESENTER=dxgi). Modes are
+# instead of the composition swapchain (SVPRESENTER=dxgi); "d3d11+bufs2"
+# the composition swapchain with 2 buffers instead of 3 (SVCOMPBUFS). Modes are
 # SVRENDERER values: gdi, d3d11, warp.
 # Per sample:
 #   frame  = keypress -> the app hands over the echo frame (network included)
@@ -49,7 +50,8 @@ function Measure-Present([string]$present, [string]$label) {
     if ($opt -eq 'nopromote') { $env:SVPROMOTE = '0' }
     if ($opt -eq 'comp') { $env:SVPRESENTER = 'comp' }
     if ($opt -eq 'dxgi') { $env:SVPRESENTER = 'dxgi' }
-    try { $p = Start-TestWindow $Exe $Scenarios[$Scenario] $title } finally { Remove-Item env:SVRENDERER, env:SVPRESENTLOG, env:SVKEEPALIVE, env:SVPROMOTE, env:SVPRESENTER -ErrorAction SilentlyContinue }
+    if ($opt -eq 'bufs2') { $env:SVCOMPBUFS = '2' }
+    try { $p = Start-TestWindow $Exe $Scenarios[$Scenario] $title } finally { Remove-Item env:SVRENDERER, env:SVPRESENTLOG, env:SVKEEPALIVE, env:SVPROMOTE, env:SVPRESENTER, env:SVCOMPBUFS -ErrorAction SilentlyContinue }
     try {
         Start-Sleep 8
         [void][LatencyProbe]::Run($title, $Samples)

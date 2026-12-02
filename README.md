@@ -135,7 +135,10 @@ straight to the screen waits for the vblank otherwise), and
 latency aids to compare, `SVKEEPEVERY=<ms>` and `SVKEEPFOR=<ms>` change how
 often and how long after input the keep-alive presents,
 `SVLOSE=<ms>` loses the GPU device that long after each start, and
-`SVD3D11NOTHREADS=1` turns off the Direct3D 11 driver's internal threading.
+`SVD3D11NOTHREADS=1` turns off the Direct3D 11 driver's internal threading,
+`SVSHAREDEVICE=0` gives each window its own Direct3D 11 device,
+`SVCOMPBUFS=<n>` sets the composition swapchain's buffers per window and
+`SVATLASROWS=<rows>` the glyph atlas's first height.
 `SVCONNECT=<addr:port>` connects through a test relay instead of the
 server (the server's host key is still checked; see
 `tools\latency\drop.ps1`). `SVPROFILE=<file>` samples the SSH thread's stack (or the window thread's,

@@ -214,8 +214,15 @@ impl Drop for CompBuf {
     }
 }
 
-// Buffers per window: one shown, one queued, one to draw into.
-const COMP_BUFFERS: usize = 3;
+// Buffers per window: one shown, one queued, one to draw into. Bench:
+// SVCOMPBUFS=<n> for another count.
+fn comp_buffers() -> usize {
+    #[cfg(feature = "bench")]
+    if let Some(n) = std::env::var("SVCOMPBUFS").ok().and_then(|v| v.parse::<usize>().ok()) {
+        return n.clamp(2, 8);
+    }
+    3
+}
 
 impl Comp {
     /// None when the system can't show it directly (no WDDM 3.0, an older
@@ -328,7 +335,7 @@ impl Presenter for Comp {
     fn resize(&mut self, w: u32, h: u32) -> bool {
         self.bufs.clear();
         self.current = None;
-        for _ in 0..COMP_BUFFERS {
+        for _ in 0..comp_buffers() {
             match self.make_buffer(w, h) {
                 Ok(b) => self.bufs.push(b),
                 Err(_) => {

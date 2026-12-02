@@ -154,8 +154,29 @@ Done 2026-12-01 except one device for all windows (deferred: memory only):
   `--bench-features` and `--bench-render` stayed pixel-exact, also from 8
   rows (grown 8, 16, 32: their screens fit in 32 rows). Private memory: one
   window 140 -> 82 MB, each further window +101 -> +43 MB (GPU memory 127
-  -> 67 MB). Sharing the device would save only its ~13 MB per further
-  window, so it stays per window.
+  -> 67 MB).
+  Then one device for all windows on a GPU (d3d11::Device; each window
+  keeps its presenter, cells, atlas and blend tables on it): a window made
+  while another holds a working device for its monitor's GPU builds its
+  renderer on that one, on the window thread, instead of a new device on
+  the init thread. Measured: private memory per further window +43 -> +14.5
+  MB (the driver's own memory per device is most of it), working set +20
+  -> +1.3 MB, GPU memory +67 -> +56 MB; the window's GPU renderer takes
+  over 6 ms after it's started instead of ~180 ms. A lost device is lost
+  for all its windows (bench SVLOSE marks the shared device gone): each
+  makes a new device as before, and two windows recovering at once make
+  one each (shared again from the next window made). Tested with two
+  windows losing it three times (each made a new device twice, then went
+  back to GDI) and a second window drawn directly (131 of 143 presents).
+  Bench `SVSHAREDEVICE=0` makes a device per window, to compare.
+  Two composition buffers instead of three (bench `SVCOMPBUFS=2`) would
+  save one buffer per window (16 MB on the panel, 32 MB at 4K) and stay
+  pixel-exact, but a frame drawn while the last one waits for the screen
+  must wait for a buffer: `--bench-render` frames took ~4 ms instead of
+  ~1.2-2 (a 240 Hz refresh), and keypress-to-screen on the panel (2 x 40
+  samples each) was the same typing idle (mean 8.9/8.5 vs 9.1/8.4 ms) but
+  ~1 ms worse beside a flood (11.5/11.2 vs 10.9/9.7 ms; the handed-over
+  frame 9.2/8.6 vs 8.8/7.8). At 60 Hz a wait is 4x as long. Kept at three.
 - **Device lost** (driver update, TDR, GPU switch): `Present` returns
   `DXGI_ERROR_DEVICE_REMOVED`; recreate the device on the same window, and
   if no GPU device can be made, use D3D11's software rasterizer (WARP)

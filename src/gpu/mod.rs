@@ -76,6 +76,9 @@ pub trait Backend {
     fn lost(&mut self) -> bool {
         false
     }
+    /// Offer this backend's device to windows made later (see
+    /// d3d11::Device). Called on the windows' thread.
+    fn share(&self) {}
     /// The GPU the device runs on (None: unknown, or WARP).
     fn adapter(&mut self) -> Option<i64> {
         None
@@ -194,8 +197,12 @@ pub struct CellIn {
 /// Posted to a window when its GPU renderer is ready (see Grid::start).
 pub const READY: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 3;
 
-/// A renderer being made on another thread (Grid::start).
-pub struct Pending(std::sync::mpsc::Receiver<windows::core::Result<Made>>);
+/// A renderer being made (Grid::start): with a new device on another
+/// thread, or here on a device another window made.
+pub enum Pending {
+    Thread(std::sync::mpsc::Receiver<windows::core::Result<Made>>),
+    Here(windows::Win32::Foundation::HWND, std::cell::Cell<Option<std::rc::Rc<d3d11::Device>>>, String),
+}
 
 // Made on the init thread, then used only on the window's thread: the COM
 // objects inside are never used by two threads at once.
@@ -205,21 +212,47 @@ unsafe impl Send for Made {}
 impl Pending {
     /// The renderer, once it's made (or why it couldn't be).
     pub fn take(&self) -> Option<windows::core::Result<Grid>> {
-        self.0.try_recv().ok().map(|r| r.map(|m| m.0))
+        match self {
+            Pending::Thread(rx) => rx.try_recv().ok().map(Self::arrived),
+            Pending::Here(hwnd, device, name) => device.take().map(|d| Grid::on(*hwnd, d, name)),
+        }
+    }
+
+    // A renderer made on another thread, now on the window's: its device is
+    // offered to windows made later.
+    fn arrived(r: windows::core::Result<Made>) -> windows::core::Result<Grid> {
+        r.map(|m| {
+            m.0.backend.share();
+            m.0
+        })
     }
 
     /// Bench: wait for it.
     #[cfg(feature = "bench")]
     pub fn wait(&self) -> Option<windows::core::Result<Grid>> {
-        self.0.recv().ok().map(|r| r.map(|m| m.0))
+        match self {
+            Pending::Thread(rx) => rx.recv().ok().map(Self::arrived),
+            Pending::Here(..) => self.take(),
+        }
     }
 }
 
 impl Grid {
-    /// Make the renderer for `hwnd` on another thread: creating a GPU device
-    /// takes ~0.2 s, which GDI covers meanwhile. READY is posted to the window
-    /// when it's done.
+    /// Make the renderer for `hwnd`: on the device another window uses for
+    /// that monitor's GPU (made when the window takes it), or else with a new
+    /// device on another thread (that takes ~0.2 s, which GDI covers
+    /// meanwhile). READY is posted to the window when it can take it.
     pub fn start(hwnd: windows::Win32::Foundation::HWND, name: String) -> Pending {
+        crate::presentlog::mark("gpu-start");
+        if name != "warp" {
+            if let Some(d) = d3d11::Device::shared_for(hwnd) {
+                crate::presentlog::mark("device-shared");
+                unsafe {
+                    let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(hwnd, READY, windows::Win32::Foundation::WPARAM(0), windows::Win32::Foundation::LPARAM(0));
+                }
+                return Pending::Here(hwnd, std::cell::Cell::new(Some(d)), name);
+            }
+        }
         let (tx, rx) = std::sync::mpsc::channel();
         let h = hwnd.0 as isize;
         let _ = std::thread::Builder::new().name("gpu init".into()).spawn(move || {
@@ -242,17 +275,19 @@ impl Grid {
                 let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(hwnd, READY, windows::Win32::Foundation::WPARAM(0), windows::Win32::Foundation::LPARAM(0));
             }
         });
-        Pending(rx)
+        Pending::Thread(rx)
     }
 
+    /// With a new device. "warp": D3D11 on the CPU, when no GPU device can
+    /// be made after one was lost and GDI can't draw the window any more (it
+    /// had a DXGI swap chain).
     pub fn new(hwnd: windows::Win32::Foundation::HWND, name: &str) -> windows::core::Result<Grid> {
-        let backend: Box<dyn Backend> = match name {
-            // D3D11 on the CPU (WARP): when no GPU device can be made after
-            // one was lost and GDI can't draw the window any more (it had a
-            // DXGI swap chain).
-            "warp" => Box::new(d3d11::D3d11::new_on(hwnd, true)?),
-            _ => Box::new(d3d11::D3d11::new_on(hwnd, false)?),
-        };
+        let device = d3d11::Device::new(hwnd, name == "warp")?;
+        Self::on(hwnd, std::rc::Rc::new(device), name)
+    }
+
+    fn on(hwnd: windows::Win32::Foundation::HWND, device: std::rc::Rc<d3d11::Device>, name: &str) -> windows::core::Result<Grid> {
+        let backend: Box<dyn Backend> = Box::new(d3d11::D3d11::on(device, hwnd)?);
         let mut g = Grid {
             backend,
             name: name.to_string(),
