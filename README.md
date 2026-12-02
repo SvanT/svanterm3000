@@ -79,12 +79,14 @@ it needs presents every ~47 ms after input to stay on the direct path
 (the keep-alive) and still loses it after a pause. `SVRENDERER` picks
 another renderer:
 
-- `d3d12`: Direct3D 12 with a DXGI swap chain (falls back to Direct3D 11 if
-  it can't be made);
 - `gdi`: CPU rendering presented with GDI (also the default in remote
   desktop sessions, and for any value it doesn't know);
 - `warp`: Direct3D 11 on the CPU (used after a GPU is lost three times in
-  a row).
+  a row, where GDI can't draw the window again: after a DXGI swap chain;
+  after the composition swapchain GDI takes over).
+
+Direct3D 12, Vulkan and OpenGL renderers were built and measured (git
+history before 2026-12-02) and removed: none beat Direct3D 11 here.
 
 See `docs\composition-swapchain-plan.md` and `docs\gpu-renderer-plan.md`
 for the measurements.
@@ -125,16 +127,14 @@ ClearType settings and the cost of building fonts. In a bench build,
 `,` typed (the latency probe's key), how long its echo took to arrive and
 then to be drawn, and counts of how draws came about, plus MB parsed, parse
 and draw time. Set it before running `tools\latency\ab.ps1` on bench builds.
-In bench builds `SVRENDERER` also takes `vulkan` and `gl`; `SVPRESENT` is
-its older name, which also takes `dxgi` (GDI's frames through a swap chain).
 `SVPRESENTLOG=<file>` logs frames, presents, when they reached the screen,
 vblanks and every draw over 2.5 ms (`tools\latency\screen.ps1` reads it),
 `SVBENCHGAP=<ms>` spaces `--bench-render`'s frames (a GPU that presents
 straight to the screen waits for the vblank otherwise), and
 `SVKEEPALIVE=0`, `SVPROMOTE=0`, `SVKICK=0` turn off the GPU renderer's
 latency aids to compare, `SVKEEPEVERY=<ms>` and `SVKEEPFOR=<ms>` change how
-often and how long after input the keep-alive presents, `SVFAIL=d3d12`
-makes Direct3D 12 fail (the window falls back to Direct3D 11), and
+often and how long after input the keep-alive presents,
+`SVLOSE=<ms>` loses the GPU device that long after each start, and
 `SVD3D11NOTHREADS=1` turns off the Direct3D 11 driver's internal threading.
 `SVCONNECT=<addr:port>` connects through a test relay instead of the
 server (the server's host key is still checked; see

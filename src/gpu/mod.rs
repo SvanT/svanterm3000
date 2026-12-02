@@ -1,5 +1,4 @@
-// GPU grid renderer (D3D11 by default; SVRENDERER=d3d12, or gdi for none;
-// bench builds also vulkan or gl, and the older SVPRESENT): the CPU only
+// GPU grid renderer (D3D11; SVRENDERER=gdi for none): the CPU only
 // says what each cell holds; one full-screen pass on the GPU (grid.hlsl)
 // draws every pixel, in the same order and with the same integer blend as
 // render.rs's draw_row, so the two match pixel for pixel.
@@ -22,12 +21,7 @@ use crate::font::{Fonts, Glyph, Lut};
 use std::collections::HashMap;
 
 pub mod d3d11;
-pub mod d3d12;
 mod present11;
-#[cfg(feature = "bench")]
-mod opengl;
-#[cfg(feature = "bench")]
-pub mod vulkan;
 
 pub const ATLAS: u32 = 4096;
 pub const MAX_LAYERS: usize = 1 << 16;
@@ -128,20 +122,16 @@ pub trait Backend {
 }
 
 /// The GPU renderer to use: SVRENDERER=d3d11 (the default: it presents
-/// through the composition swapchain, see present11.rs), d3d12, warp
-/// (D3D11 on the CPU, as after lost devices) or gdi (none); bench builds
-/// also vulkan|gl, and SVPRESENT, its older name, where any other value
-/// (gdi, dxgi) means none. None: GDI draws. Remote desktop sessions default
+/// through the composition swapchain, see present11.rs), warp (D3D11 on
+/// the CPU, as after lost devices) or gdi (none; also any value it doesn't
+/// know). None: GDI draws. Remote desktop sessions default
 /// to GDI: there's no local screen for a swap chain to reach directly, and
 /// the GPU path is untested there.
 pub fn backend_name() -> Option<String> {
-    let mut m = std::env::var("SVRENDERER").ok();
-    if cfg!(feature = "bench") && m.is_none() {
-        m = std::env::var("SVPRESENT").ok();
-    }
+    let m = std::env::var("SVRENDERER").ok();
     let remote = || unsafe { windows::Win32::UI::WindowsAndMessaging::GetSystemMetrics(windows::Win32::UI::WindowsAndMessaging::SM_REMOTESESSION) != 0 };
     let m = m.unwrap_or_else(|| if remote() { "gdi" } else { "d3d11" }.into());
-    let known = matches!(m.as_str(), "d3d11" | "d3d12" | "warp") || (cfg!(feature = "bench") && matches!(m.as_str(), "vulkan" | "gl"));
+    let known = matches!(m.as_str(), "d3d11" | "warp");
     known.then_some(m)
 }
 
@@ -218,22 +208,16 @@ impl Pending {
 
 impl Grid {
     /// Make the renderer for `hwnd` on another thread: creating a GPU device
-    /// takes ~160 ms (D3D11) to ~230 ms (D3D12), which GDI covers meanwhile
-    /// (it can draw a window until a swap chain takes over). READY is posted
-    /// to the window when it's done; OpenGL (bench) is made here, as a GL
-    /// context belongs to the thread that made it.
+    /// takes ~0.2 s, which GDI covers meanwhile. READY is posted to the window
+    /// when it's done.
     pub fn start(hwnd: windows::Win32::Foundation::HWND, name: String) -> Pending {
         let (tx, rx) = std::sync::mpsc::channel();
-        if name == "gl" {
-            let _ = tx.send(Grid::new(hwnd, &name).map(Made));
-            return Pending(rx);
-        }
         let h = hwnd.0 as isize;
         let _ = std::thread::Builder::new().name("gpu init".into()).spawn(move || {
             let hwnd = windows::Win32::Foundation::HWND(h as *mut _);
-            // Right after a device was lost, D3D12 can hand back that same
-            // (removed) device until the last reference to it is gone: wait
-            // a little and try again.
+            // Right after a device was lost, the driver can hand back that
+            // same (removed) device until the last reference to it is gone
+            // (seen with D3D12): wait a little and try again.
             let mut made = Grid::new(hwnd, &name);
             for _ in 0..5 {
                 match &made {
@@ -242,14 +226,6 @@ impl Grid {
                         made = Grid::new(hwnd, &name);
                     }
                     _ => break,
-                }
-            }
-            // No D3D12 (an older GPU or driver): D3D11, still before the
-            // window has a swap chain, then GDI if that fails too.
-            if name == "d3d12" {
-                if let Err(e) = &made {
-                    eprintln!("D3D12 renderer unavailable, trying D3D11: {e}");
-                    made = Grid::new(hwnd, "d3d11");
                 }
             }
             let _ = tx.send(made.map(Made));
@@ -262,16 +238,9 @@ impl Grid {
 
     pub fn new(hwnd: windows::Win32::Foundation::HWND, name: &str) -> windows::core::Result<Grid> {
         let backend: Box<dyn Backend> = match name {
-            // Bench: SVFAIL=d3d12 makes D3D12 fail, to check the fallback.
-            #[cfg(feature = "bench")]
-            "d3d12" if std::env::var("SVFAIL").is_ok_and(|v| v == "d3d12") => return Err(windows::Win32::Foundation::E_FAIL.into()),
-            "d3d12" => Box::new(d3d12::D3d12::new(hwnd)?),
-            #[cfg(feature = "bench")]
-            "vulkan" => Box::new(vulkan::Vulkan::new(hwnd).map_err(|e| windows::core::Error::new(windows::core::HRESULT(-1), e))?),
-            #[cfg(feature = "bench")]
-            "gl" => Box::new(opengl::Gl::new(hwnd).map_err(|e| windows::core::Error::new(windows::core::HRESULT(-1), e))?),
             // D3D11 on the CPU (WARP): when no GPU device can be made after
-            // one was lost (GDI can't draw a window that had a swap chain).
+            // one was lost and GDI can't draw the window any more (it had a
+            // DXGI swap chain).
             "warp" => Box::new(d3d11::D3d11::new_on(hwnd, true)?),
             _ => Box::new(d3d11::D3d11::new_on(hwnd, false)?),
         };

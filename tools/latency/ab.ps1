@@ -5,7 +5,8 @@
 #   .\ab.ps1 -Exe ..\..\bin\release\svanterm3000.exe, ..\..\target\release\svanterm3000.exe -Scenario flood
 # Scenarios: idle (an echo pane), flood (a base64 flood in the pane below),
 # flood-beside (a flood right beside a narrow echo pane).
-# -Present gdi, dxgi, d3d11, ...: one bench build, once per SVPRESENT value.
+# -Present gdi, d3d11, d3d11+dxgi, warp: one build, once per renderer
+# (SVRENDERER; "+dxgi": SVPRESENTER=dxgi).
 # Set SVMONITOR first to put the windows on another monitor.
 param(
     [Parameter(Mandatory)][string[]]$Exe,
@@ -21,8 +22,12 @@ $script = $Scenarios[$Scenario]
 function Measure-Build([string]$exe, [string]$label, [int]$count, [string]$present) {
     Stop-RemoteTmux
     $title = "SVTEST-ab-$([guid]::NewGuid().ToString('N').Substring(0, 8))"
-    if ($present) { $env:SVPRESENT = $present }
-    try { $p = Start-TestWindow $exe $script $title } finally { if ($present) { Remove-Item env:SVPRESENT } }
+    if ($present) {
+        $mode, $opt = $present -split '\+'
+        $env:SVRENDERER = $mode
+        if ($opt -eq 'dxgi') { $env:SVPRESENTER = 'dxgi' }
+    }
+    try { $p = Start-TestWindow $exe $script $title } finally { Remove-Item env:SVRENDERER, env:SVPRESENTER -ErrorAction SilentlyContinue }
     try {
         Start-Sleep 8
         $cpu0 = $p.TotalProcessorTime.TotalSeconds; $t = [Diagnostics.Stopwatch]::StartNew()

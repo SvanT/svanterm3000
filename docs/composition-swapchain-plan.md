@@ -287,6 +287,18 @@ read back every second, the present log:
   the display turning off and on, a DPI change (both screens are at 150%,
   so moving doesn't change it), Remote Desktop, hybrid GPU mode.
 
+### Power (2026-12-02)
+
+GPU power (nvidia-smi, 250 ms samples), 20 s at rest and 10 s of posted
+typing, 3 rounds alternating, the display kept awake, a maximized test
+window on the panel: GDI 15.4-15.6 W at rest / 15.4 typing; D3D11 DXGI
+15.5 / 16.1-16.4; composition 15.8-16.2 / 16.1-16.6 (no test window:
+16.4-16.8). Graphics clock the same (~215-230 MHz) for all, so the
+composition window's ~0.4-0.6 W at rest is the display plane Windows keeps
+for it (a DXGI window is composed again when idle), the same cost both GPU
+paths pay while typing. Process CPU typing 10 s: GDI 47-109 ms, DXGI
+281-578, composition 47-141.
+
 ## Not in this plan
 
 - Present target times (the API can show a frame at a chosen time; could
