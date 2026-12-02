@@ -387,6 +387,10 @@ impl Backend for D3d11 {
         self.out.latency_aids()
     }
 
+    fn gdi_can_return(&self) -> bool {
+        self.out.gdi_can_return()
+    }
+
     fn kick(&mut self) {
         unsafe {
             if self.kick.is_none() {

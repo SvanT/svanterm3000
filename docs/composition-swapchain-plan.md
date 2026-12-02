@@ -264,6 +264,29 @@ where not (and `SVPRESENTER=dxgi` as the way back); remove the keep-alive
 and promotion if the DXGI path is only a fallback by then (decide from step
 4's numbers); README, memory notes.
 
+### Robustness of the default (2026-12-02)
+
+Test windows on the panel, ticks.sh (a comma every 250 ms), the screen
+read back every second, the present log:
+- **Lost device** (bench `SVLOSE=3000`: lost 3 s after each start): made
+  again with the composition presenter twice, then (third loss) **GDI**
+  instead of WARP: GDI can draw the window again after a composition
+  swapchain (`Backend::gdi_can_return`), faster than WARP (61-67 ms a
+  full frame) and 31 MB instead of ~100. Found on the way: the presenter
+  must wait for DirectComposition's commit (`WaitForCommitCompletion`)
+  when it takes its visual off the window, or the visual stays and GDI's
+  frames don't show. The screen kept changing through all three losses.
+- **5 minimize/restore, 400 resizes, maximize:** drawn after each; handles
+  390-394 and private memory 141-142 MB throughout (no leaks).
+- **Moved to the 4K, maximized there, moved back:** drawn everywhere, 121
+  of 140 presents direct.
+- **A second window** (same process): both made with the composition
+  presenter, 129 of 141 presents direct; +100 MB for the second window
+  (one device per window).
+- Not tested here (need the user or another machine): sleep/resume and
+  the display turning off and on, a DPI change (both screens are at 150%,
+  so moving doesn't change it), Remote Desktop, hybrid GPU mode.
+
 ## Not in this plan
 
 - Present target times (the API can show a frame at a chosen time; could

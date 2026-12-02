@@ -104,6 +104,12 @@ pub trait Backend {
     fn latency_aids(&self) -> bool {
         true
     }
+    /// Whether GDI can draw the window again once this renderer is gone (a
+    /// composition swapchain's visual can be taken off the window; after a
+    /// DXGI swap chain GDI never shows again: measured, gpuprobe handoff).
+    fn gdi_can_return(&self) -> bool {
+        false
+    }
     // The rest is for the bench (--bench-render): checking and timing frames.
     /// Bench: keep a copy of each presented frame (see presented).
     #[cfg_attr(not(feature = "bench"), allow(dead_code))]
@@ -488,6 +494,10 @@ impl Grid {
 
     pub fn latency_aids(&self) -> bool {
         self.backend.latency_aids()
+    }
+
+    pub fn gdi_can_return(&self) -> bool {
+        self.backend.gdi_can_return()
     }
 
     /// Present the frame again unchanged (see Renderer::keep_alive).

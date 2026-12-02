@@ -50,6 +50,8 @@ pub struct Renderer {
     hwnd: isize,
     backend: Option<String>,
     swapped: bool,
+    // GDI can draw the window again if the GPU renderer goes (see recover).
+    gdi_back: bool,
     losses: u32,
     gpu_since: Option<std::time::Instant>,
     // Bench: SVLOSE=<ms>, when to make the device go away.
@@ -163,6 +165,7 @@ impl Renderer {
                 hwnd: hwnd.0 as isize,
                 backend: crate::gpu::backend_name(),
                 swapped: false,
+                gdi_back: false,
                 losses: 0,
                 gpu_since: None,
                 #[cfg(feature = "bench")]
@@ -239,6 +242,7 @@ impl Renderer {
                 if self.w > 0 && self.h > 0 {
                     g.resize(self.w, self.h);
                 }
+                self.gdi_back = g.gdi_can_return();
                 self.gpu = Some(g);
                 self.swapped = true;
                 self.gpu_since = Some(std::time::Instant::now());
@@ -284,9 +288,10 @@ impl Renderer {
     }
 
     /// The GPU device is gone: make the renderer again for this window, on
-    /// another thread (~0.2 s; GDI can't draw a window that had a swap
-    /// chain, so it shows its last frame meanwhile). After two devices lost
-    /// or not made within 30 s of each other, D3D11 on the CPU (WARP).
+    /// another thread (~0.2 s; the window shows its last frame meanwhile).
+    /// After two devices lost or not made within 30 s of each other: GDI if
+    /// it can draw the window again (after a composition swapchain), else
+    /// D3D11 on the CPU (WARP).
     fn recover(&mut self) {
         self.gpu = None;
         // Losses count when they come close together: a device that ran a
@@ -296,6 +301,15 @@ impl Renderer {
         }
         self.losses += 1;
         crate::presentlog::mark("gpu-lost");
+        // Lost again and again: GDI, where it can draw the window again
+        // (faster than D3D11 on the CPU, which is the last resort where it
+        // can't: measured 61-67 ms a full frame).
+        if self.losses >= 3 && self.gdi_back {
+            self.swapped = false;
+            self.on_screen.clear();
+            crate::presentlog::mark("gdi-back");
+            return;
+        }
         let name = if self.losses >= 3 { "warp".to_string() } else { self.backend.clone().unwrap_or_else(|| "d3d11".into()) };
         if self.losses > 3 {
             eprintln!("GPU renderer: WARP failed too; the window can't be drawn");

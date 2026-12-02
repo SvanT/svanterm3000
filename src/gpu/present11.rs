@@ -49,6 +49,10 @@ pub(super) trait Presenter {
     fn latency_aids(&self) -> bool {
         true
     }
+    /// See Backend::gdi_can_return.
+    fn gdi_can_return(&self) -> bool {
+        false
+    }
     /// Let go of the views into the buffers (before the context's state is
     /// cleared, on resize and when the backend goes away).
     fn release(&mut self);
@@ -409,6 +413,10 @@ impl Presenter for Comp {
         false
     }
 
+    fn gdi_can_return(&self) -> bool {
+        true
+    }
+
     fn release(&mut self) {
         self.current = None;
         self.bufs.clear();
@@ -426,7 +434,11 @@ impl Drop for Comp {
         if let Some((dc, target, _)) = self.dcomp.take() {
             unsafe {
                 let _ = target.SetRoot(None);
-                let _ = dc.Commit();
+                // Wait until the window has really lost the visual: released
+                // right after the commit it stayed on (GDI's frames didn't show).
+                if dc.Commit().is_ok() {
+                    let _ = dc.WaitForCommitCompletion();
+                }
             }
         }
         unsafe {
