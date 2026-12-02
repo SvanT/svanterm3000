@@ -236,10 +236,13 @@ struct App {
     last_motion: Option<(u32, i32, i32, u8)>,
 }
 
-// A window pixel in a pane, clamped to it: the pane's cell and pixel.
-fn pane_point(r: panes::Rect, x: i32, y: i32, cw: i32, ch: i32) -> (u16, u16, i32, i32) {
-    let px = (x - r.x as i32 * cw).clamp(0, (r.w as i32 * cw - 1).max(0));
-    let py = (y - r.y as i32 * ch).clamp(0, (r.h as i32 * ch - 1).max(0));
+// A window pixel in a pane, clamped to its part in view: the pane's cell
+// and pixel.
+fn pane_point(p: panes::Place, x: i32, y: i32, cw: i32, ch: i32) -> (u16, u16, i32, i32) {
+    let v = p.view;
+    let x = x.clamp(v.x as i32 * cw, ((v.x + v.w) as i32 * cw - 1).max(v.x as i32 * cw));
+    let y = y.clamp(v.y as i32 * ch, ((v.y + v.h) as i32 * ch - 1).max(v.y as i32 * ch));
+    let (px, py) = (x - p.x * cw, y - p.y * ch);
     ((px / cw) as u16, (py / ch) as u16, px, py)
 }
 
@@ -725,7 +728,7 @@ impl App {
                 if t.mouse_tracking() {
                     return None;
                 }
-                let (pc, pr) = (col - r.x, row - r.y);
+                let (pc, pr) = r.cell(col, row);
                 t.link_span(pc, pr, r.w).map(|(_, a, b)| (id, pr, a, b))
             })
         } else {
@@ -829,7 +832,7 @@ impl App {
             return false;
         }
         let Some(r) = self.panes.pane_rect(id) else { return false };
-        let page = r.h.saturating_sub(1).max(1) as isize;
+        let page = r.view.h.saturating_sub(1).max(1) as isize;
         self.panes.scroll(id, if up { -page } else { page });
         self.after_input();
         true

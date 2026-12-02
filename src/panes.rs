@@ -8,6 +8,34 @@ use crate::render::Scene;
 
 pub use crate::tmux::layout::Rect;
 
+/// Where a pane is in the window. Normally all of it at its place; when
+/// the window shows part of a layout bigger than itself (tmux sized the
+/// window for another, bigger client), the part in view.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Place {
+    /// The pane's size, in cells.
+    pub w: u16,
+    pub h: u16,
+    /// The window cell its top-left cell is at (negative: off the window's
+    /// left or top edge).
+    pub x: i32,
+    pub y: i32,
+    /// Its part in view, in window cells.
+    pub view: Rect,
+}
+
+impl Place {
+    /// The pane's first column and row in view.
+    pub fn first(&self) -> (u16, u16) {
+        ((self.view.x as i32 - self.x) as u16, (self.view.y as i32 - self.y) as u16)
+    }
+
+    /// A window cell in the view, as the pane's cell.
+    pub fn cell(&self, col: u16, row: u16) -> (u16, u16) {
+        ((col as i32 - self.x) as u16, (row as i32 - self.y) as u16)
+    }
+}
+
 /// A link under the mouse: its pane, the pane's row and columns (inclusive).
 pub type Hover = (u32, u16, u16, u16);
 
@@ -28,10 +56,10 @@ pub trait Panes {
     /// The window's cursor (the active pane's), in window cells.
     fn cursor(&self) -> (u16, u16);
 
-    /// The pane at a window cell, and where it is in window cells.
-    fn pane_at(&self, col: u16, row: u16) -> Option<(u32, Rect)>;
-    /// Where a pane is, if it's shown.
-    fn pane_rect(&self, id: u32) -> Option<Rect>;
+    /// The pane at a window cell, and where it is.
+    fn pane_at(&self, col: u16, row: u16) -> Option<(u32, Place)>;
+    /// Where a pane is, if it's in view.
+    fn pane_rect(&self, id: u32) -> Option<Place>;
     /// The panes shown.
     fn shown(&self) -> Vec<u32>;
     fn term(&self, id: u32) -> Option<&Terminal>;

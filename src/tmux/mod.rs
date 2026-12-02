@@ -15,7 +15,7 @@ pub mod style;
 
 use crate::ghostty::bindings::{GHOSTTY_MODS_ALT, GHOSTTY_MODS_CTRL, GHOSTTY_MODS_SHIFT, GhosttyMods};
 use crate::ghostty::{self, RenderState, Terminal};
-use crate::panes::{Hover, Panes};
+use crate::panes::{Hover, Panes, Place};
 use windows::Win32::UI::Input::KeyboardAndMouse::{VK_BACK, VK_RETURN, VK_TAB};
 use crate::render::{DecorCell, PaneView, Scene};
 use layout::{Layout, Rect, Titles};
@@ -162,6 +162,9 @@ pub struct Client {
     changed: bool,
     pub moved: bool,
     on_hold: Rc<dyn Fn(bool)>,
+    // The layout cell at the window's top left of the panes: (0, 0) unless
+    // the layout is bigger than the window (see view_offset).
+    offset: (u16, u16),
 }
 
 // The options shown, in one format; message-style last: it can hold
@@ -204,6 +207,7 @@ impl Client {
             changed: true,
             moved: true,
             on_hold,
+            offset: (0, 0),
         };
         c.rebuild_decor();
         c
@@ -634,6 +638,37 @@ impl Client {
         (self.status_on && self.status_top) as u16
     }
 
+    /// Where the view of a layout bigger than the window starts: centred
+    /// on the active pane's cursor, kept inside the layout, as tmux pans a
+    /// normal client smaller than the window (tty_window_offset1). tmux
+    /// sizes a window for the client used last (window-size latest), so
+    /// another, smaller app window on the session shows part of it.
+    fn view_offset(&self) -> (u16, u16) {
+        let Some((l, active)) = self.current_layout() else { return (0, 0) };
+        let (cx, cy) = active
+            .and_then(|a| {
+                let r = l.panes.iter().find(|(id, _)| *id == a)?.1;
+                let (x, y) = self.panes.get(&a).map_or((0, 0), |p| p.term.cursor());
+                Some((r.x + x, r.y + y))
+            })
+            .unwrap_or((0, 0));
+        let off = |c: u16, size: u16, view: u16| {
+            if size <= view || c < view / 2 {
+                0
+            } else if c > size - view / 2 {
+                size - view
+            } else {
+                c - view / 2
+            }
+        };
+        (off(cx, l.w, self.cols), off(cy, l.h, self.pane_rows()))
+    }
+
+    /// Where a pane at `r` in the layout is in the window, if in view.
+    fn place(&self, r: Rect) -> Option<Place> {
+        place(r, self.offset, self.top(), self.cols, self.pane_rows())
+    }
+
     /// The row messages and prompts show in: the status line's, or the last.
     fn status_row(&self) -> usize {
         if self.status_on && self.status_top { 0 } else { (self.rows as usize).saturating_sub(1) }
@@ -686,8 +721,9 @@ impl Client {
                     x >= x0 && x <= x1 && y >= y0 && y <= y1
                 })
             };
-            for y in 0..lh.min(pane_rows) {
-                for x in 0..lw.min(cols) {
+            let (ox, oy) = (self.offset.0 as usize, self.offset.1 as usize);
+            for y in oy..lh.min(oy + pane_rows) {
+                for x in ox..lw.min(ox + cols) {
                     if inside(x, y) {
                         continue;
                     }
@@ -723,7 +759,7 @@ impl Client {
                         _ => ' ',
                     };
                     let st = if on_active(x, y) { self.styles.border_active } else { self.styles.border };
-                    d[(y + top) * cols + x] = Some(cell(&style::Cell { ch: Some(ch), style: st }));
+                    d[(y - oy + top) * cols + x - ox] = Some(cell(&style::Cell { ch: Some(ch), style: st }));
                 }
             }
             // Pane titles on the border above (or below) each pane, from
@@ -735,16 +771,16 @@ impl Client {
                         Titles::Top => (r.y as usize).checked_sub(1),
                         _ => Some((r.y + r.h) as usize),
                     };
-                    let Some(row) = row.filter(|&y| y < lh.min(pane_rows)) else { continue };
+                    let Some(row) = row.filter(|&y| y >= oy && y < lh.min(oy + pane_rows)) else { continue };
                     if w < 4 {
                         continue;
                     }
-                    let y = row + top;
+                    let y = row - oy + top;
                     let st = if Some(*id) == active { self.styles.border_active } else { self.styles.border };
                     let title = self.panes.get(id).map_or("", |p| p.title.as_str());
                     let cells = style::draw(title, st, w - 4);
                     for (i, c) in cells.iter().enumerate() {
-                        let cx = x + 2 + i;
+                        let Some(cx) = (x + 2 + i).checked_sub(ox) else { continue };
                         if cx >= cols {
                             break;
                         }
@@ -761,7 +797,7 @@ impl Client {
         }
         // Scrolled-back panes' positions, at their top right.
         for &(id, back, total) in &self.positions {
-            let Some(r) = self.pane_rect(id) else { continue };
+            let Some(r) = self.pane_rect(id).map(|p| p.view) else { continue };
             let text = format!("[{back}/{total}]");
             let n = text.chars().count();
             if (r.w as usize) < n || (r.y as usize) >= rows {
@@ -1078,6 +1114,13 @@ impl Panes for Client {
     fn scene(&mut self) -> Scene<'_> {
         // Scroll positions move with output (and switching windows).
         self.update_positions();
+        // A layout bigger than the window follows the cursor.
+        let offset = self.view_offset();
+        if offset != self.offset {
+            self.offset = offset;
+            self.moved = true;
+            self.rebuild_decor();
+        }
         let (window, window_active) = (self.styles.window, self.styles.window_active);
         let resolve_bg = |s: &Style| match s.bg {
             Color::Default => None,
@@ -1093,23 +1136,27 @@ impl Panes for Client {
             Some(Window { layout: Some(l), active, .. }) => (l.panes.clone(), *active),
             _ => (Vec::new(), None),
         };
-        let (top, pane_rows) = (self.top(), self.pane_rows());
+        let (top, cols, pane_rows) = (self.top(), self.cols, self.pane_rows());
         let prompt = self.prompt_cursor.is_some();
         let mut panes: Vec<(&u32, &mut Pane)> = self.panes.iter_mut().filter(|(id, _)| rects.iter().any(|(r, _)| r == *id)).collect();
         panes.sort_by_key(|(id, _)| rects.iter().position(|(r, _)| r == *id));
         let hover = self.hover;
         for (id, p) in panes {
             let r = rects.iter().find(|(i, _)| i == id).unwrap().1;
+            let Some(pl) = place(r, offset, top, cols, pane_rows) else { continue };
+            let (sx, sy) = pl.first();
             let is_active = active == Some(*id);
-            let hover = hover.filter(|h| h.0 == *id).map(|(_, row, a, b)| (r.y + top + row, a, b));
+            let hover = hover.filter(|h| h.0 == *id && h.1 >= sy && h.1 - sy < pl.view.h).map(|(_, row, a, b)| (pl.view.y + row - sy, a, b));
             let frozen = p.held.get().is_some_and(|t| t.elapsed() < HOLD_TIMEOUT);
             views.push(PaneView {
                 term: &p.term,
                 rs: &mut p.rs,
-                x: r.x,
-                y: r.y + top,
-                w: r.w,
-                h: r.h.min(pane_rows.saturating_sub(r.y)),
+                x: pl.view.x,
+                y: pl.view.y,
+                w: pl.view.w,
+                h: pl.view.h,
+                sx,
+                sy,
                 fg: if is_active { fg_act } else { fg_in },
                 bg: if is_active { bg_act } else { bg_in },
                 cursor: is_active && !prompt,
@@ -1129,30 +1176,26 @@ impl Panes for Client {
         if let Some(c) = self.prompt_cursor {
             return c;
         }
-        let Some((layout, Some(active))) = self.current_layout() else { return (0, 0) };
-        let Some((_, r)) = layout.panes.iter().find(|(id, _)| *id == active) else { return (0, 0) };
+        let Some(active) = self.active_pane() else { return (0, 0) };
+        let Some(pl) = self.pane_rect(active) else { return (0, 0) };
         let (x, y) = self.panes.get(&active).map_or((0, 0), |p| p.term.cursor());
-        (r.x + x, r.y + self.top() + y)
+        ((pl.x + x as i32).max(0) as u16, (pl.y + y as i32).max(0) as u16)
     }
 
-    /// The current window's pane at a window cell: its id and where it is,
-    /// in window cells.
-    fn pane_at(&self, col: u16, row: u16) -> Option<(u32, Rect)> {
-        let top = self.top();
+    /// The current window's pane at a window cell: its id and where it is.
+    fn pane_at(&self, col: u16, row: u16) -> Option<(u32, Place)> {
         let (l, _) = self.current_layout()?;
-        let pane_rows = self.pane_rows();
         l.panes.iter().find_map(|(id, r)| {
-            let r = Rect { x: r.x, y: r.y + top, w: r.w, h: r.h.min(pane_rows.saturating_sub(r.y)) };
-            (col >= r.x && col < r.x + r.w && row >= r.y && row < r.y + r.h).then_some((*id, r))
+            let p = self.place(*r)?;
+            let v = p.view;
+            (col >= v.x && col < v.x + v.w && row >= v.y && row < v.y + v.h).then_some((*id, p))
         })
     }
 
-    /// Where a pane of the current window is, in window cells.
-    fn pane_rect(&self, id: u32) -> Option<Rect> {
-        let top = self.top();
+    /// Where a pane of the current window is, if in view.
+    fn pane_rect(&self, id: u32) -> Option<Place> {
         let (l, _) = self.current_layout()?;
-        let pane_rows = self.pane_rows();
-        l.panes.iter().find(|(i, _)| *i == id).map(|(_, r)| Rect { x: r.x, y: r.y + top, w: r.w, h: r.h.min(pane_rows.saturating_sub(r.y)) })
+        l.panes.iter().find(|(i, _)| *i == id).and_then(|(_, r)| self.place(*r))
     }
 
     fn shown(&self) -> Vec<u32> {
@@ -1566,6 +1609,16 @@ fn with_mods(base: &str, shift: bool, ctrl: bool, alt: bool) -> String {
 }
 
 /// A typed character (WM_CHAR) as a tmux key name; `alt` adds Meta.
+/// Where a pane at `r` in the layout is in the window, if in view: the
+/// layout seen from `offset`, below `top` (the status line), in a window of
+/// `cols` x `pane_rows` cells for panes.
+fn place(r: Rect, offset: (u16, u16), top: u16, cols: u16, pane_rows: u16) -> Option<Place> {
+    let (x, y) = (r.x as i32 - offset.0 as i32, r.y as i32 - offset.1 as i32 + top as i32);
+    let (x0, x1) = (x.max(0), (x + r.w as i32).min(cols as i32));
+    let (y0, y1) = (y.max(top as i32), (y + r.h as i32).min((top + pane_rows) as i32));
+    (x0 < x1 && y0 < y1).then(|| Place { w: r.w, h: r.h, x, y, view: Rect { x: x0 as u16, y: y0 as u16, w: (x1 - x0) as u16, h: (y1 - y0) as u16 } })
+}
+
 pub fn char_key(c: char, alt: bool) -> String {
     let base = match c {
         '\r' | '\n' => "Enter".to_string(),
@@ -1587,6 +1640,23 @@ pub fn char_key(c: char, alt: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn places() {
+        let r = |x, y, w, h| Rect { x, y, w, h };
+        // Not panned: all of it, below a top status line.
+        assert_eq!(place(r(101, 0, 99, 24), (0, 0), 1, 200, 50), Some(Place { w: 99, h: 24, x: 101, y: 1, view: r(101, 1, 99, 24) }));
+        // Cut by the window's right edge.
+        assert_eq!(place(r(101, 0, 99, 24), (0, 0), 0, 150, 50).map(|p| p.view), Some(r(101, 0, 49, 24)));
+        // Panned 60 right and 10 down: the left pane's right part, from
+        // its column 60 and row 10.
+        let p = place(r(0, 0, 100, 49), (60, 10), 1, 90, 26).unwrap();
+        assert_eq!((p.x, p.y, p.view), (-60, -9, r(0, 1, 40, 26)));
+        assert_eq!(p.first(), (60, 10));
+        assert_eq!(p.cell(5, 3), (65, 12));
+        // Out of view.
+        assert_eq!(place(r(0, 0, 50, 49), (60, 0), 0, 90, 26), None);
+    }
 
     #[test]
     fn bindings() {

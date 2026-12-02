@@ -2,7 +2,7 @@
 // from the connection (ssh into tmux, or a shell). One pane, id 0.
 use crate::ghostty::bindings::*;
 use crate::ghostty::{self, KeyEncoder, RenderState, SelectionGesture, Terminal};
-use crate::panes::{Hover, Panes, Rect};
+use crate::panes::{Hover, Panes, Place, Rect};
 use crate::render::{PaneView, Scene};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 
@@ -24,8 +24,8 @@ impl Direct {
         Direct { term, rs: RenderState::new(), gesture: SelectionGesture::new(), keys: KeyEncoder::new(), cols, rows, cell, out: Vec::new(), changed: true, hover: None }
     }
 
-    fn rect(&self) -> Rect {
-        Rect { x: 0, y: 0, w: self.cols, h: self.rows }
+    fn place(&self) -> Place {
+        Place { w: self.cols, h: self.rows, x: 0, y: 0, view: Rect { x: 0, y: 0, w: self.cols, h: self.rows } }
     }
 }
 
@@ -67,7 +67,7 @@ impl Panes for Direct {
     fn scene(&mut self) -> Scene<'_> {
         self.changed = false;
         let hover = self.hover.map(|(_, row, a, b)| (row, a, b));
-        let view = PaneView { term: &self.term, rs: &mut self.rs, x: 0, y: 0, w: self.cols, h: self.rows, fg: None, bg: None, cursor: true, frozen: false, hover };
+        let view = PaneView { term: &self.term, rs: &mut self.rs, x: 0, y: 0, w: self.cols, h: self.rows, sx: 0, sy: 0, fg: None, bg: None, cursor: true, frozen: false, hover };
         Scene { cols: self.cols, rows: self.rows, panes: vec![view], decor: &[], decor_dirty: &mut [], cursor: None, fill: None }
     }
 
@@ -75,12 +75,12 @@ impl Panes for Direct {
         self.term.cursor()
     }
 
-    fn pane_at(&self, col: u16, row: u16) -> Option<(u32, Rect)> {
-        (col < self.cols && row < self.rows).then(|| (0, self.rect()))
+    fn pane_at(&self, col: u16, row: u16) -> Option<(u32, Place)> {
+        (col < self.cols && row < self.rows).then(|| (0, self.place()))
     }
 
-    fn pane_rect(&self, id: u32) -> Option<Rect> {
-        (id == 0).then(|| self.rect())
+    fn pane_rect(&self, id: u32) -> Option<Place> {
+        (id == 0).then(|| self.place())
     }
 
     fn shown(&self) -> Vec<u32> {

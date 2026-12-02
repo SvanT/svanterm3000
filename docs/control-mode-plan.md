@@ -116,9 +116,13 @@ draws what tmux describes, with nothing of our own design yet.
   windows of different sizes). tmux sizes the window to the client used
   last (`window-size latest`, the user's setting), as in normal mode. A
   bigger app window then draws the smaller layout at its top left; a
-  smaller one shows the top left of the bigger layout until it's typed
-  in, where tmux would pan to the cursor for a normal client (not done:
-  the renderer can't draw a pane from a middle column yet).
+  smaller one pans, as tmux does for a normal client: its view of the
+  layout is centred on the active pane's cursor, kept inside the layout
+  (`view_offset`, tmux's `tty_window_offset1`). Panes cut by the view's
+  edges are drawn from their first column and row in view (`PaneView`
+  `sx`/`sy`); mouse and links work in pane cells (`panes::Place`).
+  Checked live: the right pane's cursor at its bottom shows in the small
+  window, and a click in its left part selects the left pane.
 - **Memory** (`mem-panes.ps1`, DISPLAY1-sized window, private MB):
   idle 80.5 normal / 80.1 control; flood 84.1 / 81.1; 6 windows of 3
   panes 82-84 / 86-88 (a terminal per pane: ~0.1 MB each). With the
@@ -127,8 +131,7 @@ draws what tmux describes, with nothing of our own design yet.
   passes (working set 89 MB). Before windows dropped their history when
   hidden, that came to 186 MB and grew with every window scrolled.
 
-Not yet: scrolling further back than 10,000 lines, panning a layout
-bigger than the window, dragging borders, tmux's right-click menus and
+Not yet: scrolling further back than 10,000 lines, dragging borders, tmux's right-click menus and
 middle-click paste, multi-line status, copy-mode bindings (`C-f`) opening
 the app's scrollback view, and phase 2.
 

@@ -401,7 +401,7 @@ impl Renderer {
     #[cfg(feature = "bench")]
     pub fn draw(&mut self, term: &Terminal, rs: &mut RenderState, fonts: &mut Fonts, hover: Option<(u16, u16, u16)>, full: bool) {
         let (cols, rows) = term.size();
-        let view = PaneView { term, rs, x: 0, y: 0, w: cols, h: rows, fg: None, bg: None, cursor: true, frozen: false, hover };
+        let view = PaneView { term, rs, x: 0, y: 0, w: cols, h: rows, sx: 0, sy: 0, fg: None, bg: None, cursor: true, frozen: false, hover };
         let mut scene = Scene { cols, rows, panes: vec![view], decor: &[], decor_dirty: &mut [], cursor: None, fill: None };
         self.draw_scene(&mut scene, fonts, full);
     }
@@ -452,8 +452,9 @@ impl Renderer {
                     let mut cursor: GhosttyRenderStateCursor = std::mem::zeroed();
                     cursor.size = std::mem::size_of::<GhosttyRenderStateCursor>();
                     p.rs.get(GhosttyRenderStateData_GHOSTTY_RENDER_STATE_DATA_CURSOR, &mut cursor);
-                    if cursor.visible && cursor.viewport_has_value && cursor.viewport_x < p.w && cursor.viewport_y < p.h {
-                        cur = Some((p.x + cursor.viewport_x, p.y + cursor.viewport_y));
+                    let (vx, vy) = (cursor.viewport_x.wrapping_sub(p.sx), cursor.viewport_y.wrapping_sub(p.sy));
+                    if cursor.visible && cursor.viewport_has_value && cursor.viewport_x >= p.sx && cursor.viewport_y >= p.sy && vx < p.w && vy < p.h {
+                        cur = Some((p.x + vx, p.y + vy));
                     }
                 }
                 let dirty = if p.frozen { GhosttyRenderStateDirty_GHOSTTY_RENDER_STATE_DIRTY_FALSE } else { dirty };
@@ -470,7 +471,7 @@ impl Renderer {
                 (None, Some((_, c))) => (scene.panes[0].fg.map_or_else(|| rgb(c.foreground), Rgb), scene.panes[0].bg.map_or_else(|| rgb(c.background), Rgb)),
                 (None, None) => (Rgb(0xffffff), Rgb(0)),
             };
-            let hover = scene.panes.iter().find_map(|p| p.hover.map(|(r, a, b)| (r, p.x + a, p.x + b)));
+            let hover = scene.panes.iter().find_map(|p| p.hover.map(|(r, a, b)| (r, p.x + a.saturating_sub(p.sx), p.x + b.saturating_sub(p.sx))));
             // The window rows to read again.
             let mut need = vec![full; rows];
             for (y, d) in scene.decor_dirty.iter().enumerate().take(rows) {
@@ -482,6 +483,7 @@ impl Renderer {
                     need[top..bottom.max(top)].iter_mut().for_each(|n| *n = true);
                 } else if *dirty != GhosttyRenderStateDirty_GHOSTTY_RENDER_STATE_DIRTY_FALSE {
                     ghostty_render_state_get(p.rs.raw, GhosttyRenderStateData_GHOSTTY_RENDER_STATE_DATA_ROW_ITERATOR, &mut p.rs.rows as *mut _ as *mut c_void);
+                    skip_rows(p.rs.rows, p.sy);
                     let mut y = top;
                     while y < bottom && ghostty_render_state_row_iterator_next(p.rs.rows) {
                         let mut row_dirty = false;
@@ -538,6 +540,7 @@ impl Renderer {
                 let (top, bottom) = (p.y as usize, (p.y as usize + p.h as usize).min(rows));
                 let (x0, x1) = (p.x as i32 * cw, (p.x as i32 + p.w as i32) * cw);
                 ghostty_render_state_get(p.rs.raw, GhosttyRenderStateData_GHOSTTY_RENDER_STATE_DATA_ROW_ITERATOR, &mut p.rs.rows as *mut _ as *mut c_void);
+                skip_rows(p.rs.rows, p.sy);
                 let mut y = top;
                 while y < bottom && ghostty_render_state_row_iterator_next(p.rs.rows) {
                     if need[y] {
@@ -550,7 +553,7 @@ impl Renderer {
                             .then_some((row_sel.start_x, row_sel.end_x));
                         ghostty_render_state_row_get(p.rs.rows, GhosttyRenderStateRowData_GHOSTTY_RENDER_STATE_ROW_DATA_CELLS, &mut p.rs.cells as *mut _ as *mut c_void);
                         let n0 = rd.runs.len();
-                        shade[y] |= read_cells(p.rs.cells, rd, &ctx, p.x, y as u16, selected, p.w);
+                        shade[y] |= read_cells(p.rs.cells, rd, &ctx, p.x, y as u16, selected, p.sx, p.w);
                         // Past the terminal's columns, if it's narrower.
                         let end = if rd.runs.len() > n0 { rd.runs.last().map_or(x0, |r| r.1) } else { x0 };
                         if end < x1 {
@@ -646,11 +649,15 @@ impl Renderer {
 pub struct PaneView<'a> {
     pub term: &'a Terminal,
     pub rs: &'a mut RenderState,
-    /// Where, in window cells.
+    /// Where, in window cells: the part of the pane in view.
     pub x: u16,
     pub y: u16,
     pub w: u16,
     pub h: u16,
+    /// The pane's column and row shown at (x, y): 0 unless the window
+    /// shows only part of a layout bigger than itself (panned).
+    pub sx: u16,
+    pub sy: u16,
     /// Default colors instead of the terminal's (tmux window styles).
     pub fg: Option<u32>,
     pub bg: Option<u32>,
@@ -721,14 +728,23 @@ fn resolve(ctx: &CellCtx, c: &GhosttyStyleColor, fallback: Rgb, bright: bool) ->
 // Reads one terminal row's cells into `rd`, from window column `x0` (at
 // most `max_cols` of them), as window row `y`. Returns whether the row has
 // shade characters.
-unsafe fn read_cells(cells: GhosttyRenderStateRowCells, rd: &mut RowData, ctx: &CellCtx, x0: u16, y: u16, selected: Option<(u16, u16)>, max_cols: u16) -> bool {
+// A row's cells from column `sx` (the first in view), `max_cols` of them,
+// at window column `x0`.
+#[allow(clippy::too_many_arguments)]
+unsafe fn read_cells(cells: GhosttyRenderStateRowCells, rd: &mut RowData, ctx: &CellCtx, x0: u16, y: u16, selected: Option<(u16, u16)>, sx: u16, max_cols: u16) -> bool {
     let cw = ctx.cw;
     let seg_px = x0 as i32 * cw;
     let mut x: u16 = 0;
     let mut shade = false;
     unsafe {
-        while x < max_cols && ghostty_render_state_row_cells_next(cells) {
-            let wx = x0 + x;
+        while x < sx.saturating_add(max_cols) && ghostty_render_state_row_cells_next(cells) {
+            if x < sx {
+                // Left of the view (a wide character across its edge
+                // leaves its background to the run below).
+                x += 1;
+                continue;
+            }
+            let wx = x0 + x - sx;
             let px = wx as i32 * cw;
             let mut raw: GhosttyCell = 0;
             ghostty_render_state_row_cells_get(cells, GhosttyRenderStateRowCellsData_GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_RAW, &mut raw as *mut _ as *mut c_void);
@@ -808,6 +824,15 @@ unsafe fn read_cells(cells: GhosttyRenderStateRowCells, rd: &mut RowData, ctx: &
         }
     }
     shade
+}
+
+// Step a row iterator past `n` rows (a pane's rows above the view).
+unsafe fn skip_rows(rows: GhosttyRenderStateRowIterator, n: u16) {
+    for _ in 0..n {
+        if !unsafe { ghostty_render_state_row_iterator_next(rows) } {
+            break;
+        }
+    }
 }
 
 impl Renderer {
