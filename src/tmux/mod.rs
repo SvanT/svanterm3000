@@ -304,6 +304,7 @@ impl Client {
                 let _session = words.next();
                 if let Some(w) = words.next().and_then(proto::window_id) {
                     self.current = Some(w);
+                    self.drop_hidden_history();
                     self.moved = true;
                     self.refresh_status();
                     self.rebuild_decor();
@@ -402,6 +403,7 @@ impl Client {
                     }
                 }
                 self.sync_panes();
+                self.drop_hidden_history();
                 self.moved = true;
                 self.rebuild_decor();
             }
@@ -801,6 +803,22 @@ impl Client {
         }
         self.decor = d;
         self.changed = true;
+    }
+
+    // Loaded history (~5.5 MB per 10,000 lines of a 64-column pane) is
+    // kept only for the panes shown: a pane whose window goes out of view
+    // drops it, and loads it again (~30 ms in tmux) if scrolled back later.
+    fn drop_hidden_history(&mut self) {
+        let shown = self.shown();
+        for (id, p) in self.panes.iter_mut() {
+            if p.history && p.seeding == 0 && !shown.contains(id) {
+                p.term.scroll_to_bottom();
+                p.term.set_scrollback(0);
+                p.history = false;
+                p.scroll_wanted = 0;
+            }
+        }
+        self.update_positions();
     }
 
     /// Back to the bottom (typing into the active pane).

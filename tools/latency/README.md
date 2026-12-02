@@ -54,7 +54,9 @@ Needs a bench build. The window connects through a relay on 127.0.0.1
 (`SVCONNECT`; the real host key is still checked) and runs a throwaway tmux
 pane printing `,` every 250 ms; the trace's wall-clock marks give when the
 app said the connection was lost and when output came back. It doesn't
-type, and needs no admin rights or server changes. Modes:
+type, and needs no admin rights or server changes. `-Control` runs the
+window as a tmux control-mode client (its connection events are marked in
+the trace, and only `%output` counts as output). Modes:
 
 - `hang`: the link goes silent (data stops both ways, sockets stay open, as
   on a dead Wi-Fi link), and new connections hang.
@@ -138,16 +140,21 @@ but keep the test window in front. Measured 2026-12-01 on the 4K monitor
   always a single split line (GDI copies to a window aren't atomic for the
   compositor; only a flip-model swap chain would be)
 
-## Memory: `mem.ps1`, `regions.ps1`
+## Memory: `mem.ps1`, `mem-panes.ps1`, `regions.ps1`
 
 ```
 .\mem.ps1 -Exe ..\..\bin\release\svanterm3000.exe
+$env:SVMONITOR='DISPLAY1'; .\mem-panes.ps1 -Exe ..\..\target\release\svanterm3000.exe [-PanesOnly] [-Passes 3]
 .\regions.ps1 -ProcessId <pid>
 ```
 
 `mem.ps1` reports working set, private bytes, threads, handles and GDI
 objects idle, after ~5 s of dense full-screen redraws, and during a pane
-flood. It doesn't type, so the machine can be in use. `regions.ps1` breaks
+flood. It doesn't type, so the machine can be in use. `mem-panes.ps1`
+compares normal and control mode: idle, a pane flood, and 6 windows of 3
+panes with 12,000 lines of history each (`remote/many.sh`), where control
+mode is also measured with the visible panes' history loaded (the wheel,
+posted) and after scrolling back in every window in turn. `regions.ps1` breaks
 a running process's memory down by region type and the files behind it.
 
 For the renderer's own timings, see `--bench-render` in the main README.

@@ -87,7 +87,10 @@ draws what tmux describes, with nothing of our own design yet.
   cost ~25% more parse time in a flood. The position shows at the pane's
   top right in `mode-style`, like copy mode's. Typing or pasting returns
   the active pane to the bottom; a reseed (resize, `%continue`) drops the
-  history and the next scroll loads it again.
+  history and the next scroll loads it again. Only the shown window's
+  panes keep it: a window going out of view drops its panes' history
+  (~5.5 MB per 10,000 lines of a 64-column pane), so memory stays at one
+  window's worth.
 - **Focus**: tmux counts a control client as always focused and sends
   `\e[I`/`\e[O` itself when panes change (with `focus-events` on); the
   window gaining or losing focus is sent to the active pane, if its program
@@ -100,10 +103,34 @@ draws what tmux describes, with nothing of our own design yet.
   code for both; `render.rs` draws both through `draw_scene`. A
   direct terminal keeps no history, so the wheel and Shift+PgUp go to
   the program as before.
+- **Reconnect** (`drop.ps1 -Control`, a throwaway pane printing `,` every
+  250 ms) is as normal mode's: a silent link is noticed after 2.9 s, and
+  output is back 146-153 ms after the link returns from 10 and 30 s
+  drops (1.06 s from a 3 s drop: the 1 s wait before retrying). Reattach
+  and reseed take ~20 ms of that. Offline 10 s: a retry every 1 s, back
+  209 ms after; a frozen app (sleep 10 s): noticed 2.0 s after waking,
+  back 157 ms after the link.
+- **Several app windows** are several control clients of the session:
+  input from either reaches the panes, a window switch in one moves the
+  other, and closing one leaves the other attached (checked live, two
+  windows of different sizes). tmux sizes the window to the client used
+  last (`window-size latest`, the user's setting), as in normal mode. A
+  bigger app window then draws the smaller layout at its top left; a
+  smaller one shows the top left of the bigger layout until it's typed
+  in, where tmux would pan to the cursor for a normal client (not done:
+  the renderer can't draw a pane from a middle column yet).
+- **Memory** (`mem-panes.ps1`, DISPLAY1-sized window, private MB):
+  idle 80.5 normal / 80.1 control; flood 84.1 / 81.1; 6 windows of 3
+  panes 82-84 / 86-88 (a terminal per pane: ~0.1 MB each). With the
+  visible 3 panes' history loaded (10,000 lines each) 103; after
+  scrolling back in all 6 windows in turn 130-132, the same after three
+  passes (working set 89 MB). Before windows dropped their history when
+  hidden, that came to 186 MB and grew with every window scrolled.
 
-Not yet: scrolling further back than 10,000 lines, dragging borders,
-tmux's right-click menus and middle-click paste, multi-line status, and
-phase 2.
+Not yet: scrolling further back than 10,000 lines, panning a layout
+bigger than the window, dragging borders, tmux's right-click menus and
+middle-click paste, multi-line status, copy-mode bindings (`C-f`) opening
+the app's scrollback view, and phase 2.
 
 Checked live (mouse input posted to the window, a throwaway tmux server):
 reports arrive in the pane with its own coordinates (cell 5,3 as SGR

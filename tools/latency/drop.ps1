@@ -16,7 +16,9 @@
 param(
     [Parameter(Mandatory)][string]$Exe,
     [ValidateSet('hang', 'offline', 'sleep', 'dns')][string]$Mode = 'hang',
-    [int[]]$Seconds = @(3, 10, 30)
+    [int[]]$Seconds = @(3, 10, 30),
+    # As a tmux control-mode client.
+    [switch]$Control
 )
 . "$PSScriptRoot\common.ps1"
 Add-Type @"
@@ -63,7 +65,7 @@ try {
         $before = @(Get-ChildItem $tr).Name
         $env:SVTRACE = $tr
         $env:SVCONNECT = if ($Mode -eq 'dns') { 'svanterm-test.invalid:22' } else { "127.0.0.1:$port" }
-        $p = Start-TestWindow $Exe 'ticks.sh' "SVTEST-drop-$([guid]::NewGuid().ToString('N').Substring(0, 8))"
+        $p = Start-TestWindow $Exe 'ticks.sh' -Control:$Control "SVTEST-drop-$([guid]::NewGuid().ToString('N').Substring(0, 8))"
         Remove-Item Env:SVTRACE, Env:SVCONNECT
         $tLose = 0; $tThaw = 0; $tClear = 0; $threads = @()
         try {

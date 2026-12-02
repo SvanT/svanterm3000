@@ -471,10 +471,12 @@ impl App {
                     any = true;
                 }
                 ssh::Event::Started => {
+                    trace!(mark("started".into()));
                     self.panes.started();
                     any = true;
                 }
                 ssh::Event::Ended(reason) => {
+                    trace!(mark(format!("message {reason}")));
                     self.panes.ended(&reason);
                     any = true;
                 }

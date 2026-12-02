@@ -47,6 +47,11 @@ pub fn count(i: usize) {
     T.with(|t| t.borrow_mut().counts[i] += 1);
 }
 
+// Something the drop tests time (control mode's connection events).
+pub fn mark(what: String) {
+    T.with(|t| t.borrow_mut().marks.push((unix_ms(), what)));
+}
+
 pub fn key() {
     T.with(|t| t.borrow_mut().keys.push((Instant::now(), None, None)));
 }
@@ -61,7 +66,14 @@ pub fn output(chunk: &[u8]) {
         T.with(|t| t.borrow_mut().marks.push((unix_ms(), format!("message {text}"))));
         return;
     }
-    if chunk.contains(&b',') {
+    // Control mode: only a pane's output counts (layouts and captured
+    // screens have commas too).
+    let tick = if chunk.windows(8).any(|w| w == b"%output ") {
+        chunk.split(|&b| b == b'\n').any(|l| l.starts_with(b"%output ") && l.contains(&b','))
+    } else {
+        chunk.contains(&b',')
+    };
+    if tick {
         T.with(|t| t.borrow_mut().marks.push((unix_ms(), "tick".into())));
         let now = Instant::now();
         T.with(|t| {
