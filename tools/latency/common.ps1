@@ -23,13 +23,20 @@ function Send-RemoteScripts {
 
 # Kill the throwaway tmux servers (never the user's own tmux).
 function Stop-RemoteTmux {
-    ssh -o BatchMode=yes (Get-SshHost) 'tmux -L svbench-lat kill-server 2>/dev/null; tmux -L svbench-flood kill-server 2>/dev/null; true'
+    # Then wait until their processes are gone (up to 15 s): a server that
+    # still flooded took seconds to exit after it stopped answering, and a
+    # new one on its socket meanwhile ended with "server exited
+    # unexpectedly" (the window reconnected for ~9 s).
+    ssh -o BatchMode=yes (Get-SshHost) 'for s in svbench-lat svbench-flood; do tmux -L $s kill-server 2>/dev/null; i=0; while pgrep -u "$(id -u)" -f "^tmux .*-L $s " >/dev/null && [ $i -lt 150 ]; do sleep 0.1; i=$((i+1)); done; done; true'
 }
 
-# Start an exe running a remote script under a unique title; returns the process.
-function Start-TestWindow([string]$Exe, [string]$Script, [string]$Title) {
+# Start an exe running a remote script under a unique title; returns the
+# process. -Control: as a tmux control-mode client (the scenario scripts that
+# take tmux flags: lat, flood, flood-beside).
+function Start-TestWindow([string]$Exe, [string]$Script, [string]$Title, [switch]$Control) {
     $exe = (Resolve-Path -LiteralPath $Exe).Path
-    Start-Process -FilePath $exe -ArgumentList "--exec `"sh /tmp/svanterm-bench/$Script`" --title $Title" -WorkingDirectory (Split-Path $exe) -PassThru
+    $cmd = if ($Control) { "--exec `"sh /tmp/svanterm-bench/$Script -C`" --control" } else { "--exec `"sh /tmp/svanterm-bench/$Script`"" }
+    Start-Process -FilePath $exe -ArgumentList "$cmd --title $Title" -WorkingDirectory (Split-Path $exe) -PassThru
 }
 
 function Stop-TestWindow($Process) {

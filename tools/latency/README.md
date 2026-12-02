@@ -36,6 +36,14 @@ What the probe can and can't tell:
 `probe.ps1 -Title <title>` probes a window that's already showing an echo
 pane.
 
+`-Modes normal, control` runs one build both ways in each scenario: attached
+to tmux normally, and as a control-mode client (`--control`, the scenario
+script started with `-C`). `-Post` posts the characters to the window
+(`WM_CHAR`, Backspace as DEL) instead of typing them: no focus needed, so
+the keyboard stays free, but the window must stay unobscured and the OS
+input path is skipped. (A posted `WM_KEYDOWN` would pick up whatever
+modifier is held on the real keyboard.)
+
 ## Losing the connection: `drop.ps1`
 
 ```

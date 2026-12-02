@@ -283,22 +283,7 @@ impl Terminal {
     // The colors the old app showed: xterm.js's default theme.
     fn set_xterm_js_colors(&self) {
         let rgb = |v: u32| GhosttyColorRgb { r: (v >> 16) as u8, g: (v >> 8) as u8, b: v as u8 };
-        let base: [u32; 16] = [
-            0x2e3436, 0xcc0000, 0x4e9a06, 0xc4a000, 0x3465a4, 0x75507b, 0x06989a, 0xd3d7cf,
-            0x555753, 0xef2929, 0x8ae234, 0xfce94f, 0x729fcf, 0xad7fa8, 0x34e2e2, 0xeeeeec,
-        ];
-        let mut palette = [rgb(0); 256];
-        for (i, c) in base.iter().enumerate() {
-            palette[i] = rgb(*c);
-        }
-        let steps = [0u32, 0x5f, 0x87, 0xaf, 0xd7, 0xff];
-        for i in 0..216 {
-            palette[16 + i] = rgb(steps[i / 36] << 16 | steps[i / 6 % 6] << 8 | steps[i % 6]);
-        }
-        for i in 0..24 {
-            let v = 8 + 10 * i as u32;
-            palette[232 + i] = rgb(v << 16 | v << 8 | v);
-        }
+        let palette = xterm_palette().map(rgb);
         unsafe {
             ghostty_terminal_set(self.raw, GhosttyTerminalOption_GHOSTTY_TERMINAL_OPT_COLOR_PALETTE, palette.as_ptr() as *const c_void);
             let fg = rgb(0xffffff);
@@ -331,6 +316,25 @@ impl Drop for Terminal {
 }
 
 /// A frame's worth of terminal state with dirty tracking (see render.rs).
+/// The 256-color palette (xterm.js's), as 0xRRGGBB.
+pub fn xterm_palette() -> [u32; 256] {
+    let base: [u32; 16] = [
+        0x2e3436, 0xcc0000, 0x4e9a06, 0xc4a000, 0x3465a4, 0x75507b, 0x06989a, 0xd3d7cf,
+        0x555753, 0xef2929, 0x8ae234, 0xfce94f, 0x729fcf, 0xad7fa8, 0x34e2e2, 0xeeeeec,
+    ];
+    let mut palette = [0u32; 256];
+    palette[..16].copy_from_slice(&base);
+    let steps = [0u32, 0x5f, 0x87, 0xaf, 0xd7, 0xff];
+    for i in 0..216 {
+        palette[16 + i] = steps[i / 36] << 16 | steps[i / 6 % 6] << 8 | steps[i % 6];
+    }
+    for i in 0..24 {
+        let v = 8 + 10 * i as u32;
+        palette[232 + i] = v << 16 | v << 8 | v;
+    }
+    palette
+}
+
 pub struct RenderState {
     pub raw: GhosttyRenderState,
     pub rows: GhosttyRenderStateRowIterator,

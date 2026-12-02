@@ -58,7 +58,17 @@ target\release\svanterm3000.exe --exec "sh /tmp/some-test.sh" --title SVTEST-x
 ```
 
 `--exec` runs that command instead of a login shell, and `--title` gives the
-window a unique title for test tools. Keypress latency, CPU and memory are
+window a unique title for test tools.
+
+## tmux control mode (in progress)
+
+With `"tmux": { "mode": "control", "session": "main" }` in `config.json`
+(or `--control` on the command line), a window attaches as a tmux
+control-mode client (`tmux -C new-session -A -s main`) and draws the panes,
+borders, titles and status line itself, so a flooding pane can't stall the
+others. Keys go to tmux by name and run its bindings. Scrollback, selection
+and mouse input to panes aren't there yet; see
+`docs/control-mode-plan.md`. Keypress latency, CPU and memory are
 measured with `tools\latency` (see its README).
 
 ## Renderer

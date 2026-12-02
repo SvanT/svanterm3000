@@ -33,6 +33,75 @@ pane titles and active/inactive pane backgrounds must be drawn by the app
 Normal mode stays available: `config.json` picks the mode, so the switch
 is one setting either way until control mode has proven itself.
 
+## Status (2026-12-02): layouts and keys built
+
+The first part of phase 1 is in: `--control` (or `"tmux": { "mode":
+"control" }` in `config.json`) runs the window as a control client and
+draws what tmux describes, with nothing of our own design yet.
+
+- **Protocol** (`src/tmux/proto.rs`): lines, reply blocks matched to the
+  commands sent (only blocks flagged as this client's), notifications,
+  `%output` unescaping, quoting for commands and text.
+- **Layout** (`layout.rs`): the layout string's panes; with pane titles
+  (`pane-border-status` top or bottom) the panes on that edge give a row
+  to the title, as tmux does. Control clients get the classic layout
+  string; in tmux 3.8 a normal client's `#{window_layout}` is JSON.
+- **Panes** (`mod.rs`): a libghostty terminal per pane, replies off,
+  seeded in one command line (both screens with `capture-pane -e -N`,
+  then cursor and mouse modes) on attach, on resize and after a `%pause`
+  (`pause-after=1`, continued at once).
+- **Drawing** (`render.rs` `draw_scene`): the panes at their places with
+  `window-style`/`window-active-style` backgrounds; borders with tmux 3.8's
+  joins (checked against what tmux draws for a normal client, for titles
+  off, top and bottom); pane titles from `#{T:pane-border-format}`; the
+  status line from `#{T:status-format[0]}` (top, bottom or off, from
+  `status`/`status-position`) with the style markup laid out like tmux's
+  `format_draw`. Options are subscribed (`refresh-client -B`), so a
+  `source-file` or `set` shows within tmux's one-second check.
+- **Keys**: by tmux name with `send-keys -K`, so every binding runs as
+  if typed; checked live: `C-hjkl` (the `if-shell` vim check),
+  `M-h`/`M-l`, `M-+`/`M--`, prefix `M-b` + `c`. `command-prompt` and
+  `confirm-before` bindings open a local prompt in the status line
+  (labels and `-I` input expanded by tmux, `%%` templates); bindings for
+  UI tmux doesn't show a control client (copy mode, choose-tree, menus,
+  popups) say so in the status line instead.
+- **Mouse and paste**: a click selects a pane; paste goes through a tmux
+  buffer (`set-buffer` + `paste-buffer -p -d`, so bracketed paste follows
+  the pane), with its quoting checked against tmux's own parser.
+
+Not yet: scrollback, selection and copy, mouse events into panes (vim,
+Claude Code), focus events, the wheel, multi-line status, and phase 2.
+
+**Measured** (2026-12-02, `ab.ps1 -Modes normal, control -Post`, the same
+build both ways, 3 rounds of 30 samples, keypress to screen on the 240 Hz
+panel):
+
+| Scenario | normal p50 / max | control p50 / max | CPU normal / control |
+|---|---|---|---|
+| idle | 8.7-9.3 / 12.5 ms | 8.9-9.7 / 14.3 ms | 1% / 1% |
+| base64 flood below | 10.9-12.2 / 28 ms | 11.0-12.2 / 27 ms | 27-34% / 37-41% |
+| flood beside | 11.2-11.6 / 21 ms | 11.9-12.6 / 26 ms | 27-32% / 40-47% |
+
+- Same latency. The flood stalls normal mode had in `ccprobe.ps1` (88-94
+  ms) didn't show at these window sizes, so there's nothing to win back
+  here yet; control mode costs ~10 points more CPU in a flood, since it
+  parses the raw flood (~50 MB/s) rather than tmux's screen updates
+  (parsing is ~20% of the UI thread).
+- **The SSH window matters.** With russh's 2 MB channel window, half the
+  control-mode flood runs had echoes taking 360-625 ms (p90 up to 137 ms):
+  tmux passed the echo on at once (its age 0 ms), but it queued behind up
+  to a window of flood in flight plus as much in sshd. A smaller window
+  bounds that: 512 KB never went over 23 ms in 10 runs (the flood then
+  arrives at ~50 MB/s instead of ~70), 256 KB the same at ~34 MB/s, 64 KB
+  slower (p50 20 ms: the echo waits for window too). Normal mode needs the
+  big window (with 512 KB tmux fell behind: p50 60-127 ms). The connection
+  is shared by all windows, so it gets 512 KB when control mode is
+  configured (`ssh::WINDOW_CONTROL`), 2 MB otherwise.
+- Startup race in the tools, not the app: a test server killed while
+  flooding takes seconds to exit, and a new one on its socket meanwhile
+  ended with "server exited unexpectedly"; `Stop-RemoteTmux` now waits
+  for the processes.
+
 ## Phase 1: the core (tmux integration, daily-use parity)
 
 Goal: control mode does everything today's mode does for daily use, plus no

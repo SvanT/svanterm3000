@@ -6,6 +6,10 @@
 //   svanterm3000.exe --exec "<cmd>"    run a command instead of a login shell
 //                                  (testing: never touches the user's tmux)
 //   svanterm3000.exe --title "<text>"  window title (testing: a unique title)
+//   svanterm3000.exe --control         tmux control mode: the --exec command is
+//                                  a tmux -C client (testing: a throwaway server);
+//                                  config.json's "tmux": {"mode": "control"} turns
+//                                  it on for the configured session
 //   svanterm3000.exe --startup-check   load config, fonts and libghostty-vt, then
 //                                  exit 0 (build.ps1 runs it before installing)
 #[cfg(feature = "bench")]
@@ -23,6 +27,7 @@ mod present;
 mod render;
 mod shape;
 mod ssh;
+mod tmux;
 #[cfg(feature = "bench")]
 mod trace;
 #[cfg(feature = "bench")]
@@ -136,6 +141,22 @@ struct Config {
     forward_ports: Vec<u16>,
     #[serde(default)]
     reverse_forward_ports: Vec<u16>,
+    #[serde(default)]
+    tmux: Option<TmuxConfig>,
+}
+
+// "tmux": {"mode": "control", "session": "main"}: each window is a tmux
+// control client of that session (see src/tmux); otherwise a login shell.
+#[derive(serde::Deserialize)]
+struct TmuxConfig {
+    #[serde(default)]
+    mode: String,
+    #[serde(default = "default_session")]
+    session: String,
+}
+
+fn default_session() -> String {
+    "main".into()
 }
 
 fn load_config() -> std::result::Result<Config, String> {
@@ -208,6 +229,9 @@ struct App {
     // made a selection there: a plain click opens a link on release.
     press_cell: Option<(u16, u16)>,
     press_selected: bool,
+    // tmux control mode: the panes, layout and status line (then `term`
+    // isn't used).
+    tmux: Option<tmux::Client>,
 }
 
 // Names as the old app made them: screenshots get pasted-<ms>-<n>.<ext>,
@@ -228,6 +252,7 @@ struct Shared {
     ssh: ssh::Ssh,
     title: HSTRING,
     next_id: ssh::WindowId,
+    control: bool,
 }
 
 thread_local! {
@@ -240,6 +265,30 @@ impl App {
         if !data.is_empty() {
             crate::presentlog::mark("send");
             self.ssh.send(ssh::Command::Data(self.id, data.to_vec()));
+        }
+    }
+
+    // Control mode: send the commands the tmux client has queued.
+    fn flush_tmux(&mut self) {
+        if let Some(out) = self.tmux.as_mut().map(|t| t.take_out()) {
+            self.send(&out);
+        }
+    }
+
+    // Control mode, after input: send what it queued, and draw what it
+    // changed itself (a prompt, a message), which tmux won't answer with.
+    fn tmux_input(&mut self) {
+        self.flush_tmux();
+        if self.tmux.as_ref().is_some_and(|t| t.changed) {
+            self.request_draw();
+        }
+    }
+
+    // Where the cursor is (in control mode, the active pane's, in the window).
+    fn cursor_pos(&self) -> (u16, u16) {
+        match &self.tmux {
+            Some(t) => t.cursor(),
+            None => self.term.cursor(),
         }
     }
 
@@ -262,7 +311,13 @@ impl App {
         let t0 = Instant::now();
         #[cfg(feature = "bench")]
         let (s0, m0) = (self.renderer.stats, self.fonts.misses);
-        self.renderer.draw(&self.term, &mut self.rs, &mut self.fonts, full);
+        match self.tmux.as_mut() {
+            Some(t) => {
+                let mut scene = t.scene();
+                self.renderer.draw_scene(&mut scene, &mut self.fonts, full);
+            }
+            None => self.renderer.draw(&self.term, &mut self.rs, &mut self.fonts, full),
+        }
         if self.cloaked {
             self.cloaked = false;
             uncloak(self.hwnd);
@@ -300,7 +355,7 @@ impl App {
         let now = Instant::now();
         let next = self.last_draw + self.frame;
         let echo = match self.echo_from {
-            Some(from) if now.duration_since(self.last_input) < ECHO_WINDOW => self.term.cursor() != from,
+            Some(from) if now.duration_since(self.last_input) < ECHO_WINDOW => self.cursor_pos() != from,
             _ => false,
         };
         if now >= next || echo {
@@ -419,15 +474,36 @@ impl App {
                     trace!(output(&chunk));
                     #[cfg(feature = "bench")]
                     let t0 = Instant::now();
-                    self.term.write(&chunk);
+                    match self.tmux.as_mut() {
+                        Some(t) => t.feed(&chunk),
+                        None => self.term.write(&chunk),
+                    }
                     trace!(parsed(chunk.len(), t0.elapsed()));
+                    any = true;
+                }
+                ssh::Event::Started => {
+                    if let Some(t) = self.tmux.as_mut() {
+                        t.started();
+                    }
+                    any = true;
+                }
+                ssh::Event::Ended(reason) => {
+                    if let Some(t) = self.tmux.as_mut() {
+                        t.ended(&reason);
+                    }
                     any = true;
                 }
                 // Paste the uploaded paths, bracketed, as the old app did.
                 ssh::Event::Uploaded(Ok(paths)) => {
                     let quoted: Vec<String> = paths.iter().map(|p| if p.contains(' ') { format!("\"{p}\"") } else { p.clone() }).collect();
-                    let text = format!("\x1b[200~{} \x1b[201~", quoted.join(" "));
-                    self.send(text.as_bytes());
+                    match self.tmux.as_mut() {
+                        // tmux brackets it if the pane asked for that.
+                        Some(t) => t.paste(&format!("{} ", quoted.join(" "))),
+                        None => {
+                            let text = format!("\x1b[200~{} \x1b[201~", quoted.join(" "));
+                            self.send(text.as_bytes());
+                        }
+                    }
                 }
                 ssh::Event::Uploaded(Err(_)) => {}
             }
@@ -437,9 +513,13 @@ impl App {
         }
         #[cfg(feature = "bench")]
         crate::presentlog::mark("parsed");
+        if let Some(t) = self.tmux.as_ref() {
+            any = t.changed;
+        }
+        self.flush_tmux();
         if any && !self.held.get() {
             self.request_draw();
-            self.settled = self.term.cursor();
+            self.settled = self.cursor_pos();
         }
     }
 
@@ -456,6 +536,11 @@ impl App {
             self.term.resize(cols, rows, self.fonts.cell_w as u32, self.fonts.cell_h as u32);
             self.ssh.send(ssh::Command::Resize(self.id, cols, rows));
         }
+        let cell = (self.fonts.cell_w as u32, self.fonts.cell_h as u32);
+        if let Some(t) = self.tmux.as_mut() {
+            t.resize(cols, rows, cell);
+        }
+        self.flush_tmux();
         self.draw(true);
     }
 
@@ -493,6 +578,19 @@ impl App {
         let mods = Self::mods();
         let ctrl = mods as u32 & GHOSTTY_MODS_CTRL != 0;
         let shift = mods as u32 & GHOSTTY_MODS_SHIFT != 0;
+        // Control mode: keys by their tmux names (tmux runs its bindings
+        // and encodes them for the pane).
+        if self.tmux.is_some() && !(vk == b'N' as u16 && ctrl && shift) && !(vk == b'V' as u16 && ctrl) {
+            let alt = mods as u32 & GHOSTTY_MODS_ALT != 0;
+            let Some(name) = tmux::special_key(vk, shift, ctrl, alt) else { return false };
+            if let Some(t) = self.tmux.as_mut() {
+                t.key(&name);
+            }
+            self.tmux_input();
+            // These also make a WM_CHAR.
+            self.suppress_char = vk == VK_BACK.0 || vk == VK_TAB.0 || vk == VK_RETURN.0;
+            return true;
+        }
         if vk == VK_RETURN.0 && (ctrl || shift) {
             // CSI u, so they survive ssh + tmux to the application; the
             // user's tmux binds these (bind-key -n C-Enter / S-Enter).
@@ -509,7 +607,11 @@ impl App {
             return true;
         }
         if vk == b'V' as u16 && ctrl && shift {
-            self.send(b"\x16"); // literal ^V
+            match self.tmux.as_mut() {
+                Some(t) => t.key("C-v"),
+                None => self.send(b"\x16"), // literal ^V
+            }
+            self.tmux_input();
             self.suppress_char = true;
             return true;
         }
@@ -574,6 +676,11 @@ impl App {
             return;
         }
         let Some(text) = clipboard::get_text(self.hwnd) else { return };
+        if let Some(t) = self.tmux.as_mut() {
+            t.paste(&text);
+            self.tmux_input();
+            return;
+        }
         // xterm.js sends newlines as carriage returns.
         let text = text.replace("\r\n", "\r").replace('\n', "\r");
         let bytes = self.term.encode_paste(&text);
@@ -582,7 +689,7 @@ impl App {
 
     fn on_focus(&mut self, gained: bool) {
         self.renderer.focused = gained;
-        if self.term.mode(1004) {
+        if self.tmux.is_none() && self.term.mode(1004) {
             self.send(&ghostty::focus_report(gained));
         }
         self.draw(true);
@@ -606,6 +713,17 @@ impl App {
 
     // bit: 0 left, 1 middle, 2 right
     fn on_button(&mut self, bit: u8, down: bool, x: i32, y: i32) {
+        // Control mode, for now: a click makes a pane the active one.
+        if self.tmux.is_some() {
+            if down && bit == 0 {
+                let (col, row) = self.cell_at(x, y);
+                if let Some(t) = self.tmux.as_mut() {
+                    t.click(col, row);
+                }
+                self.tmux_input();
+            }
+            return;
+        }
         let button = [GhosttyMouseButton_GHOSTTY_MOUSE_BUTTON_LEFT, GhosttyMouseButton_GHOSTTY_MOUSE_BUTTON_MIDDLE, GhosttyMouseButton_GHOSTTY_MOUSE_BUTTON_RIGHT][bit as usize];
         let shift = Self::mods() as u32 & GHOSTTY_MODS_SHIFT != 0;
         if down {
@@ -649,6 +767,9 @@ impl App {
     // Underline the link under the mouse, as xterm.js does, when a click
     // would open it (not while a program has the mouse, not mid-drag).
     fn update_hover(&mut self, x: i32, y: i32) {
+        if self.tmux.is_some() {
+            return;
+        }
         let hover = if self.buttons == 0 && !self.term.mouse_tracking() && x >= 0 && y >= 0 {
             let (col, row) = self.cell_at(x, y);
             self.term.link_span(col, row, self.cols).map(|(_, a, b)| (row, a, b))
@@ -667,6 +788,9 @@ impl App {
     }
 
     fn on_move(&mut self, x: i32, y: i32) {
+        if self.tmux.is_some() {
+            return;
+        }
         self.update_hover(x, y);
         if self.reporting && self.term.mouse_tracking() {
             let held = [GhosttyMouseButton_GHOSTTY_MOUSE_BUTTON_LEFT, GhosttyMouseButton_GHOSTTY_MOUSE_BUTTON_MIDDLE, GhosttyMouseButton_GHOSTTY_MOUSE_BUTTON_RIGHT]
@@ -688,6 +812,9 @@ impl App {
 
     // notches > 0 is up.
     fn on_wheel(&mut self, notches: i32, x: i32, y: i32) {
+        if self.tmux.is_some() {
+            return;
+        }
         let shift = Self::mods() as u32 & GHOSTTY_MODS_SHIFT != 0;
         if self.term.mouse_tracking() && !shift {
             let button = if notches > 0 { GhosttyMouseButton_GHOSTTY_MOUSE_BUTTON_FOUR } else { GhosttyMouseButton_GHOSTTY_MOUSE_BUTTON_FIVE };
@@ -723,6 +850,13 @@ impl App {
             units.push(unit);
         }
         let text = String::from_utf16_lossy(&units);
+        if let Some(t) = self.tmux.as_mut() {
+            for c in text.chars() {
+                t.key(&tmux::char_key(c, alt));
+            }
+            self.tmux_input();
+            return;
+        }
         let mut bytes = Vec::with_capacity(text.len() + 1);
         if alt {
             bytes.push(0x1b); // Alt as Meta, like xterm.js
@@ -861,6 +995,12 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             }
             WM_TIMER if wp.0 == HOLD_TIMER => {
                 with_app(&mut |app| {
+                    // Control mode: a pane held too long is drawn anyway.
+                    if app.tmux.is_some() {
+                        let _ = KillTimer(hwnd, HOLD_TIMER);
+                        app.draw(false);
+                        return;
+                    }
                     // A hold that began later than the timer: wait out the rest.
                     let left = app.hold_since.get().filter(|_| app.held.get()).map(|t| std::time::Duration::from_millis(HOLD_TIMEOUT_MS as u64).saturating_sub(t.elapsed()));
                     match left {
@@ -1155,11 +1295,11 @@ fn monitor_work_area(name: &str) -> Option<RECT> {
 
 // A maximized window with its own terminal and shell on the shared connection.
 fn open_window() -> bool {
-    let Some((ssh, title, id)) = SHARED.with(|s| {
+    let Some((ssh, title, id, control)) = SHARED.with(|s| {
         let mut s = s.borrow_mut();
         let s = s.as_mut()?;
         s.next_id += 1;
-        Some((s.ssh.clone(), s.title.clone(), s.next_id))
+        Some((s.ssh.clone(), s.title.clone(), s.next_id, s.control))
     }) else {
         return false;
     };
@@ -1185,6 +1325,7 @@ fn open_window() -> bool {
         ssh.send(ssh::Command::Open {
             id,
             size: (cols, rows),
+            control,
             events: ev_tx,
             // One queued wake-up at a time, not one per packet: a flood
             // would otherwise fill the queue, and posted messages are
@@ -1220,6 +1361,14 @@ fn open_window() -> bool {
         );
         let mut renderer = render::Renderer::new(hwnd);
         renderer.resize(rc.right, rc.bottom);
+        let tmux = control.then(|| {
+            let on_hold: Rc<dyn Fn(bool)> = Rc::new(move |on: bool| {
+                if on {
+                    SetTimer(HWND(h as *mut _), HOLD_TIMER, HOLD_TIMEOUT_MS, None);
+                }
+            });
+            tmux::Client::new(h, cols, rows, (fonts.cell_w as u32, fonts.cell_h as u32), on_hold)
+        });
         APPS.with(|a| {
             a.borrow_mut().insert(
                 h,
@@ -1260,6 +1409,7 @@ fn open_window() -> bool {
                     press_cell: None,
                     press_selected: false,
                     cloaked: true,
+                    tmux,
                 },
             )
         });
@@ -1331,6 +1481,14 @@ fn main() {
     }
     let config = load_config().unwrap_or_else(|e| fatal(&e));
     let target = ssh::Target::parse(&config.ssh_host);
+    // Control mode: --control (with --exec, a test server's client) or the
+    // config's tmux mode (a client of its session, made if it's missing).
+    let tmux = config.tmux.as_ref().filter(|t| t.mode == "control");
+    let control = args.iter().any(|a| a == "--control") || tmux.is_some();
+    let exec = match (exec, tmux) {
+        (None, Some(t)) => Some(format!("tmux -C new-session -A -s '{}'", t.session.replace('\'', ""))),
+        (exec, _) => exec,
+    };
     let forwards = ssh::Forwards { local: config.forward_ports.clone(), remote: config.reverse_forward_ports.clone() };
 
     unsafe {
@@ -1355,8 +1513,9 @@ fn main() {
             ..Default::default()
         });
         // Connecting starts with the first window's Open, right below.
-        let ssh = ssh::spawn(target, exec, forwards);
-        SHARED.with(|s| *s.borrow_mut() = Some(Shared { ssh, title, next_id: 0 }));
+        // One connection for all windows, so its window suits the mode.
+        let ssh = ssh::spawn(target, exec, forwards, if control { ssh::WINDOW_CONTROL } else { ssh::WINDOW });
+        SHARED.with(|s| *s.borrow_mut() = Some(Shared { ssh, title, next_id: 0, control }));
         if !open_window() {
             fatal("could not open a window");
         }

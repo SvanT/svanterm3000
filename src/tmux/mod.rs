@@ -1,0 +1,1326 @@
+// tmux control mode (tmux -C): tmux sends each pane's output separately and
+// says how the window is laid out; the app keeps a terminal per pane and
+// draws the panes, their borders and titles and the status line itself, as
+// tmux describes them. Keys go back as tmux key names (send-keys -K), so
+// tmux runs its key bindings exactly as if they were typed in a normal
+// client. See docs/control-mode-plan.md.
+//
+// tmux UI that a control client doesn't get drawn (copy mode, choose-tree,
+// menus, popups) isn't shown yet; the command prompt and confirm-before
+// get a minimal prompt in the status line, since tmux would otherwise wait
+// for typing in a prompt nobody can see.
+pub mod layout;
+pub mod proto;
+pub mod style;
+
+use crate::ghostty::{self, RenderState, Terminal};
+use crate::render::{DecorCell, PaneView, Scene};
+use layout::{Layout, Rect, Titles};
+use proto::{Line, quote, quote_text};
+use std::cell::Cell as StdCell;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+use style::{Color, Style};
+
+/// A pane's program holding its screen (synchronized output) longer than
+/// this is drawn anyway.
+const HOLD_TIMEOUT: Duration = Duration::from_millis(1000);
+
+pub struct Pane {
+    pub term: Terminal,
+    pub rs: RenderState,
+    // The size of the terminal.
+    size: (u16, u16),
+    // Captures asked for and not back yet: output is dropped meanwhile (the
+    // capture shows it).
+    seeding: u32,
+    seed: Seed,
+    // Since when its program holds the screen (mode 2026).
+    held: Rc<StdCell<Option<Instant>>>,
+    // Its pane-border-format, expanded.
+    title: String,
+}
+
+#[derive(Default)]
+struct Seed {
+    alt: Vec<Vec<u8>>,
+    screen: Vec<Vec<u8>>,
+}
+
+#[derive(Default)]
+struct Window {
+    // The visible layout as tmux sent it, and as panes (see reparse).
+    raw: String,
+    layout: Option<Layout>,
+    active: Option<u32>,
+}
+
+// What a reply block answers.
+enum Req {
+    Ignore,
+    // A command the user typed (a prompt): errors are shown.
+    User,
+    Styles,
+    Keys,
+    Windows,
+    Status,
+    Titles,
+    SeedAlt(u32),
+    SeedScreen(u32),
+    SeedState(u32),
+    PromptLabel,
+    PromptInput,
+}
+
+#[derive(Clone, Default)]
+struct Styles {
+    window: Style,
+    window_active: Style,
+    border: Style,
+    border_active: Style,
+    status: Style,
+    message: Style,
+    prefix: String,
+    prefix2: String,
+}
+
+enum PromptKind {
+    Command { template: Option<String> },
+    Confirm { command: String, key: String },
+}
+
+struct Prompt {
+    label: String,
+    input: String,
+    kind: PromptKind,
+}
+
+pub struct Client {
+    hwnd: isize,
+    lines: proto::Lines,
+    // The reply block being read: its number, whether it answers this
+    // client, its lines.
+    block: Option<(u64, bool, Vec<Vec<u8>>)>,
+    reqs: VecDeque<Req>,
+    out: Vec<u8>,
+    panes: HashMap<u32, Pane>,
+    windows: HashMap<u32, Window>,
+    current: Option<u32>,
+    styles: Styles,
+    styles_raw: String,
+    // pane-border-status; the status line (status, status-position).
+    titles: Titles,
+    status_on: bool,
+    status_top: bool,
+    status: String,
+    message: Option<String>,
+    prompt: Option<Prompt>,
+    // (table, key) -> command, from list-keys.
+    bindings: HashMap<(String, String), String>,
+    session: Option<String>,
+    // The key table tmux has this client in, as far as the keys sent tell.
+    table: String,
+    cols: u16,
+    rows: u16,
+    cell: (u32, u32),
+    decor: Vec<Option<DecorCell>>,
+    decor_dirty: Vec<bool>,
+    prompt_cursor: Option<(u16, u16)>,
+    palette: [u32; 256],
+    // Something shown changed: draw. Panes moved: read every row again.
+    pub changed: bool,
+    pub moved: bool,
+    on_hold: Rc<dyn Fn(bool)>,
+}
+
+// The options shown, in one format; message-style last: it can hold
+// formats with | in them.
+const STYLES: &str = "#{window-style}|#{window-active-style}|#{pane-border-style}|#{pane-active-border-style}|#{status-style}|#{prefix}|#{prefix2}|#{pane-border-status}|#{status}|#{status-position}|#{message-style}";
+
+impl Client {
+    /// `on_hold` hears of a pane's program starting to hold its screen.
+    pub fn new(hwnd: isize, cols: u16, rows: u16, cell: (u32, u32), on_hold: Rc<dyn Fn(bool)>) -> Client {
+        let mut c = Client {
+            hwnd,
+            lines: proto::Lines::default(),
+            block: None,
+            reqs: VecDeque::new(),
+            out: Vec::new(),
+            panes: HashMap::new(),
+            windows: HashMap::new(),
+            current: None,
+            styles: Styles::default(),
+            styles_raw: String::new(),
+            titles: Titles::Off,
+            status_on: true,
+            status_top: false,
+            status: String::new(),
+            message: Some("connecting...".into()),
+            prompt: None,
+            bindings: HashMap::new(),
+            session: None,
+            table: "root".into(),
+            cols,
+            rows,
+            cell,
+            decor: Vec::new(),
+            decor_dirty: Vec::new(),
+            prompt_cursor: None,
+            palette: ghostty::xterm_palette(),
+            changed: true,
+            moved: true,
+            on_hold,
+        };
+        c.rebuild_decor();
+        c
+    }
+
+    fn send(&mut self, line: &str, req: Req) {
+        self.out.extend_from_slice(line.as_bytes());
+        self.out.push(b'\n');
+        self.reqs.push_back(req);
+    }
+
+    /// Commands to send to tmux.
+    pub fn take_out(&mut self) -> Vec<u8> {
+        if !self.out.is_empty() {
+            log(b"> ", &self.out);
+        }
+        std::mem::take(&mut self.out)
+    }
+
+    /// A control client started (the connection is new or back): start over.
+    pub fn started(&mut self) {
+        self.lines.clear();
+        self.block = None;
+        self.reqs.clear();
+        self.out.clear();
+        self.panes.clear();
+        self.windows.clear();
+        self.current = None;
+        self.prompt = None;
+        self.message = None;
+        self.styles_raw.clear();
+        self.table = "root".into();
+        self.session = None;
+        self.changed = true;
+        self.moved = true;
+        self.send_size();
+        // A pane that floods pauses instead of holding up the others (its
+        // screen is captured again when it continues).
+        self.send("refresh-client -f pause-after=1", Req::Ignore);
+        self.sync();
+    }
+
+    // Ask for everything shown: styles, key bindings, windows and layouts
+    // (then each pane's screen), the status line and pane titles.
+    fn sync(&mut self) {
+        // Now, and when they change (tmux checks once a second).
+        self.send(&format!("display-message -p '{STYLES}'"), Req::Styles);
+        self.send(&format!("refresh-client -B 'svstyles::{STYLES}'"), Req::Ignore);
+        self.send("list-keys", Req::Keys);
+        self.send("list-windows -F '#{window_id} #{window_active} #{pane_id} #{window_visible_layout}'", Req::Windows);
+        self.send("refresh-client -B 'svstatus::#{T:status-format[0]}'", Req::Ignore);
+        self.send("refresh-client -B 'svtitle:%*:#{T:pane-border-format}'", Req::Ignore);
+        self.send("display-message -p '#{T:status-format[0]}'", Req::Status);
+        self.send("list-panes -s -F '#{pane_id} #{T:pane-border-format}'", Req::Titles);
+        self.rebuild_decor();
+    }
+
+    /// The connection ended; it's tried again shortly.
+    pub fn ended(&mut self, reason: &str) {
+        self.message = Some(format!("{reason}, reconnecting..."));
+        self.prompt = None;
+        self.rebuild_decor();
+    }
+
+    pub fn feed(&mut self, data: &[u8]) {
+        let mut lines = std::mem::take(&mut self.lines);
+        lines.feed(data, |l| self.line(l));
+        self.lines = lines;
+    }
+
+    fn line(&mut self, l: &[u8]) {
+        log(b"< ", l);
+        if let Some((number, _, body)) = self.block.as_mut() {
+            match proto::parse(l) {
+                Line::End { number: n, error } if n == *number => {
+                    let (_, ours, body) = self.block.take().unwrap();
+                    if ours {
+                        let req = self.reqs.pop_front().unwrap_or(Req::Ignore);
+                        self.reply(req, error, body);
+                    }
+                }
+                _ => body.push(l.to_vec()),
+            }
+            return;
+        }
+        match proto::parse(l) {
+            Line::Begin { number, ours } => self.block = Some((number, ours, Vec::new())),
+            Line::Output { pane, data } => self.output(pane, &data),
+            Line::Notice { name, args } => {
+                let (name, args) = (name.to_string(), args.to_string());
+                self.notice(&name, &args);
+            }
+            Line::End { .. } | Line::Text(_) => {}
+        }
+    }
+
+    fn output(&mut self, pane: u32, data: &[u8]) {
+        if let Some(p) = self.panes.get_mut(&pane) {
+            if p.seeding == 0 {
+                p.term.write(data);
+                self.changed = true;
+            }
+        }
+    }
+
+    fn notice(&mut self, name: &str, args: &str) {
+        let mut words = args.split(' ');
+        match name {
+            "layout-change" => {
+                let (Some(w), _, Some(visible)) = (words.next().and_then(proto::window_id), words.next(), words.next()) else { return };
+                self.windows.entry(w).or_default().raw = visible.to_string();
+                self.reparse(w);
+                self.sync_panes();
+                if self.current == Some(w) {
+                    self.moved = true;
+                    self.rebuild_decor();
+                }
+            }
+            "window-add" => {
+                self.send("list-windows -F '#{window_id} #{window_active} #{pane_id} #{window_visible_layout}'", Req::Windows);
+            }
+            "window-close" | "unlinked-window-close" => {
+                if let Some(w) = words.next().and_then(proto::window_id) {
+                    self.windows.remove(&w);
+                    self.sync_panes();
+                    if self.current == Some(w) {
+                        self.current = None;
+                    }
+                    self.refresh_status();
+                }
+            }
+            "window-pane-changed" => {
+                if let (Some(w), Some(p)) = (words.next().and_then(proto::window_id), words.next().and_then(proto::pane_id)) {
+                    self.windows.entry(w).or_default().active = Some(p);
+                    if self.current == Some(w) {
+                        self.moved = true;
+                        self.rebuild_decor();
+                    }
+                }
+            }
+            "session-window-changed" => {
+                let _session = words.next();
+                if let Some(w) = words.next().and_then(proto::window_id) {
+                    self.current = Some(w);
+                    self.moved = true;
+                    self.refresh_status();
+                    self.rebuild_decor();
+                }
+            }
+            "session-changed" => {
+                // Attaching says which session first; a later one is another
+                // session (switch-client): everything is new.
+                let id = words.next().map(str::to_string);
+                if self.session.is_some() && self.session != id {
+                    self.panes.clear();
+                    self.windows.clear();
+                    self.current = None;
+                    self.sync();
+                }
+                self.session = id;
+            }
+            "window-renamed" | "session-renamed" | "session-window-renamed" => self.refresh_status(),
+            "subscription-changed" => {
+                let Some((head, value)) = args.split_once(" : ") else { return };
+                let mut h = head.split(' ');
+                match h.next() {
+                    Some("svstatus") => {
+                        if self.status != value {
+                            self.status = value.to_string();
+                            self.rebuild_decor();
+                        }
+                    }
+                    Some("svstyles") => {
+                        let value = value.to_string();
+                        self.apply_styles(&value);
+                    }
+                    Some("svtitle") => {
+                        let pane = h.nth(3).and_then(proto::pane_id);
+                        if let Some(p) = pane.and_then(|p| self.panes.get_mut(&p)) {
+                            if p.title != value {
+                                p.title = value.to_string();
+                                self.rebuild_decor();
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            "pause" => {
+                if let Some(p) = words.next().and_then(proto::pane_id) {
+                    self.send(&format!("refresh-client -A '%{p}:continue'"), Req::Ignore);
+                    self.seed(p);
+                }
+            }
+            "message" => {
+                self.message = Some(args.to_string());
+                self.rebuild_decor();
+            }
+            "exit" => {
+                self.message = Some(if args.is_empty() { "tmux: detached".into() } else { format!("tmux: {args}") });
+                self.rebuild_decor();
+            }
+            _ => {}
+        }
+    }
+
+    fn reply(&mut self, req: Req, error: bool, body: Vec<Vec<u8>>) {
+        let text = |i: usize| body.get(i).map(|l| String::from_utf8_lossy(l).into_owned()).unwrap_or_default();
+        match req {
+            Req::Ignore => {}
+            Req::User => {
+                if error && !body.is_empty() {
+                    self.message = Some(text(0));
+                    self.rebuild_decor();
+                }
+            }
+            Req::Styles => {
+                let line = text(0);
+                self.apply_styles(&line);
+            }
+            Req::Keys => {
+                self.bindings.clear();
+                for l in &body {
+                    if let Some((table, key, cmd)) = parse_binding(&String::from_utf8_lossy(l)) {
+                        self.bindings.insert((table, key), cmd);
+                    }
+                }
+            }
+            Req::Windows => {
+                for l in &body {
+                    let l = String::from_utf8_lossy(l);
+                    let mut w = l.split(' ');
+                    let (Some(id), Some(active), Some(pane), Some(layout)) = (w.next().and_then(proto::window_id), w.next(), w.next().and_then(proto::pane_id), w.next()) else { continue };
+                    let win = self.windows.entry(id).or_default();
+                    win.raw = layout.to_string();
+                    win.active = Some(pane);
+                    self.reparse(id);
+                    if active == "1" {
+                        self.current = Some(id);
+                    }
+                }
+                self.sync_panes();
+                self.moved = true;
+                self.rebuild_decor();
+            }
+            Req::Status => {
+                self.status = text(0);
+                self.rebuild_decor();
+            }
+            Req::Titles => {
+                for l in &body {
+                    let l = String::from_utf8_lossy(l);
+                    if let Some((id, title)) = l.split_once(' ') {
+                        if let Some(p) = proto::pane_id(id).and_then(|id| self.panes.get_mut(&id)) {
+                            p.title = title.to_string();
+                        }
+                    }
+                }
+                self.rebuild_decor();
+            }
+            Req::SeedAlt(id) => {
+                if let Some(p) = self.panes.get_mut(&id) {
+                    p.seed.alt = if error { Vec::new() } else { body };
+                }
+            }
+            Req::SeedScreen(id) => {
+                if let Some(p) = self.panes.get_mut(&id) {
+                    p.seed.screen = body;
+                }
+            }
+            Req::SeedState(id) => {
+                let state = text(0);
+                let cell = self.cell;
+                if let Some(p) = self.panes.get_mut(&id) {
+                    p.seeding = p.seeding.saturating_sub(1);
+                    apply_seed(p, &state, cell);
+                    self.changed = true;
+                    self.moved = true;
+                }
+            }
+            Req::PromptLabel => {
+                if let Some(p) = self.prompt.as_mut() {
+                    p.label = text(0);
+                    self.rebuild_decor();
+                }
+            }
+            Req::PromptInput => {
+                if let Some(p) = self.prompt.as_mut() {
+                    p.input = text(0);
+                    self.rebuild_decor();
+                }
+            }
+        }
+    }
+
+    // The options shown (the STYLES format's fields).
+    fn apply_styles(&mut self, line: &str) {
+        if line == self.styles_raw {
+            return;
+        }
+        self.styles_raw = line.to_string();
+        let f: Vec<&str> = line.splitn(11, '|').collect();
+        if f.len() >= 11 {
+            let st = |s: &str, base: Style| {
+                let mut v = base;
+                style::apply(&mut v, s, &base);
+                v
+            };
+            let status = st(f[4], Style::default());
+            self.styles = Styles {
+                window: st(f[0], Style::default()),
+                window_active: st(f[1], Style::default()),
+                border: st(f[2], Style::default()),
+                border_active: st(f[3], Style::default()),
+                status,
+                message: st(f[10], Style::default()),
+                prefix: f[5].to_string(),
+                prefix2: f[6].to_string(),
+            };
+            let titles = match f[7] {
+                "top" => Titles::Top,
+                "bottom" => Titles::Bottom,
+                _ => Titles::Off,
+            };
+            if titles != self.titles {
+                self.titles = titles;
+                let ids: Vec<u32> = self.windows.keys().copied().collect();
+                for w in ids {
+                    self.reparse(w);
+                }
+                self.sync_panes();
+            }
+            // One status line (status 2-5 show only the first).
+            let (on, top) = (f[8] != "off", f[9] == "top");
+            if (on, top) != (self.status_on, self.status_top) {
+                let resize = on != self.status_on;
+                (self.status_on, self.status_top) = (on, top);
+                if resize {
+                    self.send_size();
+                }
+            }
+            self.moved = true;
+            self.rebuild_decor();
+        }
+    }
+
+    fn refresh_status(&mut self) {
+        self.send("display-message -p '#{T:status-format[0]}'", Req::Status);
+    }
+
+    fn reparse(&mut self, w: u32) {
+        let titles = self.titles;
+        if let Some(win) = self.windows.get_mut(&w) {
+            win.layout = layout::parse(&win.raw, titles);
+        }
+    }
+
+    // Make, resize or drop pane terminals to match the windows' layouts.
+    fn sync_panes(&mut self) {
+        let mut alive = HashSet::new();
+        let mut todo: Vec<(u32, Rect)> = Vec::new();
+        for win in self.windows.values() {
+            for &(id, r) in win.layout.iter().flat_map(|l| l.panes.iter()) {
+                alive.insert(id);
+                todo.push((id, r));
+            }
+        }
+        self.panes.retain(|id, _| alive.contains(id));
+        for (id, r) in todo {
+            let size = (r.w.max(1), r.h.max(1));
+            match self.panes.get_mut(&id) {
+                Some(p) if p.size == size => {}
+                Some(p) => {
+                    p.size = size;
+                    p.term.resize(size.0, size.1, self.cell.0, self.cell.1);
+                    // tmux and the terminal may rewrap differently: take
+                    // tmux's screen.
+                    self.seed(id);
+                }
+                None => {
+                    let pane = self.new_pane(size);
+                    self.panes.insert(id, pane);
+                    self.seed(id);
+                }
+            }
+        }
+        self.changed = true;
+    }
+
+    fn new_pane(&self, size: (u16, u16)) -> Pane {
+        let h = self.hwnd;
+        let held: Rc<StdCell<Option<Instant>>> = Rc::new(StdCell::new(None));
+        let (held_cb, on_hold) = (held.clone(), self.on_hold.clone());
+        let mut term = Terminal::new(
+            size.0,
+            size.1,
+            ghostty::Effects {
+                // tmux is the pane's terminal and answers its queries.
+                reply: Box::new(|_| {}),
+                clipboard_write: Box::new(move |text: &str| crate::clipboard::set_text(windows::Win32::Foundation::HWND(h as *mut _), text)),
+                clipboard_read: Box::new(|| None),
+                render_hold: Box::new(move |on: bool| {
+                    held_cb.set(on.then(Instant::now));
+                    on_hold(on);
+                }),
+            },
+        );
+        term.resize(size.0, size.1, self.cell.0, self.cell.1);
+        Pane { term, rs: RenderState::new(), size, seeding: 0, seed: Seed::default(), held, title: String::new() }
+    }
+
+    // Ask for a pane's screen (and the normal screen behind an alternate
+    // one) with its cursor and modes, in one go: no output in between.
+    fn seed(&mut self, id: u32) {
+        let Some(p) = self.panes.get_mut(&id) else { return };
+        p.seeding += 1;
+        self.out.extend_from_slice(
+            format!(
+                "capture-pane -p -e -N -a -q -t %{id} ; capture-pane -p -e -N -t %{id} ; display-message -p -t %{id} '#{{alternate_on}} #{{cursor_x}} #{{cursor_y}} #{{cursor_flag}} #{{mouse_standard_flag}} #{{mouse_button_flag}} #{{mouse_all_flag}} #{{mouse_sgr_flag}} #{{mouse_utf8_flag}} #{{pane_width}} #{{pane_height}}'\n"
+            )
+            .as_bytes(),
+        );
+        self.reqs.extend([Req::SeedAlt(id), Req::SeedScreen(id), Req::SeedState(id)]);
+    }
+
+    /// The window is now `cols` x `rows` cells (the status line included).
+    pub fn resize(&mut self, cols: u16, rows: u16, cell: (u32, u32)) {
+        self.cell = cell;
+        if (cols, rows) == (self.cols, self.rows) {
+            return;
+        }
+        self.cols = cols;
+        self.rows = rows;
+        self.send_size();
+        self.refresh_status();
+        self.moved = true;
+        self.rebuild_decor();
+    }
+
+    // The size tmux lays the window out in: the window less the status line
+    // (a control client has none of its own).
+    fn send_size(&mut self) {
+        self.send(&format!("refresh-client -C {}x{}", self.cols, self.pane_rows()), Req::Ignore);
+    }
+
+    /// Rows for panes.
+    fn pane_rows(&self) -> u16 {
+        self.rows.saturating_sub(self.status_on as u16).max(1)
+    }
+
+    /// The window row of the panes' first row.
+    fn top(&self) -> u16 {
+        (self.status_on && self.status_top) as u16
+    }
+
+    /// The row messages and prompts show in: the status line's, or the last.
+    fn status_row(&self) -> usize {
+        if self.status_on && self.status_top { 0 } else { (self.rows as usize).saturating_sub(1) }
+    }
+
+    fn current_layout(&self) -> Option<(&Layout, Option<u32>)> {
+        let w = self.windows.get(&self.current?)?;
+        Some((w.layout.as_ref()?, w.active))
+    }
+
+    /// Where the window's cursor is (the active pane's), to tell an echo.
+    pub fn cursor(&self) -> (u16, u16) {
+        if let Some(c) = self.prompt_cursor {
+            return c;
+        }
+        let Some((layout, Some(active))) = self.current_layout() else { return (0, 0) };
+        let Some((_, r)) = layout.panes.iter().find(|(id, _)| *id == active) else { return (0, 0) };
+        let (x, y) = self.panes.get(&active).map_or((0, 0), |p| p.term.cursor());
+        (r.x + x, r.y + self.top() + y)
+    }
+
+    /// What to draw: the current window's panes, the decoration.
+    pub fn scene(&mut self) -> Scene<'_> {
+        let (window, window_active) = (self.styles.window, self.styles.window_active);
+        let resolve_bg = |s: &Style| match s.bg {
+            Color::Default => None,
+            c => Some(resolve(c, &self.palette, 0)),
+        };
+        let resolve_fg = |s: &Style| match s.fg {
+            Color::Default => None,
+            c => Some(resolve(c, &self.palette, 0xffffff)),
+        };
+        let (bg_in, bg_act, fg_in, fg_act) = (resolve_bg(&window), resolve_bg(&window_active), resolve_fg(&window), resolve_fg(&window_active));
+        let mut views = Vec::new();
+        let (rects, active): (Vec<(u32, Rect)>, Option<u32>) = match self.current.and_then(|w| self.windows.get(&w)) {
+            Some(Window { layout: Some(l), active, .. }) => (l.panes.clone(), *active),
+            _ => (Vec::new(), None),
+        };
+        let (top, pane_rows) = (self.top(), self.pane_rows());
+        let prompt = self.prompt_cursor.is_some();
+        let mut panes: Vec<(&u32, &mut Pane)> = self.panes.iter_mut().filter(|(id, _)| rects.iter().any(|(r, _)| r == *id)).collect();
+        panes.sort_by_key(|(id, _)| rects.iter().position(|(r, _)| r == *id));
+        for (id, p) in panes {
+            let r = rects.iter().find(|(i, _)| i == id).unwrap().1;
+            let is_active = active == Some(*id);
+            let frozen = p.held.get().is_some_and(|t| t.elapsed() < HOLD_TIMEOUT);
+            views.push(PaneView {
+                term: &p.term,
+                rs: &mut p.rs,
+                x: r.x,
+                y: r.y + top,
+                w: r.w,
+                h: r.h.min(pane_rows.saturating_sub(r.y)),
+                fg: if is_active { fg_act } else { fg_in },
+                bg: if is_active { bg_act } else { bg_in },
+                cursor: is_active && !prompt,
+                frozen,
+            });
+        }
+        if std::mem::take(&mut self.moved) {
+            self.decor_dirty.iter_mut().for_each(|d| *d = true);
+        }
+        self.changed = false;
+        Scene { cols: self.cols, rows: self.rows, panes: views, decor: &self.decor, decor_dirty: &mut self.decor_dirty, cursor: self.prompt_cursor, fill: 0 }
+    }
+
+    // Borders, pane titles and the status line, as tmux draws them for a
+    // normal client; rows that changed are marked.
+    fn rebuild_decor(&mut self) {
+        let (cols, rows) = (self.cols as usize, self.rows as usize);
+        let mut d: Vec<Option<DecorCell>> = vec![None; cols * rows];
+        let pal = self.palette;
+        let cell = |c: &style::Cell| -> DecorCell {
+            let (mut fg, mut bg) = (resolve(c.style.fg, &pal, 0xffffff), resolve(c.style.bg, &pal, 0));
+            if c.style.reverse {
+                std::mem::swap(&mut fg, &mut bg);
+            }
+            if c.style.dim {
+                fg = ((fg & 0xfefefe) >> 1) + ((bg & 0xfefefe) >> 1);
+            }
+            let ch = c.ch.map_or(0, |ch| ch as u32);
+            DecorCell { ch, fg, bg, bold: c.style.bold, underline: c.style.underline, wide: c.ch.is_some_and(|ch| style::char_width(ch) == 2) }
+        };
+        let (top, pane_rows) = (self.top() as usize, self.pane_rows() as usize);
+        // Borders: every cell of the window no pane covers.
+        if let Some((l, active)) = self.current_layout() {
+            let (lw, lh) = (l.w as usize, l.h as usize);
+            let inside = |x: usize, y: usize| l.panes.iter().any(|(_, r)| x >= r.x as usize && x < (r.x + r.w) as usize && y >= r.y as usize && y < (r.y + r.h) as usize);
+            let border = |x: isize, y: isize| -> bool {
+                // Off the right or bottom edge counts as a border (tmux's
+                // screen_redraw_type_of_cell), so lines run to the edges.
+                if x < 0 || y < 0 {
+                    return false;
+                }
+                let (x, y) = (x as usize, y as usize);
+                if x >= lw || y >= lh {
+                    return true;
+                }
+                !inside(x, y)
+            };
+            let active_rect = active.and_then(|a| l.panes.iter().find(|(id, _)| *id == a)).map(|(_, r)| *r);
+            let on_active = |x: usize, y: usize| {
+                active_rect.is_some_and(|r| {
+                    let (x, y) = (x as isize, y as isize);
+                    let (x0, y0, x1, y1) = (r.x as isize - 1, r.y as isize - 1, (r.x + r.w) as isize, (r.y + r.h) as isize);
+                    x >= x0 && x <= x1 && y >= y0 && y <= y1
+                })
+            };
+            for y in 0..lh.min(pane_rows) {
+                for x in 0..lw.min(cols) {
+                    if inside(x, y) {
+                        continue;
+                    }
+                    let (xi, yi) = (x as isize, y as isize);
+                    let mut m = 0;
+                    if x == 0 || border(xi - 1, yi) {
+                        m |= 8;
+                    }
+                    if border(xi + 1, yi) {
+                        m |= 4;
+                    }
+                    // The window's top edge counts as a border, except
+                    // above top titles; with bottom titles the last row
+                    // has nothing below (as tmux 3.8 draws them).
+                    if (y == 0 && self.titles != Titles::Top) || (y > 0 && border(xi, yi - 1)) {
+                        m |= 2;
+                    }
+                    if !(self.titles == Titles::Bottom && y + 1 == lh) && border(xi, yi + 1) {
+                        m |= 1;
+                    }
+                    let ch = match m {
+                        15 => '┼',
+                        14 => '┴',
+                        13 => '┬',
+                        12 => '─',
+                        11 => '┤',
+                        10 => '┘',
+                        9 => '┐',
+                        7 => '├',
+                        6 => '└',
+                        5 => '┌',
+                        3 => '│',
+                        _ => ' ',
+                    };
+                    let st = if on_active(x, y) { self.styles.border_active } else { self.styles.border };
+                    d[(y + top) * cols + x] = Some(cell(&style::Cell { ch: Some(ch), style: st }));
+                }
+            }
+            // Pane titles on the border above (or below) each pane, from
+            // its third column, in its border style (tmux's pane status).
+            if self.titles != Titles::Off {
+                for (id, r) in &l.panes {
+                    let (x, w) = (r.x as usize, r.w as usize);
+                    let row = match self.titles {
+                        Titles::Top => (r.y as usize).checked_sub(1),
+                        _ => Some((r.y + r.h) as usize),
+                    };
+                    let Some(row) = row.filter(|&y| y < lh.min(pane_rows)) else { continue };
+                    if w < 4 {
+                        continue;
+                    }
+                    let y = row + top;
+                    let st = if Some(*id) == active { self.styles.border_active } else { self.styles.border };
+                    let title = self.panes.get(id).map_or("", |p| p.title.as_str());
+                    let cells = style::draw(title, st, w - 4);
+                    for (i, c) in cells.iter().enumerate() {
+                        let cx = x + 2 + i;
+                        if cx >= cols {
+                            break;
+                        }
+                        let at = y * cols + cx;
+                        match (c, d[at]) {
+                            (Some(c), _) => d[at] = Some(cell(c)),
+                            // Border characters under the title get its style.
+                            (None, Some(b)) => d[at] = Some(cell(&style::Cell { ch: char::from_u32(b.ch), style: st })),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+        // The status line, or a prompt or message (over the last row when
+        // the status line is off, as tmux shows them).
+        self.prompt_cursor = None;
+        let y = self.status_row();
+        if rows > 0 && (self.status_on || self.prompt.is_some() || self.message.is_some()) {
+            let (line, base) = if let Some(p) = &self.prompt {
+                let text = format!("{}{}", p.label, p.input).replace('#', "##");
+                let w: usize = p.label.chars().chain(p.input.chars()).map(style::char_width).sum();
+                self.prompt_cursor = Some((w.min(cols.saturating_sub(1)) as u16, y as u16));
+                (style::draw(&text, self.styles.message, cols), self.styles.message)
+            } else if let Some(m) = &self.message {
+                (style::draw(&m.replace('#', "##"), self.styles.message, cols), self.styles.message)
+            } else {
+                (style::draw(&self.status, self.styles.status, cols), self.styles.status)
+            };
+            let blank = style::Cell { ch: Some(' '), style: base };
+            for x in 0..cols {
+                d[y * cols + x] = Some(cell(line[x].as_ref().unwrap_or(&blank)));
+            }
+        }
+        if self.decor_dirty.len() != rows || self.decor.len() != d.len() {
+            self.decor_dirty = vec![true; rows];
+        } else {
+            for y in 0..rows {
+                if self.decor[y * cols..(y + 1) * cols] != d[y * cols..(y + 1) * cols] {
+                    self.decor_dirty[y] = true;
+                }
+            }
+        }
+        self.decor = d;
+        self.changed = true;
+    }
+
+    /// The pane at a window cell, made the active one (a click).
+    pub fn click(&mut self, col: u16, row: u16) {
+        let Some(y) = row.checked_sub(self.top()) else { return };
+        let hit = self.current_layout().and_then(|(l, active)| {
+            let x = col;
+            l.panes.iter().find(|(_, r)| x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h).map(|(id, _)| *id).filter(|id| Some(*id) != active)
+        });
+        if let Some(id) = hit {
+            self.send(&format!("select-pane -t %{id}"), Req::Ignore);
+        }
+    }
+
+    /// Text into the active pane, as tmux pastes (bracketed if the pane
+    /// asked for it; newlines as carriage returns).
+    pub fn paste(&mut self, text: &str) {
+        let text = text.replace("\r\n", "\n");
+        if text.is_empty() {
+            return;
+        }
+        let chars: Vec<char> = text.chars().collect();
+        for (i, chunk) in chars.chunks(4096).enumerate() {
+            let s: String = chunk.iter().collect();
+            let append = if i > 0 { "-a " } else { "" };
+            self.send(&format!("set-buffer {append}-b svpaste -- {}", quote_text(&s)), Req::Ignore);
+        }
+        self.send("paste-buffer -p -d -b svpaste", Req::Ignore);
+    }
+
+    /// A key typed, by its tmux name ("a", "C-a", "M-Enter", "F1").
+    pub fn key(&mut self, name: &str) {
+        if self.message.take().is_some() {
+            self.rebuild_decor();
+        }
+        if self.prompt.is_some() {
+            self.prompt_key(name);
+            return;
+        }
+        let table = std::mem::replace(&mut self.table, "root".into());
+        let binding = self.bindings.get(&(table.clone(), name.to_string())).cloned();
+        if table == "root" && binding.is_none() && (name == self.styles.prefix || name == self.styles.prefix2) {
+            self.table = "prefix".into();
+        }
+        if let Some(cmd) = binding {
+            let (word, rest) = cmd.split_once(' ').unwrap_or((cmd.as_str(), ""));
+            let leave_table = |c: &mut Client| {
+                if table != "root" {
+                    c.send("switch-client -T root", Req::Ignore);
+                }
+            };
+            match word {
+                "command-prompt" => {
+                    leave_table(self);
+                    self.open_command_prompt(rest);
+                    return;
+                }
+                "confirm-before" => {
+                    leave_table(self);
+                    self.open_confirm(rest);
+                    return;
+                }
+                "copy-mode" | "choose-tree" | "choose-window" | "choose-session" | "choose-client" | "choose-buffer" | "display-menu" | "display-popup" | "display-panes" | "customize-mode"
+                | "clock-mode" | "find-window" => {
+                    leave_table(self);
+                    self.message = Some(format!("{word}: not shown in control mode yet"));
+                    self.rebuild_decor();
+                    return;
+                }
+                "switch-client" => {
+                    let words = tokens(rest);
+                    if let Some(i) = words.iter().position(|w| w == "-T") {
+                        if let Some(t) = words.get(i + 1) {
+                            self.table = t.clone();
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.send(&format!("send-keys -K {}", quote(name)), Req::Ignore);
+    }
+
+    fn open_command_prompt(&mut self, args: &str) {
+        let words = tokens(args);
+        let (mut label, mut input, mut template) = (None, None, None);
+        let mut i = 0;
+        while i < words.len() {
+            match words[i].as_str() {
+                "-I" => {
+                    input = words.get(i + 1).cloned();
+                    i += 1;
+                }
+                "-p" => {
+                    label = words.get(i + 1).cloned();
+                    i += 1;
+                }
+                "-t" | "-T" => i += 1,
+                w if w.starts_with('-') && w.len() > 1 && template.is_none() => {}
+                w => template = Some(w.to_string()),
+            }
+            i += 1;
+        }
+        let first = |s: String| s.split(',').next().unwrap_or("").to_string();
+        let label = label.map(first).unwrap_or_else(|| match &template {
+            Some(t) => format!("({}) ", t.split_whitespace().next().unwrap_or("")),
+            None => ":".into(),
+        });
+        let input = input.map(first).unwrap_or_default();
+        self.open_prompt(label, input, PromptKind::Command { template });
+    }
+
+    fn open_confirm(&mut self, args: &str) {
+        let words = tokens(args);
+        let (mut label, mut key, mut command) = (None, "y".to_string(), None);
+        let mut i = 0;
+        while i < words.len() {
+            match words[i].as_str() {
+                "-p" => {
+                    label = words.get(i + 1).cloned();
+                    i += 1;
+                }
+                "-c" => {
+                    key = words.get(i + 1).cloned().unwrap_or(key);
+                    i += 1;
+                }
+                "-t" => i += 1,
+                w if w.starts_with('-') && w.len() > 1 && command.is_none() => {}
+                w => command = Some(w.to_string()),
+            }
+            i += 1;
+        }
+        let Some(command) = command else { return };
+        let label = label.unwrap_or_else(|| format!("Confirm '{command}'? ({key}/n) "));
+        self.open_prompt(label, String::new(), PromptKind::Confirm { command, key });
+    }
+
+    fn open_prompt(&mut self, label: String, input: String, kind: PromptKind) {
+        // Formats in them (#W, #P) are expanded by tmux.
+        if label.contains('#') {
+            self.send(&format!("display-message -p {}", quote(&label)), Req::PromptLabel);
+        }
+        if input.contains('#') {
+            self.send(&format!("display-message -p {}", quote(&input)), Req::PromptInput);
+        }
+        self.prompt = Some(Prompt { label, input, kind });
+        self.rebuild_decor();
+    }
+
+    fn prompt_key(&mut self, name: &str) {
+        let Some(p) = self.prompt.as_mut() else { return };
+        if let PromptKind::Confirm { command, key } = &p.kind {
+            let yes = name == key;
+            let command = command.clone();
+            self.prompt = None;
+            if yes {
+                self.send(&command, Req::User);
+            }
+            self.rebuild_decor();
+            return;
+        }
+        match name {
+            "Enter" => {
+                let p = self.prompt.take().unwrap();
+                if let PromptKind::Command { template } = p.kind {
+                    let line = match template {
+                        Some(t) => t.replace("%%%", &p.input).replace("%%", &p.input).replace("%1", &p.input),
+                        None => p.input.clone(),
+                    };
+                    if !line.trim().is_empty() {
+                        self.send(&line, Req::User);
+                    }
+                }
+            }
+            "Escape" | "C-c" | "C-g" => self.prompt = None,
+            "BSpace" | "C-h" => {
+                p.input.pop();
+            }
+            "C-u" => p.input.clear(),
+            "Space" => p.input.push(' '),
+            n if n.chars().count() == 1 => p.input.push_str(n),
+            _ => {}
+        }
+        self.rebuild_decor();
+    }
+}
+
+// Bench builds: SVTMUXLOG=<file> logs what goes to and comes from tmux, in
+// ms since the first line; SVTMUXLOG_PANES="%0 %3" logs only those panes'
+// output (a flood's would slow the app down).
+#[cfg(feature = "bench")]
+fn log(dir: &[u8], data: &[u8]) {
+    use std::io::Write;
+    use std::sync::{Mutex, OnceLock};
+    static LOG: OnceLock<Option<(Mutex<std::io::BufWriter<std::fs::File>>, Instant, Option<String>)>> = OnceLock::new();
+    let Some((f, start, panes)) = LOG
+        .get_or_init(|| {
+            let f = std::fs::OpenOptions::new().create(true).append(true).open(std::env::var_os("SVTMUXLOG")?).ok()?;
+            Some((Mutex::new(std::io::BufWriter::new(f)), Instant::now(), std::env::var("SVTMUXLOG_PANES").ok()))
+        })
+        .as_ref()
+    else {
+        return;
+    };
+    if let (Some(panes), Line::Output { pane, .. }) = (panes, proto::parse(data)) {
+        if !panes.split(' ').any(|p| p == format!("%{pane}")) {
+            return;
+        }
+    }
+    let mut f = f.lock().unwrap();
+    let _ = write!(f, "{:9.3} ", start.elapsed().as_secs_f64() * 1000.0);
+    let _ = f.write_all(dir);
+    let _ = f.write_all(&data[..data.len().min(300)]);
+    let _ = f.write_all(b"
+");
+    let _ = f.flush();
+}
+
+#[cfg(not(feature = "bench"))]
+fn log(_: &[u8], _: &[u8]) {}
+
+fn resolve(c: Color, palette: &[u32; 256], default: u32) -> u32 {
+    match c {
+        Color::Default => default,
+        Color::Palette(i) => palette[i as usize],
+        Color::Rgb(v) => v,
+    }
+}
+
+// A seed's three replies are in: reset the pane's terminal to the captured
+// screen (the normal one first if an alternate one is up), cursor and modes.
+fn apply_seed(p: &mut Pane, state: &str, cell: (u32, u32)) {
+    let f: Vec<u32> = state.split(' ').map(|v| v.parse().unwrap_or(0)).collect();
+    if f.len() < 11 {
+        return;
+    }
+    let (alt, cx, cy, cursor, m1000, m1002, m1003, sgr, utf8, w, h) = (f[0] == 1, f[1], f[2], f[3] == 1, f[4] == 1, f[5] == 1, f[6] == 1, f[7] == 1, f[8] == 1, f[9] as u16, f[10] as u16);
+    if (w, h) != p.size && w > 0 && h > 0 {
+        p.size = (w, h);
+        p.term.resize(w, h, cell.0, cell.1);
+    }
+    let seed = std::mem::take(&mut p.seed);
+    let mut v: Vec<u8> = b"\x1bc".to_vec();
+    let put = |v: &mut Vec<u8>, lines: &[Vec<u8>]| {
+        for (i, l) in lines.iter().enumerate().take(h as usize) {
+            v.extend_from_slice(format!("\x1b[{};1H\x1b[0m", i + 1).as_bytes());
+            v.extend_from_slice(l);
+        }
+        v.extend_from_slice(b"\x1b[0m");
+    };
+    if alt {
+        put(&mut v, &seed.alt);
+        v.extend_from_slice(b"\x1b[?1049h");
+    }
+    put(&mut v, &seed.screen);
+    v.extend_from_slice(format!("\x1b[{};{}H", cy + 1, cx + 1).as_bytes());
+    if !cursor {
+        v.extend_from_slice(b"\x1b[?25l");
+    }
+    for (on, mode) in [(m1000, 1000), (m1002, 1002), (m1003, 1003), (sgr, 1006), (utf8, 1005)] {
+        if on {
+            v.extend_from_slice(format!("\x1b[?{mode}h").as_bytes());
+        }
+    }
+    p.term.write(&v);
+}
+
+// tmux command-line words: quotes and backslashes resolved, {...} blocks
+// as one word (their inside).
+fn tokens(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut it = s.chars().peekable();
+    loop {
+        while it.peek().is_some_and(|c| c.is_whitespace()) {
+            it.next();
+        }
+        let Some(&c) = it.peek() else { break };
+        let mut w = String::new();
+        if c == '{' {
+            it.next();
+            let mut depth = 1;
+            for c in it.by_ref() {
+                match c {
+                    '{' => depth += 1,
+                    '}' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+                w.push(c);
+            }
+            out.push(w.trim().to_string());
+            continue;
+        }
+        while let Some(&c) = it.peek() {
+            if c.is_whitespace() {
+                break;
+            }
+            it.next();
+            match c {
+                '\'' => {
+                    for c in it.by_ref() {
+                        if c == '\'' {
+                            break;
+                        }
+                        w.push(c);
+                    }
+                }
+                '"' => {
+                    while let Some(c) = it.next() {
+                        match c {
+                            '"' => break,
+                            '\\' => {
+                                if let Some(n) = it.next() {
+                                    w.push(n);
+                                }
+                            }
+                            c => w.push(c),
+                        }
+                    }
+                }
+                '\\' => {
+                    if let Some(n) = it.next() {
+                        w.push(n);
+                    }
+                }
+                c => w.push(c),
+            }
+        }
+        out.push(w);
+    }
+    out
+}
+
+// "bind-key [-r] [-N note] -T table key command..." -> (table, key, command).
+fn parse_binding(line: &str) -> Option<(String, String, String)> {
+    let line = line.trim();
+    let rest = line.strip_prefix("bind-key")?;
+    // Walk words by hand: the command keeps its own quoting.
+    let mut s = rest.trim_start();
+    let mut table = "prefix".to_string();
+    loop {
+        let (word, after) = next_word(s)?;
+        match word.as_str() {
+            "-r" | "-n" => {
+                if word == "-n" {
+                    table = "root".into();
+                }
+                s = after;
+            }
+            "-N" => {
+                let (_, after) = next_word(after)?;
+                s = after;
+            }
+            "-T" => {
+                let (t, after) = next_word(after)?;
+                table = t;
+                s = after;
+            }
+            _ => {
+                return Some((table, word, after.trim().to_string()));
+            }
+        }
+    }
+}
+
+// One word (unquoted) and the rest after it.
+fn next_word(s: &str) -> Option<(String, &str)> {
+    let s = s.trim_start();
+    if s.is_empty() {
+        return None;
+    }
+    let mut end = 0;
+    let bytes = s.as_bytes();
+    let mut quote: Option<u8> = None;
+    while end < bytes.len() {
+        let b = bytes[end];
+        match quote {
+            Some(q) if b == q => quote = None,
+            Some(b'"') if b == b'\\' => end += 1,
+            Some(_) => {}
+            None if b == b' ' || b == b'\t' => break,
+            None if b == b'\'' || b == b'"' => quote = Some(b),
+            None if b == b'\\' => end += 1,
+            None => {}
+        }
+        end += 1;
+    }
+    let end = end.min(s.len());
+    let word = tokens(&s[..end]).into_iter().next().unwrap_or_default();
+    Some((word, &s[end..]))
+}
+
+/// A key press as a tmux key name, for keys that don't type a character
+/// (or not one tmux would see as that key). `vk` is the virtual key.
+pub fn special_key(vk: u16, shift: bool, ctrl: bool, alt: bool) -> Option<String> {
+    use windows::Win32::UI::Input::KeyboardAndMouse::*;
+    let base = match VIRTUAL_KEY(vk) {
+        VK_UP => "Up",
+        VK_DOWN => "Down",
+        VK_LEFT => "Left",
+        VK_RIGHT => "Right",
+        VK_HOME => "Home",
+        VK_END => "End",
+        VK_PRIOR => "PPage",
+        VK_NEXT => "NPage",
+        VK_INSERT => "IC",
+        VK_DELETE => "DC",
+        VK_BACK => "BSpace",
+        VK_TAB if shift && !ctrl && !alt => return Some("BTab".into()),
+        VK_TAB if ctrl => "Tab",
+        VK_RETURN if ctrl || shift => "Enter",
+        v if (VK_F1.0..=VK_F12.0).contains(&v.0) => return Some(with_mods(&format!("F{}", v.0 - VK_F1.0 + 1), shift, ctrl, alt)),
+        _ => return None,
+    };
+    Some(with_mods(base, shift, ctrl, alt))
+}
+
+fn with_mods(base: &str, shift: bool, ctrl: bool, alt: bool) -> String {
+    let mut s = String::new();
+    if ctrl {
+        s.push_str("C-");
+    }
+    if alt {
+        s.push_str("M-");
+    }
+    if shift {
+        s.push_str("S-");
+    }
+    s.push_str(base);
+    s
+}
+
+/// A typed character (WM_CHAR) as a tmux key name; `alt` adds Meta.
+pub fn char_key(c: char, alt: bool) -> String {
+    let base = match c {
+        '\r' | '\n' => "Enter".to_string(),
+        '\t' => "Tab".to_string(),
+        '\x1b' => "Escape".to_string(),
+        ' ' => "Space".to_string(),
+        '\x7f' => "BSpace".to_string(),
+        '\0' => "C-Space".to_string(),
+        c if (c as u32) < 0x1b => format!("C-{}", (b'a' + c as u8 - 1) as char),
+        '\x1c' => "C-\\".to_string(),
+        '\x1d' => "C-]".to_string(),
+        '\x1e' => "C-^".to_string(),
+        '\x1f' => "C-_".to_string(),
+        c => c.to_string(),
+    };
+    if alt { format!("M-{base}") } else { base }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bindings() {
+        assert_eq!(parse_binding("bind-key    -T root         M-.                    command-prompt"), Some(("root".into(), "M-.".into(), "command-prompt".into())));
+        assert_eq!(
+            parse_binding("bind-key    -T prefix       ,                      command-prompt -I \"#W\" { rename-window -- \"%%\" }"),
+            Some(("prefix".into(), ",".into(), "command-prompt -I \"#W\" { rename-window -- \"%%\" }".into()))
+        );
+        assert_eq!(parse_binding("bind-key    -T prefix       \\;                     last-pane"), Some(("prefix".into(), ";".into(), "last-pane".into())));
+        assert_eq!(parse_binding("bind-key    -T prefix       '\"'                    split-window"), Some(("prefix".into(), "\"".into(), "split-window".into())));
+        assert_eq!(parse_binding("bind-key -r -T prefix       Up                     select-pane -U"), Some(("prefix".into(), "Up".into(), "select-pane -U".into())));
+    }
+
+    #[test]
+    fn words() {
+        assert_eq!(tokens("-I \"#W\" { rename-window -- \"%%\" }"), vec!["-I", "#W", "rename-window -- \"%%\""]);
+        assert_eq!(tokens("-p \"kill-pane #P? (y/n)\" kill-pane"), vec!["-p", "kill-pane #P? (y/n)", "kill-pane"]);
+    }
+
+    #[test]
+    fn keys() {
+        assert_eq!(char_key('\x08', false), "C-h");
+        assert_eq!(char_key('\r', true), "M-Enter");
+        assert_eq!(char_key('.', true), "M-.");
+        assert_eq!(char_key('å', false), "å");
+        assert_eq!(with_mods("Enter", false, true, false), "C-Enter");
+    }
+}

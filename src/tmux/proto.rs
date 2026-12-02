@@ -1,0 +1,235 @@
+// tmux control mode's wire format (tmux -C): lines from the server, either
+// a reply block (%begin .. %end/%error, one per command sent, in order) or a
+// notification (%output, %layout-change, ...). Commands go the other way as
+// lines of tmux command syntax.
+
+/// One line from the server, as far as framing is concerned.
+#[derive(Debug, PartialEq)]
+pub enum Line<'a> {
+    /// %begin <time> <number> <flags>: flags 1 = a command this client sent.
+    Begin { number: u64, ours: bool },
+    /// %end / %error with the same number as its %begin.
+    End { number: u64, error: bool },
+    /// %output %<pane> <data> (or %extended-output %<pane> <age> ... : <data>).
+    Output { pane: u32, data: Vec<u8> },
+    /// Any other notification: its name (without %) and the rest of the line.
+    Notice { name: &'a str, args: &'a str },
+    /// Not a % line: the body of a reply block.
+    Text(&'a [u8]),
+}
+
+pub fn parse(line: &[u8]) -> Line<'_> {
+    if line.first() != Some(&b'%') {
+        return Line::Text(line);
+    }
+    let Ok(text) = std::str::from_utf8(line) else {
+        // Notifications are ASCII up to their data; %output's data is
+        // escaped. A body line can be anything.
+        return Line::Text(line);
+    };
+    let (name, args) = text[1..].split_once(' ').unwrap_or((&text[1..], ""));
+    let block = |args: &str| -> Option<(u64, u64)> {
+        let mut it = args.split(' ');
+        let _time = it.next()?;
+        let number = it.next()?.parse().ok()?;
+        let flags = it.next().and_then(|f| f.parse().ok()).unwrap_or(0);
+        Some((number, flags))
+    };
+    match name {
+        "begin" => match block(args) {
+            Some((number, flags)) => Line::Begin { number, ours: flags & 1 != 0 },
+            None => Line::Text(line),
+        },
+        "end" | "error" => match block(args) {
+            Some((number, _)) => Line::End { number, error: name == "error" },
+            None => Line::Text(line),
+        },
+        "output" => match args.split_once(' ') {
+            Some((p, data)) => match pane_id(p) {
+                Some(pane) => Line::Output { pane, data: unescape(data.as_bytes()) },
+                None => Line::Text(line),
+            },
+            // Output of nothing.
+            None => match pane_id(args) {
+                Some(pane) => Line::Output { pane, data: Vec::new() },
+                None => Line::Text(line),
+            },
+        },
+        "extended-output" => {
+            let pane = args.split(' ').next().and_then(pane_id);
+            match (pane, args.split_once(" : ")) {
+                (Some(pane), Some((_, data))) => Line::Output { pane, data: unescape(data.as_bytes()) },
+                (Some(pane), None) => Line::Output { pane, data: Vec::new() },
+                _ => Line::Text(line),
+            }
+        }
+        _ => Line::Notice { name, args },
+    }
+}
+
+/// "%12" -> 12 (also "@3" and "$0" for windows and sessions).
+pub fn pane_id(s: &str) -> Option<u32> {
+    id(s, '%')
+}
+
+pub fn window_id(s: &str) -> Option<u32> {
+    id(s, '@')
+}
+
+fn id(s: &str, sigil: char) -> Option<u32> {
+    s.strip_prefix(sigil)?.parse().ok()
+}
+
+/// %output data: characters below space and backslash come as \ooo.
+pub fn unescape(s: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(s.len());
+    let mut i = 0;
+    while i < s.len() {
+        if s[i] == b'\\' && i + 4 <= s.len() && s[i + 1..i + 4].iter().all(|c| (b'0'..=b'7').contains(c)) {
+            out.push((s[i + 1] - b'0') << 6 | (s[i + 2] - b'0') << 3 | (s[i + 3] - b'0'));
+            i += 4;
+        } else {
+            out.push(s[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+/// A word for a tmux command line, taken literally.
+pub fn quote(s: &str) -> String {
+    if !s.contains('\'') {
+        return format!("'{s}'");
+    }
+    // Double quotes: backslash escapes; $ would expand a variable.
+    let mut q = String::with_capacity(s.len() + 2);
+    q.push('"');
+    for c in s.chars() {
+        match c {
+            '"' | '\\' | '$' => {
+                q.push('\\');
+                q.push(c);
+            }
+            '\n' => q.push_str("\\n"),
+            '\r' => q.push_str("\\r"),
+            c if (c as u32) < 0x20 || c as u32 == 0x7f => q.push_str(&format!("\\{:03o}", c as u32)),
+            c => q.push(c),
+        }
+    }
+    q.push('"');
+    q
+}
+
+/// Any text (newlines, control characters, quotes) as one double-quoted
+/// tmux word.
+pub fn quote_text(s: &str) -> String {
+    let mut q = String::with_capacity(s.len() + 2);
+    q.push('"');
+    for c in s.chars() {
+        match c {
+            '"' | '\\' | '$' => {
+                q.push('\\');
+                q.push(c);
+            }
+            '\n' => q.push_str("\\n"),
+            '\r' => q.push_str("\\r"),
+            '\t' => q.push_str("\\t"),
+            c if (c as u32) < 0x20 || c as u32 == 0x7f => q.push_str(&format!("\\{:03o}", c as u32)),
+            c => q.push(c),
+        }
+    }
+    q.push('"');
+    q
+}
+
+/// Splits a byte stream into lines, keeping a partial last line for later.
+#[derive(Default)]
+pub struct Lines {
+    partial: Vec<u8>,
+}
+
+impl Lines {
+    /// Calls `f` with each complete line of `data` (without its newline).
+    pub fn feed(&mut self, data: &[u8], mut f: impl FnMut(&[u8])) {
+        let mut rest = data;
+        if !self.partial.is_empty() {
+            match rest.iter().position(|&b| b == b'\n') {
+                Some(n) => {
+                    self.partial.extend_from_slice(&rest[..n]);
+                    let line = std::mem::take(&mut self.partial);
+                    f(strip_cr(&line));
+                    rest = &rest[n + 1..];
+                }
+                None => {
+                    self.partial.extend_from_slice(rest);
+                    return;
+                }
+            }
+        }
+        while let Some(n) = rest.iter().position(|&b| b == b'\n') {
+            f(strip_cr(&rest[..n]));
+            rest = &rest[n + 1..];
+        }
+        self.partial.extend_from_slice(rest);
+    }
+
+    pub fn clear(&mut self) {
+        self.partial.clear();
+    }
+}
+
+fn strip_cr(l: &[u8]) -> &[u8] {
+    l.strip_suffix(b"\r").unwrap_or(l)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn framing() {
+        assert_eq!(parse(b"%begin 1796224804 375 1"), Line::Begin { number: 375, ours: true });
+        assert_eq!(parse(b"%begin 1796224803 373 0"), Line::Begin { number: 373, ours: false });
+        assert_eq!(parse(b"%end 1796224804 375 1"), Line::End { number: 375, error: false });
+        assert_eq!(parse(b"%error 1796224804 383 1"), Line::End { number: 383, error: true });
+        assert_eq!(parse(b"%session-changed $0 cc"), Line::Notice { name: "session-changed", args: "$0 cc" });
+        assert_eq!(parse(b"%exit"), Line::Notice { name: "exit", args: "" });
+        assert_eq!(parse(b"plain text"), Line::Text(b"plain text"));
+    }
+
+    #[test]
+    fn output() {
+        assert_eq!(
+            parse(br"%output %2 ;#$'~{\134a-^^A\015\012$ "),
+            Line::Output { pane: 2, data: b";#$'~{\\a-^^A\r\n$ ".to_vec() }
+        );
+        assert_eq!(parse(b"%extended-output %7 12 : hi\\033[0m"), Line::Output { pane: 7, data: b"hi\x1b[0m".to_vec() });
+        // UTF-8 passes through.
+        assert_eq!(parse("%output %0 å✓".as_bytes()), Line::Output { pane: 0, data: "å✓".as_bytes().to_vec() });
+    }
+
+    #[test]
+    fn unescape_edges() {
+        assert_eq!(unescape(br"\\"), br"\\".to_vec()); // not an escape
+        assert_eq!(unescape(br"\01"), br"\01".to_vec()); // too short
+        assert_eq!(unescape(br"x\033"), b"x\x1b".to_vec());
+    }
+
+    #[test]
+    fn quoting() {
+        assert_eq!(quote(";"), "';'");
+        assert_eq!(quote("'"), "\"'\"");
+        assert_eq!(quote("M-'"), "\"M-'\"");
+        assert_eq!(quote_text("a\"b$c\\d\ne\x01"), "\"a\\\"b\\$c\\\\d\\ne\\001\"");
+    }
+
+    #[test]
+    fn lines() {
+        let mut l = Lines::default();
+        let mut got = Vec::new();
+        l.feed(b"%beg", |x| got.push(x.to_vec()));
+        l.feed(b"in 1 2 1\nbody\r\n%end", |x| got.push(x.to_vec()));
+        l.feed(b" 1 2 1\n", |x| got.push(x.to_vec()));
+        assert_eq!(got, vec![b"%begin 1 2 1".to_vec(), b"body".to_vec(), b"%end 1 2 1".to_vec()]);
+    }
+}

@@ -406,21 +406,7 @@ impl Renderer {
     /// already on screen at the same place is left alone; a scrolled block
     /// is moved on the window; only the rest are drawn.
     pub fn draw(&mut self, term: &Terminal, rs: &mut RenderState, fonts: &mut Fonts, full: bool) {
-        if self.w <= 0 || self.h <= 0 {
-            return;
-        }
-        #[cfg(feature = "bench")]
-        if self.lose_at.is_some_and(|t| std::time::Instant::now() >= t) {
-            self.lose_at = None;
-            if let Some(g) = self.gpu.as_mut() {
-                g.lose();
-            }
-        }
-        if self.gpu.as_mut().is_some_and(|g| g.lost()) {
-            self.recover();
-        }
-        // A new GPU renderer is being made for a window GDI can't draw.
-        if self.gpu.is_none() && self.swapped {
+        if !self.prepare() {
             return;
         }
         unsafe {
@@ -457,23 +443,9 @@ impl Renderer {
             }
 
             let (cw, ch) = (fonts.cell_w, fonts.cell_h);
-            let blend_params = fonts.blend;
             let def_fg = rgb(colors.foreground);
             let def_bg = rgb(colors.background);
-            let resolve = |c: &GhosttyStyleColor, fallback: Rgb, bright: bool| -> Rgb {
-                match c.tag as GhosttyStyleColorTag {
-                    GhosttyStyleColorTag_GHOSTTY_STYLE_COLOR_PALETTE => {
-                        let mut i = c.value.palette as usize;
-                        if bright && i < 8 {
-                            i += 8; // xterm.js drawBoldTextInBrightColors
-                        }
-                        rgb(colors.palette[i])
-                    }
-                    GhosttyStyleColorTag_GHOSTTY_STYLE_COLOR_RGB => rgb(c.value.rgb),
-                    _ => fallback,
-                }
-            };
-
+            let ctx = CellCtx { palette: &colors.palette, def_fg, def_bg, cw, focused: self.focused, cur, hover: self.hover };
             ghostty_render_state_get(rs.raw, GhosttyRenderStateData_GHOSTTY_RENDER_STATE_DATA_ROW_ITERATOR, &mut rs.rows as *mut _ as *mut c_void);
             add!(self.update, t_update);
 
@@ -509,86 +481,7 @@ impl Renderer {
                     == GhosttyResult_GHOSTTY_SUCCESS)
                     .then_some((row_sel.start_x, row_sel.end_x));
                 ghostty_render_state_row_get(rs.rows, GhosttyRenderStateRowData_GHOSTTY_RENDER_STATE_ROW_DATA_CELLS, &mut rs.cells as *mut _ as *mut c_void);
-                let mut x: u16 = 0;
-                let mut shade = false;
-                while ghostty_render_state_row_cells_next(rs.cells) {
-                    let px = x as i32 * cw;
-                    let mut raw: GhosttyCell = 0;
-                    ghostty_render_state_row_cells_get(rs.cells, GhosttyRenderStateRowCellsData_GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_RAW, &mut raw as *mut _ as *mut c_void);
-                    let mut wide: GhosttyCellWide = 0;
-                    ghostty_cell_get(raw, GhosttyCellData_GHOSTTY_CELL_DATA_WIDE, &mut wide as *mut _ as *mut c_void);
-                    if wide == GhosttyCellWide_GHOSTTY_CELL_WIDE_SPACER_TAIL || wide == GhosttyCellWide_GHOSTTY_CELL_WIDE_SPACER_HEAD {
-                        x += 1;
-                        continue; // drawn by the wide cell before it
-                    }
-                    let span = if wide == GhosttyCellWide_GHOSTTY_CELL_WIDE_WIDE { 2 } else { 1 };
-                    let mut style: GhosttyStyle = std::mem::zeroed();
-                    ghostty_render_state_row_cells_get(rs.cells, GhosttyRenderStateRowCellsData_GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_STYLE, &mut style as *mut _ as *mut c_void);
-                    let flags = style.flags as u32;
-                    let bold = flags & 1 != 0;
-                    let mut fg = resolve(&style.fg_color, def_fg, bold);
-                    // Not style.bg_color: a cell erased with a background set
-                    // (tmux pane fills, vim's background) has no text and keeps
-                    // that color in the cell itself. BG_COLOR resolves both.
-                    let mut bg_rgb: GhosttyColorRgb = std::mem::zeroed();
-                    let mut bg = if ghostty_render_state_row_cells_get(rs.cells, GhosttyRenderStateRowCellsData_GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_BG_COLOR, &mut bg_rgb as *mut _ as *mut c_void)
-                        == GhosttyResult_GHOSTTY_SUCCESS
-                    {
-                        rgb(bg_rgb)
-                    } else {
-                        def_bg
-                    };
-                    if flags & (1 << 4) != 0 {
-                        std::mem::swap(&mut fg, &mut bg); // inverse
-                    }
-                    let is_cursor = cur == Some((x, y));
-                    if is_cursor && self.focused {
-                        (fg, bg) = (def_bg, def_fg);
-                    }
-                    if flags & (1 << 2) != 0 {
-                        fg = Rgb(((fg.0 & 0xfefefe) >> 1) + ((bg.0 & 0xfefefe) >> 1)); // faint
-                    }
-                    if selected.is_some_and(|(a, b)| x >= a && x <= b) {
-                        bg = selection_bg(bg); // xterm.js: white at 30% over the background
-                    }
-                    // Backgrounds as runs of one color, each starting where
-                    // the last ended (skipped cells can't leave a gap), filled
-                    // a pixel line at a time: long memsets instead of a
-                    // 13-pixel write per cell and line.
-                    match rd.runs.last_mut() {
-                        Some(run) if run.2 == bg.0 => run.1 = px + cw * span,
-                        last => {
-                            let start = last.map_or(0, |r| r.1);
-                            rd.runs.push((start, px + cw * span, bg.0));
-                        }
-                    }
-
-                    let mut len: u32 = 0;
-                    ghostty_render_state_row_cells_get(rs.cells, GhosttyRenderStateRowCellsData_GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_LEN, &mut len as *mut _ as *mut c_void);
-                    let mut cp = None;
-                    let mut cluster = None;
-                    let mut emoji = false;
-                    if len > 0 && flags & (1 << 5) == 0 {
-                        let mut cps = [0u32; 16];
-                        let mut buf = GhosttyCodepointBuffer { ptr: cps.as_mut_ptr(), cap: cps.len(), len: 0 };
-                        ghostty_render_state_row_cells_get(rs.cells, GhosttyRenderStateRowCellsData_GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_BUF, &mut buf as *mut _ as *mut c_void);
-                        let n = (buf.len as usize).min(cps.len());
-                        emoji = crate::font::emoji_presentation(cps[0]) || cps[1..n].contains(&0xFE0F);
-                        cp = Some(cps[0]);
-                        if cps[1..n].iter().any(|&c| c != 0xFE0E && c != 0xFE0F) {
-                            cluster = Some(Box::<[u32]>::from(&cps[..n]));
-                        }
-                        shade |= crate::boxdraw::is_shade(cps[0]);
-                    }
-                    let hovered = self.hover.is_some_and(|(r, a, b)| r == y && x >= a && x <= b);
-                    let underline = (style.flags >> 8) & 7 != 0 || hovered;
-                    let strike = flags & (1 << 6) != 0;
-                    let hollow_cursor = is_cursor && !self.focused;
-                    if cp.is_some() || underline || strike || hollow_cursor {
-                        rd.cells.push(CellDraw { glyph: std::ptr::null(), cluster, px, span, fg, cp, bold, emoji, underline, strike, hollow_cursor });
-                    }
-                    x += span as u16;
-                }
+                let shade = read_cells(rs.cells, rd, &ctx, 0, y, selected, u16::MAX);
                 // The right-hand margin past the last column.
                 let end = rd.runs.last().map_or(0, |r| r.1);
                 if end < self.w {
@@ -604,189 +497,539 @@ impl Renderer {
             self.on_screen.truncate(rows);
             add!(self.cells, t_cells);
 
-            if self.gpu.is_some() {
-                self.draw_gpu(&mut frame[..rows], fonts, cw, ch, def_fg, def_bg, full);
-                crate::presentlog::frame();
-                ghostty_render_state_clean(rs.raw);
-                self.prev_cursor = cur;
-                self.prev_hover = self.hover;
-                self.frame = frame;
-                return;
-            }
-
-            // 2. Rows whose pixels are on screen at another row. The longest
-            // block moved by one distance (a scroll) is moved by scrolling
-            // the window's surface (~0.2 ms against ~3-4 ms to copy a 4K
-            // frame). It goes first, so it can't move rows drawn below. The
-            // rows it uncovers keep their pixels, which are right for any
-            // that didn't change. Other moved rows are just drawn again.
-            mark!(t_moves);
-            if !full && frame[..rows].iter().any(|r| r.action == Action::Render) {
-                self.at.clear();
-                for (sy, fp) in self.on_screen.iter().enumerate() {
-                    if let Some(fp) = fp {
-                        self.at.entry(*fp).or_insert(sy as u16);
-                    }
-                }
-                // The distance most rows moved by: repeated lines (blank,
-                // or the same text) are on screen at several rows, and the
-                // one at this distance keeps the scrolled block whole.
-                let mut votes: HashMap<i32, u32> = HashMap::new();
-                for (yi, rd) in frame[..rows].iter().enumerate() {
-                    if rd.action == Action::Render {
-                        if let Some(&src) = self.at.get(&rd.fp) {
-                            *votes.entry(src as i32 - yi as i32).or_default() += 1;
-                        }
-                    }
-                }
-                let delta = votes.into_iter().filter(|v| v.0 != 0).max_by_key(|v| v.1).map(|v| v.0);
-                for (yi, rd) in frame[..rows].iter_mut().enumerate() {
-                    if rd.action != Action::Render {
-                        continue;
-                    }
-                    let along = delta.map(|d| yi as i32 + d).filter(|&s| s >= 0 && (s as usize) < rows && self.on_screen[s as usize] == Some(rd.fp));
-                    if let Some(src) = along {
-                        rd.action = Action::Move(src as u16);
-                    } else if let Some(&src) = self.at.get(&rd.fp) {
-                        if src as usize != yi {
-                            rd.action = Action::Move(src);
-                        }
-                    }
-                }
-                let block = scroll_block(&frame[..rows]);
-                for (yi, rd) in frame[..rows].iter_mut().enumerate() {
-                    if let Action::Move(_) = rd.action {
-                        let scrolled = block.is_some_and(|(s, e, _)| (yi as i32) >= s && (yi as i32) < e);
-                        rd.action = if scrolled { Action::Scrolled } else { Action::Render };
-                    }
-                }
-                if let Some((start, end, delta)) = block {
-                    // Window rows [start + delta, end + delta) move to [start, end).
-                    let (top, bottom) = (start.min(start + delta), end.max(end + delta));
-                    self.target.scroll(self.w, top * ch, bottom * ch, -delta * ch);
-                    // The scroll moved what was on screen: rows uncovered by
-                    // it still show their old pixels, the moved rows theirs.
-                    let before = self.on_screen.clone();
-                    for yi in start..end {
-                        self.on_screen[yi as usize] = before[(yi + delta) as usize];
-                    }
-                }
-                #[cfg(feature = "bench")]
-                {
-                    self.stats.moved += frame[..rows].iter().filter(|r| r.action == Action::Scrolled).count() as u32;
-                }
-            }
-            add!(self.moves, t_moves);
-
-            // 3. Draw the rest into one buffer, on the pool when there are
-            // enough rows, then copy it to the window from this thread in one
-            // batch: each run of adjacent rows in one copy. Copying rows as
-            // each thread finished them let the compositor show a frame
-            // half-drawn, in several bands (measured: 55 of 60 full-screen
-            // background switches seen torn). Backgrounds first, then the
-            // text over them (a glyph wider than its cell, ➜ from a fallback
-            // font, overflows into the next one, as in xterm.js, instead of
-            // being cut off). Glyphs and blend tables are looked up (and
-            // made) here.
-            mark!(t_text);
-            let mut todo: Vec<usize> = Vec::new();
-            for (yi, rd) in frame[..rows].iter_mut().enumerate() {
-                if rd.action != Action::Render {
-                    continue;
-                }
-                todo.push(yi);
-                let py = yi as i32 * ch;
-                for d in rd.cells.iter_mut() {
-                    let variant = (d.px & 1 | (py & 1) << 1) as u8;
-                    let g = match &d.cluster {
-                        Some(c) => fonts.cluster(c, d.bold, d.emoji, d.span as u8),
-                        None => d.cp.and_then(|cp| fonts.glyph(cp, d.bold, d.emoji, d.span as u8, variant)),
-                    };
-                    d.glyph = g.map_or(std::ptr::null(), |g| g as *const Glyph);
-                    if let Some(g) = d.glyph.as_ref() {
-                        for l in g.layers.iter().filter(|l| !l.linear) {
-                            let color = l.color.unwrap_or(d.fg.0);
-                            self.luts.entry(color).or_insert_with(|| Box::new(Lut::new(color, &blend_params)));
-                        }
-                    }
-                }
-            }
-            #[cfg(feature = "bench")]
-            {
-                self.stats.rows += todo.len() as u32;
-            }
-            // Below the last row (after a resize), as one more "row".
-            let rows_bottom = rows as i32 * ch;
-            let margin = full && rows_bottom < self.h;
-            let jobs = todo.len() + margin as usize;
-            // Pixel lines [top, bottom) drawn this frame, top to bottom.
-            let mut spans: Vec<(i32, i32)> = todo.iter().map(|&yi| (yi as i32 * ch, (yi as i32 + 1) * ch)).collect();
-            if margin {
-                spans.push((rows_bottom, self.h));
-            }
-            if jobs > 0 {
-                // Runs of adjacent lines, each copied to the window in one
-                // go, packed one after another in the buffer: a frame that
-                // draws the top line and a few at the bottom needs only those.
-                let mut runs: Vec<(i32, i32, i32)> = Vec::new(); // top, bottom, first buffer line
-                let mut used = 0;
-                for &(top, bottom) in &spans {
-                    match runs.last_mut() {
-                        Some(r) if r.1 == top => r.1 = bottom,
-                        _ => runs.push((top, bottom, used)),
-                    }
-                    used += bottom - top;
-                }
-                let w = self.w;
-                let n = (used * w) as usize;
-                if self.band.len() < n {
-                    self.band.resize(n, 0);
-                }
-                let base = self.band.as_mut_ptr() as usize;
-                let runs_ref = &runs;
-                // The buffer lines for window lines [top, bottom) (within one run).
-                let canvas = move |top: i32, bottom: i32| {
-                    let r = runs_ref.iter().find(|r| r.0 <= top && top < r.1).expect("drawn lines are in a run");
-                    Canvas { bits: (base as *mut u32).wrapping_add(((r.2 + top - r.0) * w) as usize), w, top, h: bottom - top }
-                };
-                let ctx = RowCtx { cw, ch, def_fg, luts: &self.luts, linear: &self.linear_lut };
-                let (todo_ref, frame_ref, spans_ref) = (&todo, &frame, &spans);
-                // Each job writes only its own lines of the buffer.
-                let draw_jobs = |range: std::ops::Range<usize>| {
-                    for j in range {
-                        let (top, bottom) = spans_ref[j];
-                        match todo_ref.get(j) {
-                            Some(&yi) => draw_row(&ctx, canvas(top, bottom), &frame_ref[yi]),
-                            None => canvas(top, bottom).fill(0, top, w, bottom - top, def_bg),
-                        }
-                    }
-                };
-                if jobs >= PARALLEL_ROWS {
-                    let tasks = (self.pool.size() * 2).min(jobs);
-                    let per = jobs.div_ceil(tasks);
-                    self.pool.run(tasks, &|t| draw_jobs(t * per..((t + 1) * per).min(jobs)));
-                } else {
-                    draw_jobs(0..jobs);
-                }
-                let lines: Vec<Lines> = runs.iter().map(|&(top, bottom, _)| Lines { top, h: bottom - top, bits: canvas(top, bottom).bits }).collect();
-                self.target.copy(w, &lines);
-            }
-            self.target.finish();
-            #[cfg(feature = "bench")]
-            crate::presentlog::frame();
-            for &yi in &todo {
-                self.on_screen[yi] = Some(frame[yi].fp);
-            }
+            self.finish(frame, rows, fonts, full, def_fg, def_bg);
             ghostty_render_state_clean(rs.raw);
             self.prev_cursor = cur;
             self.prev_hover = self.hover;
-            self.frame = frame;
-            add!(self.text, t_text);
+        }
+    }
+
+    /// Draw a scene of several terminals and decoration (tmux control mode:
+    /// panes, borders, the status line), like draw(). A window row is read
+    /// again when any pane row in it changed, its decoration changed or the
+    /// cursor came or went; then it's fingerprinted as a whole.
+    pub fn draw_scene(&mut self, scene: &mut Scene, fonts: &mut Fonts, full: bool) {
+        if !self.prepare() {
+            return;
+        }
+        let (cols, rows) = (scene.cols as usize, scene.rows as usize);
+        let (cw, ch) = (fonts.cell_w, fonts.cell_h);
+        let fill = Rgb(scene.fill);
+        unsafe {
+            mark!(t_update);
+            let mut full = full;
+            if let Some(g) = self.gpu.as_mut() {
+                full |= g.set_size(cols as u32, rows as u32);
+                if g.nearly_full() {
+                    g.fonts_changed();
+                    full = true;
+                    crate::presentlog::mark("atlas-reset");
+                }
+            }
+            // Snapshot each pane (not one whose program holds its screen).
+            let mut infos: Vec<(GhosttyRenderStateDirty, GhosttyRenderStateColors)> = Vec::with_capacity(scene.panes.len());
+            let mut cur = scene.cursor;
+            for p in scene.panes.iter_mut() {
+                if !p.frozen && ghostty_render_state_update(p.rs.raw, p.term.raw()) != GhosttyResult_GHOSTTY_SUCCESS {
+                    infos.push((GhosttyRenderStateDirty_GHOSTTY_RENDER_STATE_DIRTY_FALSE, std::mem::zeroed()));
+                    continue;
+                }
+                let mut dirty: GhosttyRenderStateDirty = 0;
+                p.rs.get(GhosttyRenderStateData_GHOSTTY_RENDER_STATE_DATA_DIRTY, &mut dirty);
+                let mut colors: GhosttyRenderStateColors = std::mem::zeroed();
+                colors.size = std::mem::size_of::<GhosttyRenderStateColors>();
+                p.rs.get(GhosttyRenderStateData_GHOSTTY_RENDER_STATE_DATA_COLORS, &mut colors);
+                if p.cursor && cur.is_none() {
+                    let mut cursor: GhosttyRenderStateCursor = std::mem::zeroed();
+                    cursor.size = std::mem::size_of::<GhosttyRenderStateCursor>();
+                    p.rs.get(GhosttyRenderStateData_GHOSTTY_RENDER_STATE_DATA_CURSOR, &mut cursor);
+                    if cursor.visible && cursor.viewport_has_value && cursor.viewport_x < p.w && cursor.viewport_y < p.h {
+                        cur = Some((p.x + cursor.viewport_x, p.y + cursor.viewport_y));
+                    }
+                }
+                infos.push((if p.frozen { GhosttyRenderStateDirty_GHOSTTY_RENDER_STATE_DIRTY_FALSE } else { dirty }, colors));
+            }
+            // The window rows to read again.
+            let mut need = vec![full; rows];
+            for (y, d) in scene.decor_dirty.iter().enumerate().take(rows) {
+                need[y] |= *d;
+            }
+            for (p, (dirty, _)) in scene.panes.iter_mut().zip(&infos) {
+                let (top, bottom) = (p.y as usize, (p.y as usize + p.h as usize).min(rows));
+                if *dirty == GhosttyRenderStateDirty_GHOSTTY_RENDER_STATE_DIRTY_FULL {
+                    need[top..bottom.max(top)].iter_mut().for_each(|n| *n = true);
+                } else if *dirty != GhosttyRenderStateDirty_GHOSTTY_RENDER_STATE_DIRTY_FALSE {
+                    ghostty_render_state_get(p.rs.raw, GhosttyRenderStateData_GHOSTTY_RENDER_STATE_DATA_ROW_ITERATOR, &mut p.rs.rows as *mut _ as *mut c_void);
+                    let mut y = top;
+                    while y < bottom && ghostty_render_state_row_iterator_next(p.rs.rows) {
+                        let mut row_dirty = false;
+                        ghostty_render_state_row_get(p.rs.rows, GhosttyRenderStateRowData_GHOSTTY_RENDER_STATE_ROW_DATA_DIRTY, &mut row_dirty as *mut bool as *mut c_void);
+                        need[y] |= row_dirty;
+                        y += 1;
+                    }
+                }
+            }
+            for c in [cur, self.prev_cursor].into_iter().flatten() {
+                if (c.1 as usize) < rows && cur != self.prev_cursor {
+                    need[c.1 as usize] = true;
+                }
+            }
+            if self.on_screen.len() != rows {
+                need.iter_mut().for_each(|n| *n = true);
+            }
+            if !need.iter().any(|&n| n) {
+                return;
+            }
+            if full {
+                self.on_screen.clear();
+            }
+            add!(self.update, t_update);
+
+            // 1. Read the rows: a fill, then each pane's part (in a fixed
+            // order, so the same pixels give the same fingerprint), then the
+            // decoration.
+            mark!(t_cells);
+            let mut frame = std::mem::take(&mut self.frame);
+            frame.resize_with(frame.len().max(rows), RowData::default);
+            self.on_screen.resize(rows, None);
+            for (yi, rd) in frame[..rows].iter_mut().enumerate() {
+                rd.action = Action::Keep;
+                if need[yi] {
+                    rd.cells.clear();
+                    rd.runs.clear();
+                    rd.runs.push((0, self.w, fill.0));
+                }
+            }
+            let mut shade = vec![false; rows];
+            for (p, (_, colors)) in scene.panes.iter_mut().zip(&infos) {
+                let def_fg = p.fg.map_or_else(|| rgb(colors.foreground), Rgb);
+                let def_bg = p.bg.map_or_else(|| rgb(colors.background), Rgb);
+                let ctx = CellCtx { palette: &colors.palette, def_fg, def_bg, cw, focused: self.focused, cur, hover: None };
+                let (top, bottom) = (p.y as usize, (p.y as usize + p.h as usize).min(rows));
+                let (x0, x1) = (p.x as i32 * cw, (p.x as i32 + p.w as i32) * cw);
+                for y in top..bottom.max(top) {
+                    if need[y] {
+                        frame[y].runs.push((x0, x1, def_bg.0));
+                    }
+                }
+                ghostty_render_state_get(p.rs.raw, GhosttyRenderStateData_GHOSTTY_RENDER_STATE_DATA_ROW_ITERATOR, &mut p.rs.rows as *mut _ as *mut c_void);
+                let mut y = top;
+                while y < bottom && ghostty_render_state_row_iterator_next(p.rs.rows) {
+                    if need[y] {
+                        ghostty_render_state_row_get(p.rs.rows, GhosttyRenderStateRowData_GHOSTTY_RENDER_STATE_ROW_DATA_CELLS, &mut p.rs.cells as *mut _ as *mut c_void);
+                        shade[y] |= read_cells(p.rs.cells, &mut frame[y], &ctx, p.x, y as u16, None, p.w);
+                    }
+                    y += 1;
+                }
+            }
+            for (yi, rd) in frame[..rows].iter_mut().enumerate() {
+                if !need[yi] {
+                    continue;
+                }
+                let line = &scene.decor[yi * cols..(yi + 1) * cols];
+                for (x, d) in line.iter().enumerate() {
+                    let Some(d) = d else { continue };
+                    let span = if d.wide { 2 } else { 1 };
+                    let px = x as i32 * cw;
+                    let (mut fg, mut bg) = (Rgb(d.fg), Rgb(d.bg));
+                    let is_cursor = cur == Some((x as u16, yi as u16));
+                    if is_cursor && self.focused {
+                        (fg, bg) = (bg, fg);
+                    }
+                    match rd.runs.last_mut() {
+                        Some(run) if run.2 == bg.0 && run.1 == px => run.1 = px + cw * span,
+                        _ => rd.runs.push((px, px + cw * span, bg.0)),
+                    }
+                    let cp = (d.ch > ' ' as u32).then_some(d.ch);
+                    let hollow_cursor = is_cursor && !self.focused;
+                    if cp.is_some() || d.underline || hollow_cursor {
+                        shade[yi] |= cp.is_some_and(crate::boxdraw::is_shade);
+                        let emoji = cp.is_some_and(crate::font::emoji_presentation);
+                        rd.cells.push(CellDraw { glyph: std::ptr::null(), cluster: None, px, span, fg, cp, bold: d.bold, emoji, underline: d.underline, strike: false, hollow_cursor });
+                    }
+                }
+                rd.fp = fingerprint(rd, shade[yi].then_some(yi as i32 * ch & 1));
+                rd.action = if self.on_screen[yi] == Some(rd.fp) { Action::Keep } else { Action::Render };
+            }
+            add!(self.cells, t_cells);
+
+            self.finish(frame, rows, fonts, full, Rgb(0xffffff), fill);
+            for p in scene.panes.iter() {
+                if !p.frozen {
+                    ghostty_render_state_clean(p.rs.raw);
+                }
+            }
+            scene.decor_dirty.iter_mut().for_each(|d| *d = false);
+            self.prev_cursor = cur;
         }
     }
 }
 
+/// A terminal shown in part of the window (a tmux pane).
+pub struct PaneView<'a> {
+    pub term: &'a Terminal,
+    pub rs: &'a mut RenderState,
+    /// Where, in window cells.
+    pub x: u16,
+    pub y: u16,
+    pub w: u16,
+    pub h: u16,
+    /// Default colors instead of the terminal's (tmux window styles).
+    pub fg: Option<u32>,
+    pub bg: Option<u32>,
+    /// Its cursor is the window's (the active pane).
+    pub cursor: bool,
+    /// Keep showing what was last drawn (its program holds the screen).
+    pub frozen: bool,
+}
+
+/// One cell of decoration: borders, titles, the status line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DecorCell {
+    /// The character (a space or 0 draws only the background).
+    pub ch: u32,
+    pub fg: u32,
+    pub bg: u32,
+    pub bold: bool,
+    pub underline: bool,
+    /// Takes this cell and the next.
+    pub wide: bool,
+}
+
+pub struct Scene<'a> {
+    pub cols: u16,
+    pub rows: u16,
+    pub panes: Vec<PaneView<'a>>,
+    /// cols x rows; None where a pane (or nothing) is.
+    pub decor: &'a [Option<DecorCell>],
+    /// Rows whose decoration changed; cleared once drawn.
+    pub decor_dirty: &'a mut [bool],
+    /// The cursor's cell when it's in the decoration (a prompt).
+    pub cursor: Option<(u16, u16)>,
+    /// Anything not covered by a pane or decoration.
+    pub fill: u32,
+}
+
+// What reading a terminal row needs to know.
+struct CellCtx<'a> {
+    palette: &'a [GhosttyColorRgb; 256],
+    def_fg: Rgb,
+    def_bg: Rgb,
+    cw: i32,
+    focused: bool,
+    // The cursor and the hovered link, in window cells.
+    cur: Option<(u16, u16)>,
+    hover: Option<(u16, u16, u16)>,
+}
+
+fn resolve(ctx: &CellCtx, c: &GhosttyStyleColor, fallback: Rgb, bright: bool) -> Rgb {
+    unsafe {
+        match c.tag as GhosttyStyleColorTag {
+            GhosttyStyleColorTag_GHOSTTY_STYLE_COLOR_PALETTE => {
+                let mut i = c.value.palette as usize;
+                if bright && i < 8 {
+                    i += 8; // xterm.js drawBoldTextInBrightColors
+                }
+                rgb(ctx.palette[i])
+            }
+            GhosttyStyleColorTag_GHOSTTY_STYLE_COLOR_RGB => rgb(c.value.rgb),
+            _ => fallback,
+        }
+    }
+}
+
+// Reads one terminal row's cells into `rd`, from window column `x0` (at
+// most `max_cols` of them), as window row `y`. Returns whether the row has
+// shade characters.
+unsafe fn read_cells(cells: GhosttyRenderStateRowCells, rd: &mut RowData, ctx: &CellCtx, x0: u16, y: u16, selected: Option<(u16, u16)>, max_cols: u16) -> bool {
+    let cw = ctx.cw;
+    let seg_px = x0 as i32 * cw;
+    let mut x: u16 = 0;
+    let mut shade = false;
+    unsafe {
+        while x < max_cols && ghostty_render_state_row_cells_next(cells) {
+            let wx = x0 + x;
+            let px = wx as i32 * cw;
+            let mut raw: GhosttyCell = 0;
+            ghostty_render_state_row_cells_get(cells, GhosttyRenderStateRowCellsData_GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_RAW, &mut raw as *mut _ as *mut c_void);
+            let mut wide: GhosttyCellWide = 0;
+            ghostty_cell_get(raw, GhosttyCellData_GHOSTTY_CELL_DATA_WIDE, &mut wide as *mut _ as *mut c_void);
+            if wide == GhosttyCellWide_GHOSTTY_CELL_WIDE_SPACER_TAIL || wide == GhosttyCellWide_GHOSTTY_CELL_WIDE_SPACER_HEAD {
+                x += 1;
+                continue; // drawn by the wide cell before it
+            }
+            let span = if wide == GhosttyCellWide_GHOSTTY_CELL_WIDE_WIDE { 2 } else { 1 };
+            let mut style: GhosttyStyle = std::mem::zeroed();
+            ghostty_render_state_row_cells_get(cells, GhosttyRenderStateRowCellsData_GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_STYLE, &mut style as *mut _ as *mut c_void);
+            let flags = style.flags as u32;
+            let bold = flags & 1 != 0;
+            let mut fg = resolve(ctx, &style.fg_color, ctx.def_fg, bold);
+            // Not style.bg_color: a cell erased with a background set
+            // (tmux pane fills, vim's background) has no text and keeps
+            // that color in the cell itself. BG_COLOR resolves both.
+            let mut bg_rgb: GhosttyColorRgb = std::mem::zeroed();
+            let mut bg = if ghostty_render_state_row_cells_get(cells, GhosttyRenderStateRowCellsData_GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_BG_COLOR, &mut bg_rgb as *mut _ as *mut c_void)
+                == GhosttyResult_GHOSTTY_SUCCESS
+            {
+                rgb(bg_rgb)
+            } else {
+                ctx.def_bg
+            };
+            if flags & (1 << 4) != 0 {
+                std::mem::swap(&mut fg, &mut bg); // inverse
+            }
+            let is_cursor = ctx.cur == Some((wx, y));
+            if is_cursor && ctx.focused {
+                (fg, bg) = (ctx.def_bg, ctx.def_fg);
+            }
+            if flags & (1 << 2) != 0 {
+                fg = Rgb(((fg.0 & 0xfefefe) >> 1) + ((bg.0 & 0xfefefe) >> 1)); // faint
+            }
+            if selected.is_some_and(|(a, b)| x >= a && x <= b) {
+                bg = selection_bg(bg); // xterm.js: white at 30% over the background
+            }
+            // Backgrounds as runs of one color, each starting where
+            // the last ended (skipped cells can't leave a gap), filled
+            // a pixel line at a time: long memsets instead of a
+            // 13-pixel write per cell and line.
+            match rd.runs.last_mut() {
+                Some(run) if run.2 == bg.0 && run.1 >= seg_px && run.1 <= px => run.1 = px + cw * span,
+                last => {
+                    let start = last.map_or(0, |r| r.1).clamp(seg_px, px);
+                    rd.runs.push((start, px + cw * span, bg.0));
+                }
+            }
+
+            let mut len: u32 = 0;
+            ghostty_render_state_row_cells_get(cells, GhosttyRenderStateRowCellsData_GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_LEN, &mut len as *mut _ as *mut c_void);
+            let mut cp = None;
+            let mut cluster = None;
+            let mut emoji = false;
+            if len > 0 && flags & (1 << 5) == 0 {
+                let mut cps = [0u32; 16];
+                let mut buf = GhosttyCodepointBuffer { ptr: cps.as_mut_ptr(), cap: cps.len(), len: 0 };
+                ghostty_render_state_row_cells_get(cells, GhosttyRenderStateRowCellsData_GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_BUF, &mut buf as *mut _ as *mut c_void);
+                let n = (buf.len as usize).min(cps.len());
+                emoji = crate::font::emoji_presentation(cps[0]) || cps[1..n].contains(&0xFE0F);
+                cp = Some(cps[0]);
+                if cps[1..n].iter().any(|&c| c != 0xFE0E && c != 0xFE0F) {
+                    cluster = Some(Box::<[u32]>::from(&cps[..n]));
+                }
+                shade |= crate::boxdraw::is_shade(cps[0]);
+            }
+            let hovered = ctx.hover.is_some_and(|(r, a, b)| r == y && x >= a && x <= b);
+            let underline = (style.flags >> 8) & 7 != 0 || hovered;
+            let strike = flags & (1 << 6) != 0;
+            let hollow_cursor = is_cursor && !ctx.focused;
+            if cp.is_some() || underline || strike || hollow_cursor {
+                rd.cells.push(CellDraw { glyph: std::ptr::null(), cluster, px, span, fg, cp, bold, emoji, underline, strike, hollow_cursor });
+            }
+            x += span as u16;
+        }
+    }
+    shade
+}
+
 impl Renderer {
+    // Before reading a frame: whether there's a window to draw (and a
+    // renderer that can draw it).
+    fn prepare(&mut self) -> bool {
+        if self.w <= 0 || self.h <= 0 {
+            return false;
+        }
+        #[cfg(feature = "bench")]
+        if self.lose_at.is_some_and(|t| std::time::Instant::now() >= t) {
+            self.lose_at = None;
+            if let Some(g) = self.gpu.as_mut() {
+                g.lose();
+            }
+        }
+        if self.gpu.as_mut().is_some_and(|g| g.lost()) {
+            self.recover();
+        }
+        // A new GPU renderer is being made for a window GDI can't draw.
+        !(self.gpu.is_none() && self.swapped)
+    }
+
+    // After the rows that may have changed are read (with their
+    // fingerprints and actions): move, draw and show them.
+    fn finish(&mut self, mut frame: Vec<RowData>, rows: usize, fonts: &mut Fonts, full: bool, def_fg: Rgb, def_bg: Rgb) {
+        let (cw, ch) = (fonts.cell_w, fonts.cell_h);
+        let blend_params = fonts.blend;
+        if self.gpu.is_some() {
+            self.draw_gpu(&mut frame[..rows], fonts, cw, ch, def_fg, def_bg, full);
+            crate::presentlog::frame();
+            self.frame = frame;
+            return;
+        }
+
+        // 2. Rows whose pixels are on screen at another row. The longest
+        // block moved by one distance (a scroll) is moved by scrolling
+        // the window's surface (~0.2 ms against ~3-4 ms to copy a 4K
+        // frame). It goes first, so it can't move rows drawn below. The
+        // rows it uncovers keep their pixels, which are right for any
+        // that didn't change. Other moved rows are just drawn again.
+        mark!(t_moves);
+        if !full && frame[..rows].iter().any(|r| r.action == Action::Render) {
+            self.at.clear();
+            for (sy, fp) in self.on_screen.iter().enumerate() {
+                if let Some(fp) = fp {
+                    self.at.entry(*fp).or_insert(sy as u16);
+                }
+            }
+            // The distance most rows moved by: repeated lines (blank,
+            // or the same text) are on screen at several rows, and the
+            // one at this distance keeps the scrolled block whole.
+            let mut votes: HashMap<i32, u32> = HashMap::new();
+            for (yi, rd) in frame[..rows].iter().enumerate() {
+                if rd.action == Action::Render {
+                    if let Some(&src) = self.at.get(&rd.fp) {
+                        *votes.entry(src as i32 - yi as i32).or_default() += 1;
+                    }
+                }
+            }
+            let delta = votes.into_iter().filter(|v| v.0 != 0).max_by_key(|v| v.1).map(|v| v.0);
+            for (yi, rd) in frame[..rows].iter_mut().enumerate() {
+                if rd.action != Action::Render {
+                    continue;
+                }
+                let along = delta.map(|d| yi as i32 + d).filter(|&s| s >= 0 && (s as usize) < rows && self.on_screen[s as usize] == Some(rd.fp));
+                if let Some(src) = along {
+                    rd.action = Action::Move(src as u16);
+                } else if let Some(&src) = self.at.get(&rd.fp) {
+                    if src as usize != yi {
+                        rd.action = Action::Move(src);
+                    }
+                }
+            }
+            let block = scroll_block(&frame[..rows]);
+            for (yi, rd) in frame[..rows].iter_mut().enumerate() {
+                if let Action::Move(_) = rd.action {
+                    let scrolled = block.is_some_and(|(s, e, _)| (yi as i32) >= s && (yi as i32) < e);
+                    rd.action = if scrolled { Action::Scrolled } else { Action::Render };
+                }
+            }
+            if let Some((start, end, delta)) = block {
+                // Window rows [start + delta, end + delta) move to [start, end).
+                let (top, bottom) = (start.min(start + delta), end.max(end + delta));
+                self.target.scroll(self.w, top * ch, bottom * ch, -delta * ch);
+                // The scroll moved what was on screen: rows uncovered by
+                // it still show their old pixels, the moved rows theirs.
+                let before = self.on_screen.clone();
+                for yi in start..end {
+                    self.on_screen[yi as usize] = before[(yi + delta) as usize];
+                }
+            }
+            #[cfg(feature = "bench")]
+            {
+                self.stats.moved += frame[..rows].iter().filter(|r| r.action == Action::Scrolled).count() as u32;
+            }
+        }
+        add!(self.moves, t_moves);
+
+        // 3. Draw the rest into one buffer, on the pool when there are
+        // enough rows, then copy it to the window from this thread in one
+        // batch: each run of adjacent rows in one copy. Copying rows as
+        // each thread finished them let the compositor show a frame
+        // half-drawn, in several bands (measured: 55 of 60 full-screen
+        // background switches seen torn). Backgrounds first, then the
+        // text over them (a glyph wider than its cell, ➜ from a fallback
+        // font, overflows into the next one, as in xterm.js, instead of
+        // being cut off). Glyphs and blend tables are looked up (and
+        // made) here.
+        mark!(t_text);
+        let mut todo: Vec<usize> = Vec::new();
+        for (yi, rd) in frame[..rows].iter_mut().enumerate() {
+            if rd.action != Action::Render {
+                continue;
+            }
+            todo.push(yi);
+            let py = yi as i32 * ch;
+            for d in rd.cells.iter_mut() {
+                let variant = (d.px & 1 | (py & 1) << 1) as u8;
+                let g = match &d.cluster {
+                    Some(c) => fonts.cluster(c, d.bold, d.emoji, d.span as u8),
+                    None => d.cp.and_then(|cp| fonts.glyph(cp, d.bold, d.emoji, d.span as u8, variant)),
+                };
+                d.glyph = g.map_or(std::ptr::null(), |g| g as *const Glyph);
+                if let Some(g) = unsafe { d.glyph.as_ref() } {
+                    for l in g.layers.iter().filter(|l| !l.linear) {
+                        let color = l.color.unwrap_or(d.fg.0);
+                        self.luts.entry(color).or_insert_with(|| Box::new(Lut::new(color, &blend_params)));
+                    }
+                }
+            }
+        }
+        #[cfg(feature = "bench")]
+        {
+            self.stats.rows += todo.len() as u32;
+        }
+        // Below the last row (after a resize), as one more "row".
+        let rows_bottom = rows as i32 * ch;
+        let margin = full && rows_bottom < self.h;
+        let jobs = todo.len() + margin as usize;
+        // Pixel lines [top, bottom) drawn this frame, top to bottom.
+        let mut spans: Vec<(i32, i32)> = todo.iter().map(|&yi| (yi as i32 * ch, (yi as i32 + 1) * ch)).collect();
+        if margin {
+            spans.push((rows_bottom, self.h));
+        }
+        if jobs > 0 {
+            // Runs of adjacent lines, each copied to the window in one
+            // go, packed one after another in the buffer: a frame that
+            // draws the top line and a few at the bottom needs only those.
+            let mut runs: Vec<(i32, i32, i32)> = Vec::new(); // top, bottom, first buffer line
+            let mut used = 0;
+            for &(top, bottom) in &spans {
+                match runs.last_mut() {
+                    Some(r) if r.1 == top => r.1 = bottom,
+                    _ => runs.push((top, bottom, used)),
+                }
+                used += bottom - top;
+            }
+            let w = self.w;
+            let n = (used * w) as usize;
+            if self.band.len() < n {
+                self.band.resize(n, 0);
+            }
+            let base = self.band.as_mut_ptr() as usize;
+            let runs_ref = &runs;
+            // The buffer lines for window lines [top, bottom) (within one run).
+            let canvas = move |top: i32, bottom: i32| {
+                let r = runs_ref.iter().find(|r| r.0 <= top && top < r.1).expect("drawn lines are in a run");
+                Canvas { bits: (base as *mut u32).wrapping_add(((r.2 + top - r.0) * w) as usize), w, top, h: bottom - top }
+            };
+            let ctx = RowCtx { cw, ch, def_fg, luts: &self.luts, linear: &self.linear_lut };
+            let (todo_ref, frame_ref, spans_ref) = (&todo, &frame, &spans);
+            // Each job writes only its own lines of the buffer.
+            let draw_jobs = |range: std::ops::Range<usize>| {
+                for j in range {
+                    let (top, bottom) = spans_ref[j];
+                    match todo_ref.get(j) {
+                        Some(&yi) => draw_row(&ctx, canvas(top, bottom), &frame_ref[yi]),
+                        None => canvas(top, bottom).fill(0, top, w, bottom - top, def_bg),
+                    }
+                }
+            };
+            if jobs >= PARALLEL_ROWS {
+                let tasks = (self.pool.size() * 2).min(jobs);
+                let per = jobs.div_ceil(tasks);
+                self.pool.run(tasks, &|t| draw_jobs(t * per..((t + 1) * per).min(jobs)));
+            } else {
+                draw_jobs(0..jobs);
+            }
+            let lines: Vec<Lines> = runs.iter().map(|&(top, bottom, _)| Lines { top, h: bottom - top, bits: canvas(top, bottom).bits }).collect();
+            self.target.copy(w, &lines);
+        }
+        self.target.finish();
+        #[cfg(feature = "bench")]
+        crate::presentlog::frame();
+        for &yi in &todo {
+            self.on_screen[yi] = Some(frame[yi].fp);
+        }
+        self.frame = frame;
+        add!(self.text, t_text);
+    }
+
     // The GPU path: upload the rows that changed, then draw them.
     #[allow(clippy::too_many_arguments)]
     fn draw_gpu(&mut self, frame: &mut [RowData], fonts: &mut Fonts, cw: i32, ch: i32, def_fg: Rgb, def_bg: Rgb, full: bool) {

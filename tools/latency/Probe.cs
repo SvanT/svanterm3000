@@ -5,6 +5,8 @@
 // excludes the monitor's own scan-out and response. Each capture waits for a
 // compositor frame (4.17 ms at 240 Hz), so results are frame-quantized.
 // The window must stay in front: the probe stops when it loses focus.
+// With post, it posts the characters (WM_CHAR) to the window instead: no
+// focus needed (only an unobscured window), but it skips the OS input path.
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -49,6 +51,8 @@ public static class LatencyProbe
     [StructLayout(LayoutKind.Explicit)] struct INPUT { [FieldOffset(0)] public uint type; [FieldOffset(8)] public KEYBDINPUT ki; [FieldOffset(8)] public MOUSEINPUT mi; }
 
     public static string Log = "";
+    static bool posting;
+    static IntPtr target;
     static void Say(string s) { Log += s + "\n"; }
 
     static IntPtr Find(string title)
@@ -77,6 +81,15 @@ public static class LatencyProbe
 
     static void Key(ushort vk)
     {
+        if (posting)
+        {
+            // As WM_CHAR: ',' and Backspace as DEL (what the app sends for
+            // it). Not a posted WM_KEYDOWN: the app would read the real
+            // keyboard's modifiers with it (Ctrl held elsewhere made it
+            // C-BSpace, which left the ',' and spoiled every later sample).
+            PostMessage(target, 0x102, new IntPtr(vk == 0xBC ? ',' : 0x7f), IntPtr.Zero);
+            return;
+        }
         var inputs = new INPUT[2];
         inputs[0].type = 1; inputs[0].ki.vk = vk;
         inputs[1].type = 1; inputs[1].ki.vk = vk; inputs[1].ki.flags = 2; // KEYUP
@@ -114,13 +127,14 @@ public static class LatencyProbe
 
 
     // Returns latencies in ms. title: window title substring.
-    public static double[] Run(string title, int count)
+    public static double[] Run(string title, int count, bool post = false)
     {
         SetProcessDpiAwarenessContext(new IntPtr(-4)); // per-monitor aware v2: real pixels
         Log = ""; // a previous run in the same session
         IntPtr h = Find(title);
         if (h == IntPtr.Zero) { Say("window not found: " + title); return new double[0]; }
-        if (!Focus(h)) { Say("could not focus the window; aborting before typing anything"); return new double[0]; }
+        posting = post; target = h;
+        if (!post && !Focus(h)) { Say("could not focus the window; aborting before typing anything"); return new double[0]; }
 
         RECT cr; GetClientRect(h, out cr);
         var origin = new POINT(); ClientToScreen(h, ref origin);
@@ -152,7 +166,7 @@ public static class LatencyProbe
                             grown[yy * band.Width + xx] = true;
         noise = grown;
         int noisy = 0; foreach (var b in noise) if (b) noisy++;
-        if (GetForegroundWindow() != h) { Say("focus lost; aborting"); return new double[0]; }
+        if (!post && GetForegroundWindow() != h) { Say("focus lost; aborting"); return new double[0]; }
         Key(0xBC); // ','
         Thread.Sleep(700);
         var after = Grab(band);
@@ -165,7 +179,7 @@ public static class LatencyProbe
                 if (before[i] != after[i] || before[i + 1] != after[i + 1] || before[i + 2] != after[i + 2])
                 { minX = Math.Min(minX, x); maxX = Math.Max(maxX, x); minY = Math.Min(minY, y); maxY = Math.Max(maxY, y); }
             }
-        if (GetForegroundWindow() == h) Key(0x08); // erase the calibration char
+        if (post || GetForegroundWindow() == h) Key(0x08); // erase the calibration char
         Thread.Sleep(700);
         Say(string.Format("calibration: {0} noisy pixels ignored in the {1}x{2} band", noisy, band.Width, band.Height));
         if (maxX < 0) { Say("calibration: no echo seen in the top band"); return new double[0]; }
@@ -188,7 +202,7 @@ public static class LatencyProbe
         var rnd = new Random(1);
         for (int n = 0; n < count; n++)
         {
-            if (GetForegroundWindow() != h) { Say("focus lost after " + n + " samples; stopping"); break; }
+            if (!post && GetForegroundWindow() != h) { Say("focus lost after " + n + " samples; stopping"); break; }
             var baseline = Grab(region);
             double sentAt = (DateTime.UtcNow - new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc)).TotalMilliseconds;
             sw.Restart();
@@ -203,7 +217,7 @@ public static class LatencyProbe
             if (t >= 0) Say(string.Format("QPC {0} {1} {2}", n, keyQpc, seenQpc));
             if (t < 0) { Say("sample " + n + ": no change within 1s"); }
             else { results.Add(t); Say(string.Format(System.Globalization.CultureInfo.InvariantCulture, "SAMPLE {0} {1:F3} {2:F3}", n, sentAt, t)); }
-            if (GetForegroundWindow() != h) { Say("focus lost; stopping"); break; }
+            if (!post && GetForegroundWindow() != h) { Say("focus lost; stopping"); break; }
             Key(0x08);
             var back = Stopwatch.StartNew();
             while (back.Elapsed.TotalMilliseconds < 1000 && !Same(Grab(region), baseline, regionNoise)) { }
