@@ -12,7 +12,7 @@ path = "src/main.rs"
 [dependencies]
 base64 = "0.22"
 hmac = "0.12"
-png = "0.17"
+png = "0.18"
 # russh's main branch (0.65.4 plus 6 commits) for sntrup761x25519-sha512,
 # a post-quantum hybrid key exchange (Eugeny/russh#800, not yet released).
 # Ubuntu 24.04's OpenSSH 9.6 offers it but not ML-KEM, which needs 9.9.
