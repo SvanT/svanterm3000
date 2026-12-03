@@ -1185,8 +1185,20 @@ impl Client {
             return;
         }
         let binding = self.bindings.get(&(table.clone(), name.to_string())).cloned();
-        if table == "root" && binding.is_none() && (name == self.styles.prefix || name == self.styles.prefix2) {
+        let is_prefix = name == self.styles.prefix || name == self.styles.prefix2;
+        if table == "root" && binding.is_none() && is_prefix {
             self.table = "prefix".into();
+        }
+        // tmux 3.8 drops a special key (an arrow, PageUp, F5) sent with
+        // send-keys -K: it looks the key up for the pane with -K's flag
+        // still on it (fixed after 3.8). With no binding tmux would only
+        // pass it to the pane, so it goes there without -K.
+        let unbound = table == "root" && binding.is_none() && !is_prefix && !self.bindings.contains_key(&("root".to_string(), "Any".to_string()));
+        if unbound && is_special_key(name) {
+            if let Some(id) = self.active_pane() {
+                self.send(&format!("send-keys -t %{id} {}", quote(name)), Req::Ignore);
+                return;
+            }
         }
         if let Some(cmd) = binding {
             let (word, rest) = cmd.split_once(' ').unwrap_or((cmd.as_str(), ""));
@@ -2334,6 +2346,19 @@ pub fn special_key(vk: u16, shift: bool, ctrl: bool, alt: bool) -> Option<String
     Some(with_mods(base, shift, ctrl, alt))
 }
 
+/// Whether a key name (from special_key) is one of tmux's special keys
+/// that send-keys -K loses in tmux 3.8: arrows, Home, End, PPage, NPage,
+/// IC, DC, BTab, F1-F12, with any modifiers. (BSpace, Tab and Enter
+/// arrive.)
+fn is_special_key(name: &str) -> bool {
+    let mut base = name;
+    while let Some(rest) = base.strip_prefix("C-").or_else(|| base.strip_prefix("M-")).or_else(|| base.strip_prefix("S-")) {
+        base = rest;
+    }
+    matches!(base, "Up" | "Down" | "Left" | "Right" | "Home" | "End" | "PPage" | "NPage" | "IC" | "DC" | "BTab")
+        || base.strip_prefix('F').is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
+}
+
 fn with_mods(base: &str, shift: bool, ctrl: bool, alt: bool) -> String {
     let mut s = String::new();
     if ctrl {
@@ -2422,6 +2447,16 @@ mod tests {
         assert_eq!(parse_binding("bind-key    -T prefix       \\;                     last-pane"), Some(("prefix".into(), ";".into(), "last-pane".into())));
         assert_eq!(parse_binding("bind-key    -T prefix       '\"'                    split-window"), Some(("prefix".into(), "\"".into(), "split-window".into())));
         assert_eq!(parse_binding("bind-key -r -T prefix       Up                     select-pane -U"), Some(("prefix".into(), "Up".into(), "select-pane -U".into())));
+    }
+
+    #[test]
+    fn special_keys() {
+        for k in ["PPage", "NPage", "Up", "C-Left", "M-S-Home", "DC", "IC", "BTab", "F5", "C-F12"] {
+            assert!(is_special_key(k), "{k}");
+        }
+        for k in ["a", "C-f", "Enter", "S-Enter", "BSpace", "Tab", "C-Tab", "F", "Fx", "M-."] {
+            assert!(!is_special_key(k), "{k}");
+        }
     }
 
     #[test]
