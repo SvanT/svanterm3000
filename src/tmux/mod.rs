@@ -32,6 +32,14 @@ use style::{Color, Style};
 /// this is drawn anyway.
 const HOLD_TIMEOUT: Duration = Duration::from_millis(1000);
 
+fn clipboard_set(hwnd: isize, text: &str) {
+    crate::clipboard::set_text(windows::Win32::Foundation::HWND(hwnd as *mut _), text);
+}
+
+fn clipboard_get(hwnd: isize) -> Option<String> {
+    crate::clipboard::get_text(windows::Win32::Foundation::HWND(hwnd as *mut _))
+}
+
 pub struct Pane {
     pub term: Terminal,
     pub rs: RenderState,
@@ -120,6 +128,10 @@ enum Req {
     PromptLabel,
     PromptInput,
     CopyOptions,
+    ClipToken,
+    ClipOption,
+    // A buffer for the Windows clipboard (load-buffer -w).
+    ClipCopy,
 }
 
 #[derive(Clone, Default)]
@@ -217,6 +229,37 @@ pub struct Client {
     // The layout cell at the window's top left of the panes: (0, 0) unless
     // the layout is bigger than the window (see view_offset).
     offset: (u16, u16),
+    // The clipboard (see CLIP_HOOKS): the server's token, the buffer that
+    // changed last, and whether a program's OSC 52 copy is taken
+    // (set-clipboard on).
+    clip_token: Option<String>,
+    last_buffer: Option<String>,
+    osc_copy: Rc<StdCell<bool>>,
+}
+
+// The clipboard as tmux gives it to a normal client, for this control
+// client. tmux sends a terminal's clipboard what's loaded with
+// load-buffer -w or set-buffer -w (nvim's copy), and refresh-client -l asks
+// the terminal for it (nvim's paste, which then reads the newest buffer),
+// but neither reaches a control client. These hooks tell it with a message;
+// they do nothing for a normal client, and stay in the server (the same
+// each time, at index 3000). The message carries a token kept in the
+// server, so other text shown with display-message isn't taken for one.
+const CLIP_HOOKS: [&str; 3] = [
+    "set-hook -g after-refresh-client[3000] { if -F '#{&&:#{hook_flag_l},#{client_control_mode}}' { display-message 'svclip #{@svanterm-clip} read #{pane_id}' } }",
+    "set-hook -g after-load-buffer[3000] { if -F '#{&&:#{hook_flag_w},#{client_control_mode}}' { display-message 'svclip #{@svanterm-clip} write #{pane_id} #{hook_flag_b}' } }",
+    "set-hook -g after-set-buffer[3000] { if -F '#{&&:#{hook_flag_w},#{client_control_mode}}' { display-message 'svclip #{@svanterm-clip} write #{pane_id} #{hook_flag_b}' } }",
+];
+
+// A random token for CLIP_HOOKS (kept if the server has one: set -o).
+fn new_clip_token() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+    h.write_u128(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
+    h.write_u32(std::process::id());
+    let a = h.finish();
+    h.write_u64(a);
+    format!("{a:016x}{:016x}", h.finish())
 }
 
 // The options shown, in one format; message-style last: it can hold
@@ -267,6 +310,9 @@ impl Client {
             moved: true,
             on_hold,
             offset: (0, 0),
+            clip_token: None,
+            last_buffer: None,
+            osc_copy: Rc::new(StdCell::new(false)),
         };
         c.rebuild_decor();
         c
@@ -292,7 +338,41 @@ impl Client {
         self.send("refresh-client -B 'svtitle:%*:#{T:pane-border-format}'", Req::Ignore);
         self.send("display-message -p '#{T:status-format[0]}'", Req::Status);
         self.send("list-panes -s -F '#{pane_id} #{T:pane-border-format}'", Req::Titles);
+        self.send(&format!("set -go @svanterm-clip {}", new_clip_token()), Req::Ignore);
+        self.send("display-message -p '#{@svanterm-clip}'", Req::ClipToken);
+        for hook in CLIP_HOOKS {
+            self.send(hook, Req::Ignore);
+        }
+        self.send("display-message -p '#{set-clipboard}'", Req::ClipOption);
+        self.send("refresh-client -B 'svclip::#{set-clipboard}'", Req::Ignore);
         self.rebuild_decor();
+    }
+
+    // A CLIP_HOOKS message: "svclip TOKEN read|write PANE [BUFFER]".
+    fn clip_message(&mut self, args: &str) {
+        let mut w = args.split(' ');
+        let (Some(token), Some(what)) = (w.nth(1), w.next()) else { return };
+        if self.clip_token.as_deref() != Some(token) {
+            return;
+        }
+        let _pane = w.next();
+        match what {
+            "read" => {
+                // As a terminal answers tmux: the clipboard in a new buffer.
+                if let Some(text) = clipboard_get(self.hwnd) {
+                    self.new_buffer(&text, false);
+                }
+            }
+            "write" => {
+                // load-buffer -w without -b: the buffer it made, which
+                // %paste-buffer-changed named just before.
+                let name = w.next().filter(|n| !n.is_empty()).map(str::to_string).or_else(|| self.last_buffer.clone());
+                if let Some(name) = name {
+                    self.send(&format!("show-buffer -b {}", quote(&name)), Req::ClipCopy);
+                }
+            }
+            _ => {}
+        }
     }
 
     fn line(&mut self, l: &[u8]) {
@@ -418,6 +498,7 @@ impl Client {
                         let value = value.to_string();
                         self.apply_copy_options(&value);
                     }
+                    Some("svclip") => self.osc_copy.set(value == "on"),
                     Some("svtitle") => {
                         let pane = h.nth(3).and_then(proto::pane_id);
                         if let Some(p) = pane.and_then(|p| self.panes.get_mut(&p)) {
@@ -436,6 +517,8 @@ impl Client {
                     self.seed(p);
                 }
             }
+            "paste-buffer-changed" => self.last_buffer = Some(args.to_string()),
+            "message" if args.starts_with("svclip ") => self.clip_message(args),
             "message" => {
                 self.message = Some(args.to_string());
                 self.rebuild_decor();
@@ -465,6 +548,20 @@ impl Client {
             Req::CopyOptions => {
                 let line = text(0);
                 self.apply_copy_options(&line);
+            }
+            Req::ClipToken => {
+                let token = text(0);
+                self.clip_token = (!error && !token.is_empty()).then_some(token);
+            }
+            Req::ClipOption => self.osc_copy.set(text(0) == "on"),
+            Req::ClipCopy => {
+                // show-buffer: the buffer's lines (tmux ends it with one
+                // newline more).
+                let lines: Vec<String> = body.iter().map(|l| String::from_utf8_lossy(l).into_owned()).collect();
+                let text = lines.join("\n");
+                if !error && !text.is_empty() {
+                    clipboard_set(self.hwnd, &text);
+                }
             }
             Req::Keys => {
                 self.bindings.clear();
@@ -698,13 +795,22 @@ impl Client {
         let h = self.hwnd;
         let held: Rc<StdCell<Option<Instant>>> = Rc::new(StdCell::new(None));
         let (held_cb, on_hold) = (held.clone(), self.on_hold.clone());
+        let osc_copy = self.osc_copy.clone();
         let mut term = Terminal::new(
             size.0,
             size.1,
             ghostty::Effects {
-                // tmux is the pane's terminal and answers its queries.
+                // tmux is the pane's terminal and answers its queries
+                // (OSC 52 reads too, with set-clipboard on).
                 reply: Box::new(|_| {}),
-                clipboard_write: Box::new(move |text: &str| crate::clipboard::set_text(windows::Win32::Foundation::HWND(h as *mut _), text)),
+                // A program's OSC 52 copy: tmux passes it to a control
+                // client whatever set-clipboard says, but a normal client
+                // only gets it with set-clipboard on.
+                clipboard_write: Box::new(move |text: &str| {
+                    if osc_copy.get() {
+                        clipboard_set(h, text);
+                    }
+                }),
                 clipboard_read: Box::new(|| None),
                 render_hold: Box::new(move |on: bool| {
                     held_cb.set(on.then(Instant::now));
@@ -1518,15 +1624,12 @@ impl Client {
         if text.is_empty() {
             return;
         }
-        // Bench builds: SVNOCLIPBOARD for test scripts, which check the
-        // tmux buffer and leave the clipboard alone.
-        #[cfg(feature = "bench")]
-        let clipboard = std::env::var_os("SVNOCLIPBOARD").is_none();
-        #[cfg(not(feature = "bench"))]
-        let clipboard = true;
-        if clipboard {
-            crate::clipboard::set_text(windows::Win32::Foundation::HWND(self.hwnd as *mut _), text);
-        }
+        clipboard_set(self.hwnd, text);
+        self.new_buffer(text, append);
+    }
+
+    // The text in a new tmux buffer (or appended to the newest).
+    fn new_buffer(&mut self, text: &str, append: bool) {
         let chars: Vec<char> = text.chars().collect();
         for (i, chunk) in chars.chunks(4096).enumerate() {
             let s: String = chunk.iter().collect();

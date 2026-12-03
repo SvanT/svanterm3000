@@ -104,6 +104,26 @@ but don't run their pipe). Output that comes while a pane is in copy mode
 is held and shown when it leaves. In normal mode tmux draws its own copy
 mode, as before.
 
+Programs reach the Windows clipboard as they do in normal mode, so nvim's
+own tmux clipboard works unchanged. tmux sends a normal client's terminal
+what's loaded with `load-buffer -w` or `set-buffer -w` (nvim's yank), and
+`refresh-client -l` asks the terminal for its clipboard, which comes back
+as a new buffer (nvim's paste, which reads the newest buffer 50 ms later),
+but tmux does neither for a control client. So on attaching the app adds
+three hooks to the server (`after-refresh-client[3000]`,
+`after-load-buffer[3000]`, `after-set-buffer[3000]`) that, for a control
+client only, tell it with a message carrying a token kept in the server
+(`@svanterm-clip`). The app then puts the clipboard in a new buffer, or the
+`-w` buffer on the clipboard. The hooks stay in the server and do nothing
+for normal clients. A program's own OSC 52 copy, which tmux passes to a
+control client whatever `set-clipboard` says, reaches the clipboard only
+with `set-clipboard on`, as for a normal client; its OSC 52 reads are left
+to tmux. Measured (a throwaway server, nvim with its tmux clipboard, both
+modes the same): `"+p` pastes the Windows clipboard, yanks and
+`load-buffer -w` reach it, a plain `load-buffer` and an OSC 52 copy with
+`set-clipboard external` don't; the answer to `refresh-client -l` is a
+buffer 5-6 ms later.
+
 Entering loads the pane's whole history (`capture-pane -J`, as tmux's copy
 mode reaches all of it), kept while its window is shown. Measured live
 (`seq | sed`, a 195-column pane): from the key to the position shown, 52 ms

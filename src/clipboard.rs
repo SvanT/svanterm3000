@@ -15,7 +15,28 @@ fn open(hwnd: HWND) -> bool {
     false
 }
 
+// Bench builds: with SVNOCLIPBOARD (test scripts) the clipboard is left
+// alone. Copies are appended to the file SVCLIPLOG names, a paste gets
+// SVCLIPTEXT, and there are no files or images.
+#[cfg(feature = "bench")]
+fn fake() -> bool {
+    std::env::var_os("SVNOCLIPBOARD").is_some()
+}
+#[cfg(not(feature = "bench"))]
+fn fake() -> bool {
+    false
+}
+
 pub fn set_text(hwnd: HWND, text: &str) {
+    if fake() {
+        if let Some(path) = std::env::var_os("SVCLIPLOG") {
+            use std::io::Write;
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+                let _ = writeln!(f, "{text:?}");
+            }
+        }
+        return;
+    }
     let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
     if !open(hwnd) {
         return;
@@ -38,6 +59,9 @@ pub fn set_text(hwnd: HWND, text: &str) {
 }
 
 pub fn get_text(hwnd: HWND) -> Option<String> {
+    if fake() {
+        return std::env::var("SVCLIPTEXT").ok();
+    }
     if !open(hwnd) {
         return None;
     }
@@ -66,7 +90,7 @@ pub fn get_text(hwnd: HWND) -> Option<String> {
 pub fn get_files(hwnd: HWND) -> Vec<std::path::PathBuf> {
     use windows::Win32::System::Ole::CF_HDROP;
     use windows::Win32::UI::Shell::HDROP;
-    if !unsafe { IsClipboardFormatAvailable(CF_HDROP.0 as u32) }.is_ok() || !open(hwnd) {
+    if fake() || !unsafe { IsClipboardFormatAvailable(CF_HDROP.0 as u32) }.is_ok() || !open(hwnd) {
         return Vec::new();
     }
     let mut files = Vec::new();
@@ -99,6 +123,9 @@ pub fn dropped_files(drop: windows::Win32::UI::Shell::HDROP) -> Vec<std::path::P
 /// copying app provided one, else the bitmap (CF_DIB) encoded as PNG.
 pub fn get_image_png(hwnd: HWND) -> Option<Vec<u8>> {
     use windows::Win32::System::Ole::CF_DIB;
+    if fake() {
+        return None;
+    }
     let png_format = unsafe { RegisterClipboardFormatW(windows::core::w!("PNG")) };
     let has_png = png_format != 0 && unsafe { IsClipboardFormatAvailable(png_format) }.is_ok();
     let has_dib = unsafe { IsClipboardFormatAvailable(CF_DIB.0 as u32) }.is_ok();
