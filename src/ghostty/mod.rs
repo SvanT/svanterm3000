@@ -21,6 +21,8 @@ pub struct Effects {
     pub clipboard_read: Box<dyn FnMut() -> Option<String>>,
     /// Synchronized output (mode 2026) started (true) or ended (false).
     pub render_hold: Box<dyn FnMut(bool)>,
+    /// The program set the title (OSC 0 or 2).
+    pub title_changed: Box<dyn FnMut()>,
 }
 
 pub struct Terminal {
@@ -44,6 +46,10 @@ unsafe extern "C" fn xtversion(_t: GhosttyTerminal, _userdata: *mut c_void) -> G
 
 unsafe extern "C" fn render_hold(_t: GhosttyTerminal, userdata: *mut c_void, held: bool) {
     (effects(userdata).render_hold)(held);
+}
+
+unsafe extern "C" fn title_changed(_t: GhosttyTerminal, userdata: *mut c_void) {
+    (effects(userdata).title_changed)();
 }
 
 // OSC 52 writes, whatever selection they name (c, p, s), go to the Windows
@@ -113,6 +119,7 @@ impl Terminal {
             set(GhosttyTerminalOption_GHOSTTY_TERMINAL_OPT_WRITE_PTY, write_pty as *const c_void);
             set(GhosttyTerminalOption_GHOSTTY_TERMINAL_OPT_XTVERSION, xtversion as *const c_void);
             set(GhosttyTerminalOption_GHOSTTY_TERMINAL_OPT_RENDER_HOLD, render_hold as *const c_void);
+            set(GhosttyTerminalOption_GHOSTTY_TERMINAL_OPT_TITLE_CHANGED, title_changed as *const c_void);
             set(GhosttyTerminalOption_GHOSTTY_TERMINAL_OPT_CLIPBOARD_WRITE, clipboard_write as *const c_void);
             set(GhosttyTerminalOption_GHOSTTY_TERMINAL_OPT_CLIPBOARD_READ, clipboard_read as *const c_void);
             // tmux keeps the history; like the old app (scrollback: 0), keep none.
@@ -691,7 +698,7 @@ mod tests {
     use std::time::Instant;
 
     fn term(cols: u16, rows: u16) -> Terminal {
-        let effects = Effects { reply: Box::new(|_| {}), clipboard_write: Box::new(|_| {}), clipboard_read: Box::new(|| None), render_hold: Box::new(|_| {}) };
+        let effects = Effects { reply: Box::new(|_| {}), clipboard_write: Box::new(|_| {}), clipboard_read: Box::new(|| None), render_hold: Box::new(|_| {}), title_changed: Box::new(|| {}) };
         Terminal::new(cols, rows, effects)
     }
 

@@ -242,6 +242,8 @@ pub struct Client {
     title_spans: Vec<(u32, u16, u16, u16)>,
     // A tab, border or pane title being dragged (drag.rs).
     drag: Option<drag::Drag>,
+    // A pane's program set its title: the titles are asked for again.
+    title_set: Rc<StdCell<bool>>,
 }
 
 // The clipboard as tmux gives it to a normal client, for this control
@@ -323,6 +325,7 @@ impl Client {
             tabs: Vec::new(),
             title_spans: Vec::new(),
             drag: None,
+            title_set: Rc::new(StdCell::new(false)),
         };
         c.rebuild_decor();
         c
@@ -430,6 +433,16 @@ impl Client {
                 self.changed = true;
             }
         }
+        // tmux has taken the title in by now (it parses output before
+        // passing it on): its pane-border-format shows it, as tmux redraws
+        // a normal client's borders when a title is set.
+        if self.title_set.replace(false) {
+            self.request_titles();
+        }
+    }
+
+    fn request_titles(&mut self) {
+        self.send("list-panes -s -F '#{pane_id} #{T:pane-border-format}'", Req::Titles);
     }
 
     fn notice(&mut self, name: &str, args: &str) {
@@ -802,7 +815,7 @@ impl Client {
         // second): a new pane has none, a pane moved between windows is
         // made anew (tmux sends a subscription only when its value
         // changes), and pane numbers in them change with the layout.
-        self.send("list-panes -s -F '#{pane_id} #{T:pane-border-format}'", Req::Titles);
+        self.request_titles();
         self.changed = true;
     }
 
@@ -811,6 +824,7 @@ impl Client {
         let held: Rc<StdCell<Option<Instant>>> = Rc::new(StdCell::new(None));
         let (held_cb, on_hold) = (held.clone(), self.on_hold.clone());
         let osc_copy = self.osc_copy.clone();
+        let title_set = self.title_set.clone();
         let mut term = Terminal::new(
             size.0,
             size.1,
@@ -831,6 +845,7 @@ impl Client {
                     held_cb.set(on.then(Instant::now));
                     on_hold(on);
                 }),
+                title_changed: Box::new(move || title_set.set(true)),
             },
         );
         term.resize(size.0, size.1, self.cell.0, self.cell.1);

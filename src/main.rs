@@ -1596,6 +1596,8 @@ unsafe fn attach(ssh: &ssh::Ssh, id: ssh::WindowId, h: isize, control: bool, exe
                         unsafe { SetTimer(HWND(h as *mut _), HOLD_TIMER, HOLD_TIMEOUT_MS, None) };
                     }
                 }),
+                // tmux shows titles in its own pane borders.
+                title_changed: Box::new(|| {}),
             },
         );
         Box::new(direct::Direct::new(term, cols, rows, cell))
@@ -1705,6 +1707,7 @@ fn startup_check() -> i32 {
                 clipboard_write: Box::new(|_| {}),
                 clipboard_read: Box::new(|| None),
                 render_hold: Box::new(|_| {}),
+                title_changed: Box::new(|| {}),
             },
         );
         term.write(b"startup check \x1b[1mbold\x1b[0m \xe2\x9c\x93\r\n");

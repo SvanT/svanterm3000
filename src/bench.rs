@@ -151,7 +151,7 @@ pub fn run(out: &str) {
         let mut term = ghostty::Terminal::new(
             cols,
             rows,
-            ghostty::Effects { reply: Box::new(|_| {}), clipboard_write: Box::new(|_| {}), clipboard_read: Box::new(|| None), render_hold: Box::new(|_| {}) },
+            ghostty::Effects { reply: Box::new(|_| {}), clipboard_write: Box::new(|_| {}), clipboard_read: Box::new(|| None), render_hold: Box::new(|_| {}), title_changed: Box::new(|| {}) },
         );
         let mut rs = ghostty::RenderState::new();
         let mut renderer = render::Renderer::new(hwnd);
@@ -460,7 +460,7 @@ pub fn widths(out: &str) {
         let s: String = cps.iter().filter_map(|&c| char::from_u32(c)).collect();
         let mut xs = Vec::new();
         for mode in ["\x1b[?2027l", "\x1b[?2027h", "", "\x1bc"] {
-            let mut term = ghostty::Terminal::new(80, 5, ghostty::Effects { reply: Box::new(|_| {}), clipboard_write: Box::new(|_| {}), clipboard_read: Box::new(|| None), render_hold: Box::new(|_| {}) });
+            let mut term = ghostty::Terminal::new(80, 5, ghostty::Effects { reply: Box::new(|_| {}), clipboard_write: Box::new(|_| {}), clipboard_read: Box::new(|| None), render_hold: Box::new(|_| {}), title_changed: Box::new(|| {}) });
             term.write(format!("{mode}\x1b[H{s}").as_bytes());
             let rs = ghostty::RenderState::new();
             unsafe {
@@ -590,7 +590,7 @@ pub fn features_check(out: &str) {
         let mut term = ghostty::Terminal::new(
             cols,
             rows,
-            ghostty::Effects { reply: Box::new(|_| {}), clipboard_write: Box::new(|_| {}), clipboard_read: Box::new(|| None), render_hold: Box::new(|_| {}) },
+            ghostty::Effects { reply: Box::new(|_| {}), clipboard_write: Box::new(|_| {}), clipboard_read: Box::new(|| None), render_hold: Box::new(|_| {}), title_changed: Box::new(|| {}) },
         );
         let mut rs = ghostty::RenderState::new();
         let mut renderer = render::Renderer::new(hwnd);
