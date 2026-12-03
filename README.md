@@ -5,6 +5,10 @@ window, a GPU renderer on Direct3D 11 shown through the composition
 swapchain (GDI as the fallback), the libghostty-vt terminal core, and a
 built-in SSH client (russh). All windows share one SSH connection.
 
+The SSH key exchange is post-quantum only: mlkem768x25519 (OpenSSH 9.9 on)
+or sntrup761x25519 (OpenSSH 8.5 on, e.g. Ubuntu 24.04). A server with
+neither is refused, with that in the window.
+
 ## Prerequisites
 
 - Rust: `winget install Rustlang.Rustup` (then open a new terminal)

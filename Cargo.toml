@@ -13,7 +13,11 @@ path = "src/main.rs"
 base64 = "0.22"
 hmac = "0.12"
 png = "0.17"
-russh = { version = "0.65", default-features = false, features = ["ring"] }
+# russh's main branch (0.65.4 plus 6 commits) for sntrup761x25519-sha512,
+# a post-quantum hybrid key exchange (Eugeny/russh#800, not yet released).
+# Ubuntu 24.04's OpenSSH 9.6 offers it but not ML-KEM, which needs 9.9.
+# Back to a crates.io version once a release has it.
+russh = { git = "https://github.com/Eugeny/russh", rev = "ba6e2c165ccc71761004560cbd590d64db09b25d", default-features = false, features = ["ring", "sntrup"] }
 russh-sftp = "4.0"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
