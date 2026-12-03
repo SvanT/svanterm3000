@@ -254,6 +254,10 @@ struct App {
     // press (when, the pane, its cell, the click count) to count clicks.
     copy_press: Option<CopyPress>,
     last_click: Option<(Instant, u32, (u16, u16), u8)>,
+    // The left button went down outside the panes and was taken there (a
+    // tab, border or pane title: Panes::chrome_mouse).
+    chrome_drag: bool,
+    last_chrome: Option<(u16, u16)>,
     // The pane the mouse buttons went down in (drags and releases go to
     // it), and the last motion reported (pane, cell or pixel, buttons).
     mouse_pane: Option<u32>,
@@ -717,6 +721,30 @@ impl App {
         let shift = Self::mods() as u32 & GHOSTTY_MODS_SHIFT != 0;
         let (col, row) = self.cell_at(x, y);
         let (cw, ch) = (self.fonts.cell_w, self.fonts.cell_h);
+        // Outside the panes (control mode: tabs, borders, pane titles).
+        if self.chrome_drag
+            || (down && bit == 0 && self.buttons == 0 && !shift && self.panes.pane_at(col, row).is_none() && self.panes.chrome_mouse(panes::ChromeMouse::Down, col, row))
+        {
+            if down {
+                if self.buttons == 0 {
+                    unsafe { SetCapture(self.hwnd) };
+                }
+                self.buttons |= 1 << bit;
+                self.chrome_drag = true;
+                self.mouse_pane = None;
+            } else {
+                self.buttons &= !(1 << bit);
+                if bit == 0 && self.chrome_drag {
+                    self.chrome_drag = false;
+                    self.panes.chrome_mouse(panes::ChromeMouse::Up, col, row);
+                }
+                if self.buttons == 0 {
+                    let _ = unsafe { ReleaseCapture() };
+                }
+            }
+            self.after_input();
+            return;
+        }
         if down {
             if self.buttons == 0 {
                 let hit = self.panes.pane_at(col, row).map(|h| h.0);
@@ -874,6 +902,14 @@ impl App {
     fn on_move(&mut self, x: i32, y: i32) {
         self.update_hover(x, y);
         let (col, row) = self.cell_at(x, y);
+        if self.chrome_drag {
+            if self.last_chrome != Some((col, row)) {
+                self.last_chrome = Some((col, row));
+                self.panes.chrome_mouse(panes::ChromeMouse::Move, col, row);
+                self.after_input();
+            }
+            return;
+        }
         let (cw, ch) = (self.fonts.cell_w, self.fonts.cell_h);
         // The pane a held button went down in, or the one under the mouse.
         let (id, r) = match self.mouse_pane.filter(|_| self.buttons != 0) {
@@ -1149,9 +1185,26 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 LRESULT(0)
             }
             WM_SETCURSOR if (lp.0 & 0xffff) as u32 == HTCLIENT => {
-                let mut on_link = false;
-                with_app(&mut |app| on_link = app.panes.hover());
-                SetCursor(LoadCursorW(None, if on_link { IDC_HAND } else { IDC_IBEAM }).unwrap_or_default());
+                let mut cursor = IDC_IBEAM;
+                with_app(&mut |app| {
+                    // Outside the panes: what a click or drag there does.
+                    let mut pt = POINT::default();
+                    let chrome = if GetCursorPos(&mut pt).is_ok() && ScreenToClient(app.hwnd, &mut pt).as_bool() {
+                        let (col, row) = app.cell_at(pt.x, pt.y);
+                        if app.chrome_drag || app.panes.pane_at(col, row).is_none() { app.panes.chrome_cursor(col, row) } else { None }
+                    } else {
+                        None
+                    };
+                    cursor = match chrome {
+                        Some(panes::ChromeCursor::Hand) => IDC_HAND,
+                        Some(panes::ChromeCursor::SizeWE) => IDC_SIZEWE,
+                        Some(panes::ChromeCursor::SizeNS) => IDC_SIZENS,
+                        Some(panes::ChromeCursor::SizeAll) => IDC_SIZEALL,
+                        None if app.panes.hover() => IDC_HAND,
+                        None => IDC_IBEAM,
+                    };
+                });
+                SetCursor(LoadCursorW(None, cursor).unwrap_or_default());
                 LRESULT(1)
             }
             WM_MOUSEMOVE => {
@@ -1622,6 +1675,8 @@ fn open_window() -> bool {
                     press_selected: false,
                     copy_press: None,
                     last_click: None,
+                    chrome_drag: false,
+                    last_chrome: None,
                     cloaked: true,
                 },
             )

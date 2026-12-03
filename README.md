@@ -83,6 +83,26 @@ mode is on. Menus, popups and choose-tree aren't shown yet; see
 `docs/control-mode-plan.md`. Keypress latency, CPU and memory are
 measured with `tools\latency` (see its README).
 
+Around the panes the mouse manages them (`src/tmux/drag.rs`; tmux sends a
+control client no mouse, so the app works out the drag and sends the
+commands):
+
+- **Tabs:** clicking one selects it. Dragging one onto another moves it
+  there, and the tabs between shift over.
+- **Borders:** dragging one resizes the panes on either side, as tmux's
+  own mouse resize would. The app works out the new layout and sends it
+  whole with `select-layout`; unit tests check it against layouts tmux
+  produced.
+- **Pane titles:** drag a pane by its title onto a side of another pane,
+  which is tinted where it would go, and let go to `join-pane` it there.
+  Holding it over a tab shows that window, so it can go into one of its
+  panes; letting go on the tab joins that window. Letting go on the empty
+  status line gives it a window of its own (`break-pane`); letting go
+  anywhere else does nothing.
+
+The cursor shows what a drag will do: a hand on tabs, resize arrows on
+borders, four arrows on titles.
+
 ## Copy mode (control mode)
 
 tmux doesn't show a control client its copy mode, so the app has its own:

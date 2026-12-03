@@ -52,6 +52,24 @@ pub enum CopyMouse {
 /// A link under the mouse: its pane, the pane's row and columns (inclusive).
 pub type Hover = (u32, u16, u16, u16);
 
+/// The left button on what's around the panes (control mode: the status
+/// line's tabs, borders, pane titles).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ChromeMouse {
+    Down,
+    Move,
+    Up,
+}
+
+/// The mouse cursor there.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ChromeCursor {
+    Hand,
+    SizeWE,
+    SizeNS,
+    SizeAll,
+}
+
 pub trait Panes {
     /// Output from the connection.
     fn feed(&mut self, data: &[u8]);
@@ -111,6 +129,16 @@ pub trait Panes {
     /// click's copy): run what's due; when the next one is.
     fn copy_tick(&mut self) -> Option<std::time::Instant> {
         None
+    }
+    /// The mouse cursor at a window cell outside the panes (or during a
+    /// drag there), if it's something to click or drag.
+    fn chrome_cursor(&self, _col: u16, _row: u16) -> Option<ChromeCursor> {
+        None
+    }
+    /// The left button at a window cell outside the panes: Down says
+    /// whether it's taken (then Move and Up follow, wherever the mouse goes).
+    fn chrome_mouse(&mut self, _ev: ChromeMouse, _col: u16, _row: u16) -> bool {
+        false
     }
     /// The window got or lost the keyboard.
     fn focus(&mut self, gained: bool);

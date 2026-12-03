@@ -10,6 +10,7 @@
 // bindings); the command prompt and confirm-before get a minimal prompt in
 // the status line, since tmux would otherwise wait for typing in a prompt
 // nobody can see; choose-tree, menus and popups aren't shown yet.
+mod drag;
 pub mod layout;
 pub mod proto;
 pub mod style;
@@ -17,7 +18,7 @@ pub mod style;
 use crate::copymode::{self, CopyMode, TermGrid};
 use crate::ghostty::bindings::{GHOSTTY_MODS_ALT, GHOSTTY_MODS_CTRL, GHOSTTY_MODS_SHIFT, GhosttyMods};
 use crate::ghostty::{self, RenderState, Terminal};
-use crate::panes::{CopyMouse, Hover, Panes, Place};
+use crate::panes::{ChromeCursor, ChromeMouse, CopyMouse, Hover, Panes, Place};
 use windows::Win32::UI::Input::KeyboardAndMouse::{VK_BACK, VK_RETURN, VK_TAB};
 use crate::render::{DecorCell, PaneView, Scene};
 use layout::{Layout, Rect, Titles};
@@ -235,6 +236,12 @@ pub struct Client {
     clip_token: Option<String>,
     last_buffer: Option<String>,
     osc_copy: Rc<StdCell<bool>>,
+    // The status line's cells' windows (by index), and each pane title's
+    // text (pane, window row, first and last column): for the mouse.
+    tabs: Vec<Option<u32>>,
+    title_spans: Vec<(u32, u16, u16, u16)>,
+    // A tab, border or pane title being dragged (drag.rs).
+    drag: Option<drag::Drag>,
 }
 
 // The clipboard as tmux gives it to a normal client, for this control
@@ -313,6 +320,9 @@ impl Client {
             clip_token: None,
             last_buffer: None,
             osc_copy: Rc::new(StdCell::new(false)),
+            tabs: Vec::new(),
+            title_spans: Vec::new(),
+            drag: None,
         };
         c.rebuild_decor();
         c
@@ -937,6 +947,7 @@ impl Client {
             DecorCell { ch, fg, bg, bold: c.style.bold, underline: c.style.underline, wide: c.ch.is_some_and(|ch| style::char_width(ch) == 2) }
         };
         let (top, pane_rows) = (self.top() as usize, self.pane_rows() as usize);
+        let mut title_spans = Vec::new();
         // Borders: every cell of the window no pane covers.
         if let Some((l, active)) = self.current_layout() {
             let (lw, lh) = (l.w as usize, l.h as usize);
@@ -1019,6 +1030,13 @@ impl Client {
                     let st = if Some(*id) == active { self.styles.border_active } else { self.styles.border };
                     let title = self.panes.get(id).map_or("", |p| p.title.as_str());
                     let cells = style::draw(title, st, w - 4);
+                    if let Some(n) = cells.iter().rposition(|c| c.is_some()) {
+                        let a = (x + 2).saturating_sub(ox);
+                        let b = (x + 2 + n).checked_sub(ox).map(|b| b.min(cols.saturating_sub(1)));
+                        if let Some(b) = b.filter(|&b| b >= a && a < cols) {
+                            title_spans.push((*id, y as u16, a as u16, b as u16));
+                        }
+                    }
                     for (i, c) in cells.iter().enumerate() {
                         let Some(cx) = (x + 2 + i).checked_sub(ox) else { continue };
                         if cx >= cols {
@@ -1077,6 +1095,7 @@ impl Client {
             }
         }
         let status_prompt = self.prompt.as_ref().filter(|p| p.pane.is_none());
+        self.tabs.clear();
         if rows > 0 && (self.status_on || status_prompt.is_some() || self.message.is_some()) {
             let (line, base) = if let Some(p) = status_prompt {
                 let text = format!("{}{}", p.label, p.input).replace('#', "##");
@@ -1086,13 +1105,21 @@ impl Client {
             } else if let Some(m) = &self.message {
                 (style::draw(&m.replace('#', "##"), self.styles.message, cols), self.styles.message)
             } else {
-                (style::draw(&self.status, self.styles.status, cols), self.styles.status)
+                let (line, tabs) = style::draw_ranges(&self.status, self.styles.status, cols);
+                self.tabs = tabs;
+                (line, self.styles.status)
             };
             let blank = style::Cell { ch: Some(' '), style: base };
+            let tint = self.drop_tabs();
             for x in 0..cols {
-                d[y * cols + x] = Some(cell(line[x].as_ref().unwrap_or(&blank)));
+                let mut c = cell(line[x].as_ref().unwrap_or(&blank));
+                if tint.is_some_and(|t| self.tabs.get(x).copied().flatten() == t) {
+                    c.bg = drag::tinted(c.bg);
+                }
+                d[y * cols + x] = Some(c);
             }
         }
+        self.title_spans = title_spans;
         if self.decor_dirty.len() != rows || self.decor.len() != d.len() {
             self.decor_dirty = vec![true; rows];
         } else {
@@ -1768,6 +1795,8 @@ impl Panes for Client {
         };
         let (top, cols, pane_rows) = (self.top(), self.cols, self.pane_rows());
         let prompt = self.prompt_cursor.is_some();
+        // Where a dragged pane would go, tinted.
+        let previews: Vec<(u32, (std::ops::Range<u16>, u16, u16))> = rects.iter().filter_map(|(id, _)| Some((*id, self.drop_preview(*id, self.panes.get(id)?.size)?))).collect();
         let mut panes: Vec<(&u32, &mut Pane)> = self.panes.iter_mut().filter(|(id, _)| rects.iter().any(|(r, _)| r == *id)).collect();
         panes.sort_by_key(|(id, _)| rects.iter().position(|(r, _)| r == *id));
         let hover = self.hover;
@@ -1799,12 +1828,16 @@ impl Panes for Client {
                     if st.reverse {
                         std::mem::swap(&mut fg, &mut bg);
                     }
-                    marks.push(ghostty::Mark { row: s.row as u16, a: s.a as u16, b: s.b as u16, fg, bg });
+                    marks.push(ghostty::Mark { row: s.row as u16, a: s.a as u16, b: s.b as u16, fg, bg, tint: None });
                 }
                 let (x, y) = (c.mode.cx.min(p.size.0.saturating_sub(1) as u32) as u16, c.mode.cy as u16);
                 if is_active && !prompt && x >= sx && y >= sy && x - sx < pl.view.w && y - sy < pl.view.h {
                     copy_cursor = Some((pl.view.x + x - sx, pl.view.y + y - sy));
                 }
+            }
+            if let Some((_, (rows, a, b))) = previews.iter().find(|(p, _)| p == id) {
+                marks.extend(rows.clone().map(|row| ghostty::Mark { row, a: *a, b: *b, fg: None, bg: None, tint: Some(drag::TINT) }));
+                marks.sort_by_key(|m| m.row);
             }
             let in_copy = p.copy.is_some();
             views.push(PaneView {
@@ -1850,6 +1883,14 @@ impl Panes for Client {
             let v = p.view;
             (col >= v.x && col < v.x + v.w && row >= v.y && row < v.y + v.h).then_some((*id, p))
         })
+    }
+
+    fn chrome_cursor(&self, col: u16, row: u16) -> Option<ChromeCursor> {
+        self.drag_cursor(col, row)
+    }
+
+    fn chrome_mouse(&mut self, ev: ChromeMouse, col: u16, row: u16) -> bool {
+        self.drag_mouse(ev, col, row)
     }
 
     /// Where a pane of the current window is, if in view.

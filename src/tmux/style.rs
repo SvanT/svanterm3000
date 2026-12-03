@@ -66,6 +66,8 @@ pub struct Directives {
     pub push_default: bool,
     pub pop_default: bool,
     pub fill: Option<Color>,
+    /// range=window|N (Some(Some(N))), another range or norange (Some(None)).
+    pub range: Option<Option<u32>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -132,9 +134,11 @@ pub fn apply(st: &mut Style, spec: &str, base: &Style) -> Directives {
                 }
             }
             "nolist" => d.list = Some(List::Off),
+            "range" => d.range = Some(value.strip_prefix("window|").and_then(|n| n.parse().ok())),
+            "norange" => d.range = Some(None),
             "push-default" => d.push_default = true,
             "pop-default" => d.pop_default = true,
-            _ => {} // range=, norange, ignore, blink, hidden, ...
+            _ => {} // ignore, blink, hidden, ...
         }
     }
     d
@@ -166,7 +170,14 @@ pub struct Cell {
 /// format_draw: left, centre and right parts; list markers left out (the
 /// window list fits or is cut). Cells nothing is drawn in are None.
 pub fn draw(markup: &str, base: Style, width: usize) -> Vec<Option<Cell>> {
-    let mut parts: [Vec<Cell>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+    draw_ranges(markup, base, width).0
+}
+
+/// draw, and each cell's window (range=window|N: the window index), for
+/// clicks in the status line.
+pub fn draw_ranges(markup: &str, base: Style, width: usize) -> (Vec<Option<Cell>>, Vec<Option<u32>>) {
+    let mut parts: [Vec<(Cell, Option<u32>)>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+    let mut range: Option<u32> = None;
     let mut part = 0;
     let mut defaults = vec![base];
     let mut st = base;
@@ -206,6 +217,9 @@ pub fn draw(markup: &str, base: Style, width: usize) -> Vec<Option<Cell>> {
                     if d.fill.is_some() {
                         fill = d.fill;
                     }
+                    if let Some(r) = d.range {
+                        range = r;
+                    }
                     continue;
                 }
                 _ => {}
@@ -214,21 +228,23 @@ pub fn draw(markup: &str, base: Style, width: usize) -> Vec<Option<Cell>> {
         if skip || c < ' ' {
             continue;
         }
-        parts[part].push(Cell { ch: Some(c), style: st });
+        parts[part].push((Cell { ch: Some(c), style: st }, range));
         if char_width(c) == 2 {
-            parts[part].push(Cell { ch: None, style: st });
+            parts[part].push((Cell { ch: None, style: st }, range));
         }
     }
     let mut out: Vec<Option<Cell>> = vec![None; width];
+    let mut ranges: Vec<Option<u32>> = vec![None; width];
     if let Some(f) = fill {
         for c in out.iter_mut() {
             *c = Some(Cell { ch: Some(' '), style: Style { bg: f, ..base } });
         }
     }
-    let mut put = |at: usize, cells: &[Cell]| {
-        for (i, c) in cells.iter().enumerate() {
+    let mut put = |at: usize, cells: &[(Cell, Option<u32>)]| {
+        for (i, (c, r)) in cells.iter().enumerate() {
             if at + i < width {
                 out[at + i] = Some(*c);
+                ranges[at + i] = *r;
             }
         }
     };
@@ -236,7 +252,7 @@ pub fn draw(markup: &str, base: Style, width: usize) -> Vec<Option<Cell>> {
     put(width.saturating_sub(right.len()), right);
     put(width.saturating_sub(centre.len()) / 2, centre);
     put(0, left);
-    out
+    (out, ranges)
 }
 
 #[cfg(test)]
@@ -259,6 +275,16 @@ mod tests {
         assert_eq!(at(1).fg, Color::Rgb(0xffffff));
         assert_eq!(at(8).bg, Color::Rgb(0x252526)); // the space between
         assert_eq!(at(10).fg, Color::Rgb(0x808080));
+    }
+
+    #[test]
+    fn window_ranges() {
+        let (_, ranges) = draw_ranges(STATUS, Style::default(), 30);
+        let r = |i: usize| ranges[i];
+        assert_eq!((r(0), r(1), r(7)), (Some(0), Some(0), Some(0)));
+        assert_eq!(r(8), None); // the space between
+        assert_eq!((r(9), r(20)), (Some(1), Some(1)));
+        assert_eq!(r(21), None);
     }
 
     #[test]

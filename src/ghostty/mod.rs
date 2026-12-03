@@ -423,7 +423,8 @@ impl Drop for Terminal {
 
 /// Cells drawn in other colors (copy mode's selection and search matches):
 /// viewport row, first and last column (inclusive), and the colors (None:
-/// the pane's default).
+/// the pane's default). With a tint, the cells keep their colors and the
+/// tint is mixed into the background (where a dragged pane would go).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Mark {
     pub row: u16,
@@ -431,6 +432,7 @@ pub struct Mark {
     pub b: u16,
     pub fg: Option<u32>,
     pub bg: Option<u32>,
+    pub tint: Option<u32>,
 }
 
 /// A frame's worth of terminal state with dirty tracking (see render.rs).

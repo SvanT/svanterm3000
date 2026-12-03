@@ -25,7 +25,7 @@ pub struct Renderer {
     prev_hover: Option<(u16, u16, u16)>,
     // The marked cells in the last frame: window row, first and last
     // window column, colors.
-    prev_marks: Vec<(u16, u16, u16, Option<u32>, Option<u32>)>,
+    prev_marks: Vec<(u16, u16, u16, Option<u32>, Option<u32>, Option<u32>)>,
     // The rows of the frame being drawn (kept for their allocations).
     frame: Vec<RowData>,
     // The fingerprint of what each row of the window shows, if known.
@@ -129,6 +129,12 @@ unsafe impl Sync for CellDraw {}
 
 #[derive(Clone, Copy)]
 struct Rgb(u32);
+
+// A tint at 35% over the background.
+fn tint_bg(bg: Rgb, tint: Rgb) -> Rgb {
+    let mix = |s: u32| ((bg.0 >> s & 255) * 13 + (tint.0 >> s & 255) * 7) / 20;
+    Rgb(mix(16) << 16 | mix(8) << 8 | mix(0))
+}
 
 fn selection_bg(bg: Rgb) -> Rgb {
     let mix = |v: u32| (v * 7 + 255 * 3) / 10;
@@ -513,14 +519,14 @@ impl Renderer {
             }
             // Marked cells (copy mode), in window cells: rows where they
             // came, went or changed color.
-            let mut marks: Vec<(u16, u16, u16, Option<u32>, Option<u32>)> = Vec::new();
+            let mut marks: Vec<(u16, u16, u16, Option<u32>, Option<u32>, Option<u32>)> = Vec::new();
             for p in scene.panes.iter() {
                 for m in &p.marks {
                     if m.row < p.sy || m.row - p.sy >= p.h || m.b < p.sx || m.a - m.a.min(p.sx) >= p.w {
                         continue;
                     }
                     let (a, b) = (m.a.max(p.sx) - p.sx, (m.b - p.sx).min(p.w - 1));
-                    marks.push((p.y + m.row - p.sy, p.x + a, p.x + b, m.fg, m.bg));
+                    marks.push((p.y + m.row - p.sy, p.x + a, p.x + b, m.fg, m.bg, m.tint));
                 }
             }
             if marks != self.prev_marks {
@@ -805,7 +811,10 @@ unsafe fn read_cells(cells: GhosttyRenderStateRowCells, rd: &mut RowData, ctx: &
                 std::mem::swap(&mut fg, &mut bg); // inverse
             }
             if let Some(m) = marks.iter().find(|m| x >= m.a && x <= m.b) {
-                (fg, bg) = (m.fg.map_or(ctx.def_fg, Rgb), m.bg.map_or(ctx.def_bg, Rgb));
+                match m.tint {
+                    Some(t) => bg = tint_bg(bg, Rgb(t)),
+                    None => (fg, bg) = (m.fg.map_or(ctx.def_fg, Rgb), m.bg.map_or(ctx.def_bg, Rgb)),
+                }
             }
             let is_cursor = ctx.cur == Some((wx, y));
             if is_cursor && ctx.focused {
