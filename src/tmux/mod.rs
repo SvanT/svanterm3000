@@ -5,22 +5,24 @@
 // tmux runs its key bindings exactly as if they were typed in a normal
 // client. See docs/control-mode-plan.md.
 //
-// tmux UI that a control client doesn't get drawn (copy mode, choose-tree,
-// menus, popups) isn't shown yet; the command prompt and confirm-before
-// get a minimal prompt in the status line, since tmux would otherwise wait
-// for typing in a prompt nobody can see.
+// tmux UI that a control client doesn't get drawn: copy mode is the app's
+// own (src/copymode.rs, a port of tmux's, run by the user's copy-mode-vi
+// bindings); the command prompt and confirm-before get a minimal prompt in
+// the status line, since tmux would otherwise wait for typing in a prompt
+// nobody can see; choose-tree, menus and popups aren't shown yet.
 pub mod layout;
 pub mod proto;
 pub mod style;
 
+use crate::copymode::{self, CopyMode, TermGrid};
 use crate::ghostty::bindings::{GHOSTTY_MODS_ALT, GHOSTTY_MODS_CTRL, GHOSTTY_MODS_SHIFT, GhosttyMods};
 use crate::ghostty::{self, RenderState, Terminal};
-use crate::panes::{Hover, Panes, Place};
+use crate::panes::{CopyMouse, Hover, Panes, Place};
 use windows::Win32::UI::Input::KeyboardAndMouse::{VK_BACK, VK_RETURN, VK_TAB};
 use crate::render::{DecorCell, PaneView, Scene};
 use layout::{Layout, Rect, Titles};
 use proto::{Line, quote, quote_text};
-use std::cell::Cell as StdCell;
+use std::cell::{Cell as StdCell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -29,13 +31,6 @@ use style::{Color, Style};
 /// A pane's program holding its screen (synchronized output) longer than
 /// this is drawn anyway.
 const HOLD_TIMEOUT: Duration = Duration::from_millis(1000);
-
-/// Lines of a pane's history loaded when it's first scrolled back (tmux
-/// takes ~30 ms for 10000 lines and ~240 ms for 100000, and holds up
-/// every client meanwhile). Until then a pane's terminal keeps no
-/// scrollback: it would go unused (the first scroll loads tmux's), and
-/// costs memory and ~25% more parsing time in a flood.
-const HISTORY: usize = 10000;
 
 pub struct Pane {
     pub term: Terminal,
@@ -56,7 +51,36 @@ pub struct Pane {
     history: bool,
     // Rows to scroll once the history is in (up is negative).
     scroll_wanted: isize,
+    // The last search in copy mode, for the next one (as tmux's).
+    last_search: Option<String>,
+    // Copy mode, if the pane is in it.
+    copy: Option<Box<Copy>>,
 }
+
+// A pane in copy mode: tmux's copy mode state, the rows read from the
+// terminal, and the output that came meanwhile (the terminal is left as it
+// was, as tmux's copy mode shows a copy of the pane).
+struct Copy {
+    mode: CopyMode,
+    cache: RefCell<HashMap<u32, Rc<copymode::Row>>>,
+    pending: Vec<u8>,
+    // More output came than PENDING_MAX: the pane's screen is captured again
+    // when copy mode ends.
+    overflow: bool,
+    // The terminal's rows of history when last read (a reload adds some).
+    hsize: u32,
+    // A double or triple click selected: copy and leave then (as tmux's
+    // binding waits 0.3 s, for another click).
+    deadline: Option<Instant>,
+    // A drag scrolled at the view's top or bottom: scroll on then, while
+    // the mouse stays (every 50 ms, as tmux's drag timer).
+    drag_at: Option<Instant>,
+    // The history is on its way; scrolls asked for meanwhile wait for it.
+    loading: bool,
+    queue: Vec<(&'static str, u32)>,
+}
+
+const PENDING_MAX: usize = 8 << 20;
 
 impl Drop for Pane {
     fn drop(&mut self) {
@@ -95,6 +119,7 @@ enum Req {
     SeedState(u32),
     PromptLabel,
     PromptInput,
+    CopyOptions,
 }
 
 #[derive(Clone, Default)]
@@ -105,14 +130,13 @@ struct Styles {
     border_active: Style,
     status: Style,
     message: Style,
-    mode: Style,
     prefix: String,
     prefix2: String,
     focus_events: bool,
 }
 
 enum PromptKind {
-    Command { template: Option<String> },
+    Command { template: Option<String>, copy: Option<CopyPrompt> },
     Confirm { command: String, key: String },
 }
 
@@ -120,6 +144,31 @@ struct Prompt {
     label: String,
     input: String,
     kind: PromptKind,
+    // command-prompt -P: shown over this pane's last row (its first with
+    // the status line on top) rather than in the status line.
+    pane: Option<u32>,
+}
+
+// A prompt opened from copy mode: its commands run there.
+#[derive(Clone, Copy)]
+struct CopyPrompt {
+    pane: u32,
+    // -N: digits only; another key ends it and then runs as a key.
+    numeric: bool,
+    // -1: one key.
+    single: bool,
+    // A search (down or up): previewed as it's typed.
+    search: Option<bool>,
+}
+
+// copy-mode-*-style.
+#[derive(Clone, Default)]
+struct CopyStyles {
+    selection: Style,
+    matched: Style,
+    current: Style,
+    mark: Style,
+    position: Style,
 }
 
 pub struct Client {
@@ -156,8 +205,11 @@ pub struct Client {
     palette: [u32; 256],
     // The link under the mouse: its pane, row and columns (inclusive).
     hover: Option<Hover>,
-    // Each scrolled-back pane's position, as shown at its top right.
-    positions: Vec<(u32, u64, u64)>,
+    // Each copy-mode pane's position, as shown at its top right.
+    positions: Vec<(u32, String)>,
+    copy_opts: copymode::Options,
+    copy_styles: CopyStyles,
+    copy_raw: String,
     // Something shown changed: draw. Panes moved: read every row again.
     changed: bool,
     pub moved: bool,
@@ -169,8 +221,12 @@ pub struct Client {
 
 // The options shown, in one format; message-style last: it can hold
 // formats with | in them.
-const STYLES: &str = "#{window-style}|#{window-active-style}|#{pane-border-style}|#{pane-active-border-style}|#{status-style}|#{prefix}|#{prefix2}|#{pane-border-status}|#{status}|#{status-position}|#{focus-events}|#{mode-style}|#{message-style}";
-const STYLE_FIELDS: usize = 13;
+const STYLES: &str = "#{window-style}|#{window-active-style}|#{pane-border-style}|#{pane-active-border-style}|#{status-style}|#{prefix}|#{prefix2}|#{pane-border-status}|#{status}|#{status-position}|#{focus-events}|#{message-style}";
+const STYLE_FIELDS: usize = 12;
+
+// Copy mode's options; word-separators last: it can hold a |.
+const COPY_OPTIONS: &str = "#{mode-keys}|#{wrap-search}|#{E:copy-mode-selection-style}|#{E:copy-mode-match-style}|#{E:copy-mode-current-match-style}|#{E:copy-mode-mark-style}|#{E:copy-mode-position-style}|#{word-separators}";
+const COPY_FIELDS: usize = 8;
 
 impl Client {
     /// `on_hold` hears of a pane's program starting to hold its screen.
@@ -204,6 +260,9 @@ impl Client {
             palette: ghostty::xterm_palette(),
             hover: None,
             positions: Vec::new(),
+            copy_opts: copymode::Options::default(),
+            copy_styles: CopyStyles::default(),
+            copy_raw: String::new(),
             changed: true,
             moved: true,
             on_hold,
@@ -225,6 +284,8 @@ impl Client {
         // Now, and when they change (tmux checks once a second).
         self.send(&format!("display-message -p '{STYLES}'"), Req::Styles);
         self.send(&format!("refresh-client -B 'svstyles::{STYLES}'"), Req::Ignore);
+        self.send(&format!("display-message -p '{COPY_OPTIONS}'"), Req::CopyOptions);
+        self.send(&format!("refresh-client -B 'svcopy::{COPY_OPTIONS}'"), Req::Ignore);
         self.send("list-keys", Req::Keys);
         self.send("list-windows -F '#{window_id} #{window_active} #{pane_id} #{window_visible_layout}'", Req::Windows);
         self.send("refresh-client -B 'svstatus::#{T:status-format[0]}'", Req::Ignore);
@@ -262,6 +323,18 @@ impl Client {
 
     fn output(&mut self, pane: u32, data: &[u8]) {
         if let Some(p) = self.panes.get_mut(&pane) {
+            if let Some(c) = p.copy.as_mut() {
+                // Copy mode shows the pane as it was: the output waits.
+                if p.seeding == 0 && !c.overflow {
+                    if c.pending.len() + data.len() > PENDING_MAX {
+                        c.overflow = true;
+                        c.pending = Vec::new();
+                    } else {
+                        c.pending.extend_from_slice(data);
+                    }
+                }
+                return;
+            }
             if p.seeding == 0 {
                 p.term.write(data);
                 self.changed = true;
@@ -341,6 +414,10 @@ impl Client {
                         let value = value.to_string();
                         self.apply_styles(&value);
                     }
+                    Some("svcopy") => {
+                        let value = value.to_string();
+                        self.apply_copy_options(&value);
+                    }
                     Some("svtitle") => {
                         let pane = h.nth(3).and_then(proto::pane_id);
                         if let Some(p) = pane.and_then(|p| self.panes.get_mut(&p)) {
@@ -384,6 +461,10 @@ impl Client {
             Req::Styles => {
                 let line = text(0);
                 self.apply_styles(&line);
+            }
+            Req::CopyOptions => {
+                let line = text(0);
+                self.apply_copy_options(&line);
             }
             Req::Keys => {
                 self.bindings.clear();
@@ -444,14 +525,35 @@ impl Client {
             Req::SeedState(id) => {
                 let state = text(0);
                 let cell = self.cell;
+                let mut queued = Vec::new();
                 if let Some(p) = self.panes.get_mut(&id) {
                     p.seeding = p.seeding.saturating_sub(1);
                     apply_seed(p, &state, cell);
-                    if p.history && p.seeding == 0 {
+                    if let Some(c) = p.copy.as_mut() {
+                        // The pane's history came in (or it was captured
+                        // again): the same text, with more above.
+                        c.cache.borrow_mut().clear();
+                        let g = TermGrid::new(&p.term, &c.cache);
+                        let hsize = copymode::Grid::hsize(&g);
+                        c.mode.regrid(&g, hsize as i64 - c.hsize as i64);
+                        c.hsize = hsize;
+                        c.pending.clear();
+                        c.overflow = false;
+                        if p.seeding == 0 && c.loading {
+                            c.loading = false;
+                            queued = std::mem::take(&mut c.queue);
+                        }
+                        p.term.set_scrolled(c.mode.oy as u64);
+                        p.scroll_wanted = 0;
+                    } else if p.history && p.seeding == 0 {
                         p.term.scroll(std::mem::take(&mut p.scroll_wanted));
                     }
                     self.changed = true;
                     self.moved = true;
+                    self.update_positions();
+                }
+                for (cmd, n) in queued {
+                    self.copy_command(id, cmd, &[], false, Some(n));
                 }
             }
             Req::PromptLabel => {
@@ -489,8 +591,7 @@ impl Client {
                 border: st(f[2], Style::default()),
                 border_active: st(f[3], Style::default()),
                 status,
-                message: st(f[12], Style::default()),
-                mode: st(f[11], Style::default()),
+                message: st(f[11], Style::default()),
                 prefix: f[5].to_string(),
                 prefix2: f[6].to_string(),
                 // A flag option: 1 in a format.
@@ -521,6 +622,33 @@ impl Client {
             self.moved = true;
             self.rebuild_decor();
         }
+    }
+
+    // Copy mode's options (the COPY_OPTIONS format's fields).
+    fn apply_copy_options(&mut self, line: &str) {
+        if line == self.copy_raw {
+            return;
+        }
+        self.copy_raw = line.to_string();
+        let f: Vec<&str> = line.splitn(COPY_FIELDS, '|').collect();
+        if f.len() < COPY_FIELDS {
+            return;
+        }
+        let st = |s: &str| {
+            let mut v = Style::default();
+            style::apply(&mut v, s, &Style::default());
+            v
+        };
+        self.copy_opts = copymode::Options { vi: f[0] != "emacs", wrap_search: f[1] == "1" || f[1] == "on", word_separators: f[7].to_string() };
+        self.copy_styles = CopyStyles { selection: st(f[2]), matched: st(f[3]), current: st(f[4]), mark: st(f[5]), position: st(f[6]) };
+        for p in self.panes.values_mut() {
+            if let Some(c) = p.copy.as_mut() {
+                c.mode.opts = self.copy_opts.clone();
+            }
+        }
+        self.changed = true;
+        self.moved = true;
+        self.rebuild_decor();
     }
 
     fn refresh_status(&mut self) {
@@ -596,6 +724,8 @@ impl Client {
             gesture: ghostty::SelectionGesture::new(),
             history: false,
             scroll_wanted: 0,
+            last_search: None,
+            copy: None,
         }
     }
 
@@ -605,18 +735,22 @@ impl Client {
         self.seed_with(id, false);
     }
 
-    // A seed, and with `history` the last HISTORY lines of tmux's history
-    // too (wrapped lines joined: the terminal wraps them again).
+    // A seed, and with `history` all of tmux's history (for copy mode, as
+    // tmux's reaches all of it: 100,000 lines of 195 columns came in ~155 ms
+    // and take ~160 MB here; 10,000 ~40 ms and ~16 MB). Until then a pane's
+    // terminal keeps no scrollback: it would go unused, and costs memory
+    // and ~25% more parsing time in a flood. Wrapped lines come joined:
+    // the terminal wraps them again.
     fn seed_with(&mut self, id: u32, history: bool) {
         let Some(p) = self.panes.get_mut(&id) else { return };
         p.seeding += 1;
         let mut line = String::new();
         if history {
-            line.push_str(&format!("capture-pane -p -e -J -S -{HISTORY} -E -1 -t %{id} ; "));
+            line.push_str(&format!("capture-pane -p -e -J -S - -E -1 -t %{id} ; "));
             self.reqs.push_back(Req::SeedHistory(id));
         }
         line.push_str(&format!(
-            "capture-pane -p -e -N -a -q -t %{id} ; capture-pane -p -e -N -t %{id} ; display-message -p -t %{id} '#{{alternate_on}} #{{cursor_x}} #{{cursor_y}} #{{cursor_flag}} #{{pane_width}} #{{pane_height}} #{{pane_private_modes}}'\n"
+            "capture-pane -p -e -N -a -q -t %{id} ; capture-pane -p -e -N -t %{id} ; display-message -p -t %{id} '#{{alternate_on}} #{{cursor_x}} #{{cursor_y}} #{{cursor_flag}} #{{pane_width}} #{{pane_height}} #{{history_limit}} #{{pane_private_modes}}'\n"
         ));
         self.out.extend_from_slice(line.as_bytes());
         self.reqs.extend([Req::SeedAlt(id), Req::SeedScreen(id), Req::SeedState(id)]);
@@ -795,25 +929,50 @@ impl Client {
                 }
             }
         }
-        // Scrolled-back panes' positions, at their top right.
-        for &(id, back, total) in &self.positions {
-            let Some(r) = self.pane_rect(id).map(|p| p.view) else { continue };
-            let text = format!("[{back}/{total}]");
+        // Copy-mode panes' positions, at their top right (none for a pane
+        // panned off its top: its first row is out of view).
+        for (id, text) in &self.positions {
+            let Some(p) = self.pane_rect(*id) else { continue };
+            let r = p.view;
             let n = text.chars().count();
-            if (r.w as usize) < n || (r.y as usize) >= rows {
+            if p.y != r.y as i32 || (p.w as usize) < n || (r.y as usize) >= rows {
                 continue;
             }
-            let x0 = (r.x + r.w) as usize - n;
+            let x0 = p.x + p.w as i32 - n as i32;
             for (i, ch) in text.chars().enumerate() {
-                d[r.y as usize * cols + x0 + i] = Some(cell(&style::Cell { ch: Some(ch), style: self.styles.mode }));
+                let x = x0 + i as i32;
+                if x >= r.x as i32 && x < (r.x + r.w) as i32 {
+                    d[r.y as usize * cols + x as usize] = Some(cell(&style::Cell { ch: Some(ch), style: self.copy_styles.position }));
+                }
             }
         }
         // The status line, or a prompt or message (over the last row when
         // the status line is off, as tmux shows them).
         self.prompt_cursor = None;
         let y = self.status_row();
-        if rows > 0 && (self.status_on || self.prompt.is_some() || self.message.is_some()) {
-            let (line, base) = if let Some(p) = &self.prompt {
+        // A pane's prompt (-P), over its last row (first, status on top).
+        let pane_prompt = self.prompt.as_ref().and_then(|p| Some((p, self.pane_rect(p.pane?)?)));
+        if let Some((p, place)) = pane_prompt {
+            let r = place.view;
+            let py = if self.status_on && self.status_top { place.y } else { place.y + place.h as i32 - 1 };
+            if py >= r.y as i32 && py < (r.y + r.h) as i32 && (py as usize) < rows {
+                let text = format!("{}{}", p.label, p.input).replace('#', "##");
+                let w: usize = p.label.chars().chain(p.input.chars()).map(style::char_width).sum();
+                let line = style::draw(&text, self.styles.message, place.w as usize);
+                let blank = style::Cell { ch: Some(' '), style: self.styles.message };
+                for i in 0..place.w as usize {
+                    let x = place.x + i as i32;
+                    if x >= r.x as i32 && x < (r.x + r.w) as i32 {
+                        d[py as usize * cols + x as usize] = Some(cell(line[i].as_ref().unwrap_or(&blank)));
+                    }
+                }
+                let cx = (place.x + w.min(place.w.saturating_sub(1) as usize) as i32).clamp(r.x as i32, (r.x + r.w).saturating_sub(1) as i32);
+                self.prompt_cursor = Some((cx as u16, py as u16));
+            }
+        }
+        let status_prompt = self.prompt.as_ref().filter(|p| p.pane.is_none());
+        if rows > 0 && (self.status_on || status_prompt.is_some() || self.message.is_some()) {
+            let (line, base) = if let Some(p) = status_prompt {
                 let text = format!("{}{}", p.label, p.input).replace('#', "##");
                 let w: usize = p.label.chars().chain(p.input.chars()).map(style::char_width).sum();
                 self.prompt_cursor = Some((w.min(cols.saturating_sub(1)) as u16, y as u16));
@@ -847,7 +1006,7 @@ impl Client {
     fn drop_hidden_history(&mut self) {
         let shown = self.shown();
         for (id, p) in self.panes.iter_mut() {
-            if p.history && p.seeding == 0 && !shown.contains(id) {
+            if p.history && p.seeding == 0 && p.copy.is_none() && !shown.contains(id) {
                 p.term.scroll_to_bottom();
                 p.term.set_scrollback(0);
                 p.history = false;
@@ -862,7 +1021,7 @@ impl Client {
         let Some(id) = self.active_pane() else { return };
         if let Some(p) = self.panes.get_mut(&id) {
             p.scroll_wanted = 0;
-            if p.term.scrolled().0 > 0 {
+            if p.copy.is_none() && p.term.scrolled().0 > 0 {
                 p.term.scroll_to_bottom();
                 self.changed = true;
                 self.update_positions();
@@ -870,16 +1029,17 @@ impl Client {
         }
     }
 
-    // Each scrolled-back pane's position: drawn at its top right (as
-    // tmux's copy mode shows it).
+    // Each copy-mode pane's position: drawn at its top right, as tmux's
+    // copy mode shows it.
     fn update_positions(&mut self) {
         let rects: Vec<u32> = self.current_layout().map_or(Vec::new(), |(l, _)| l.panes.iter().map(|(id, _)| *id).collect());
-        let mut positions: Vec<(u32, u64, u64)> = Vec::new();
+        let mut positions: Vec<(u32, String)> = Vec::new();
         for id in rects {
             if let Some(p) = self.panes.get(&id) {
-                let (back, total) = p.term.scrolled();
-                if back > 0 {
-                    positions.push((id, back, total));
+                if let Some(c) = p.copy.as_ref() {
+                    if let Some(text) = c.mode.position(&TermGrid::new(&p.term, &c.cache)) {
+                        positions.push((id, text));
+                    }
                 }
             }
         }
@@ -898,8 +1058,26 @@ impl Client {
             self.prompt_key(name);
             return;
         }
-        self.scroll_to_bottom();
+        let copy = self.active_pane().filter(|id| self.panes.get(id).is_some_and(|p| p.copy.is_some()));
+        if copy.is_none() {
+            self.scroll_to_bottom();
+        }
         let table = std::mem::replace(&mut self.table, "root".into());
+        // A pane in copy mode takes keys by copy mode's table (as tmux puts
+        // its client in the pane mode's table), the prefix aside; keys it
+        // doesn't bind do nothing.
+        if let (Some(id), "root") = (copy, table.as_str()) {
+            if name == self.styles.prefix || name == self.styles.prefix2 {
+                self.table = "prefix".into();
+                self.send(&format!("send-keys -K {}", quote(name)), Req::Ignore);
+                return;
+            }
+            let t = if self.copy_opts.vi { "copy-mode-vi" } else { "copy-mode" };
+            if let Some(cmd) = self.bindings.get(&(t.to_string(), name.to_string())).cloned() {
+                self.run_commands(&cmd, Some(id));
+            }
+            return;
+        }
         let binding = self.bindings.get(&(table.clone(), name.to_string())).cloned();
         if table == "root" && binding.is_none() && (name == self.styles.prefix || name == self.styles.prefix2) {
             self.table = "prefix".into();
@@ -914,7 +1092,14 @@ impl Client {
             match word {
                 "command-prompt" => {
                     leave_table(self);
-                    self.open_command_prompt(rest);
+                    self.open_command_prompt(&tokens(rest), None);
+                    return;
+                }
+                "copy-mode" => {
+                    leave_table(self);
+                    if let Some(id) = self.active_pane() {
+                        self.copy_mode_command(id, &tokens(rest));
+                    }
                     return;
                 }
                 "confirm-before" => {
@@ -922,7 +1107,7 @@ impl Client {
                     self.open_confirm(rest);
                     return;
                 }
-                "copy-mode" | "choose-tree" | "choose-window" | "choose-session" | "choose-client" | "choose-buffer" | "display-menu" | "display-popup" | "display-panes" | "customize-mode"
+                "choose-tree" | "choose-window" | "choose-session" | "choose-client" | "choose-buffer" | "display-menu" | "display-popup" | "display-panes" | "customize-mode"
                 | "clock-mode" | "find-window" => {
                     leave_table(self);
                     self.message = Some(format!("{word}: not shown in control mode yet"));
@@ -943,9 +1128,11 @@ impl Client {
         self.send(&format!("send-keys -K {}", quote(name)), Req::Ignore);
     }
 
-    fn open_command_prompt(&mut self, args: &str) {
-        let words = tokens(args);
+    // command-prompt's arguments; from copy mode (`copy`: its pane), the
+    // commands it runs run there.
+    fn open_command_prompt(&mut self, words: &[String], copy: Option<u32>) {
         let (mut label, mut input, mut template) = (None, None, None);
+        let mut flags = String::new();
         let mut i = 0;
         while i < words.len() {
             match words[i].as_str() {
@@ -958,18 +1145,34 @@ impl Client {
                     i += 1;
                 }
                 "-t" | "-T" => i += 1,
-                w if w.starts_with('-') && w.len() > 1 && template.is_none() => {}
+                w if w.starts_with('-') && w.len() > 1 && template.is_none() => flags.push_str(&w[1..]),
                 w => template = Some(w.to_string()),
             }
             i += 1;
         }
+        let copy = copy.map(|pane| {
+            let t = template.as_deref().unwrap_or("");
+            let search = if t.contains("search-forward") {
+                Some(true)
+            } else if t.contains("search-backward") {
+                Some(false)
+            } else {
+                None
+            };
+            CopyPrompt { pane, numeric: flags.contains('N'), single: flags.contains('1'), search }
+        });
         let first = |s: String| s.split(',').next().unwrap_or("").to_string();
         let label = label.map(first).unwrap_or_else(|| match &template {
             Some(t) => format!("({}) ", t.split_whitespace().next().unwrap_or("")),
             None => ":".into(),
         });
         let input = input.map(first).unwrap_or_default();
-        self.open_prompt(label, input, PromptKind::Command { template });
+        let pane = flags.contains('P').then(|| copy.map(|c| c.pane).or(self.active_pane())).flatten();
+        self.open_prompt(label, input, PromptKind::Command { template, copy });
+        if let Some(p) = self.prompt.as_mut() {
+            p.pane = pane;
+            self.rebuild_decor();
+        }
     }
 
     fn open_confirm(&mut self, args: &str) {
@@ -1005,12 +1208,38 @@ impl Client {
         if input.contains('#') {
             self.send(&format!("display-message -p {}", quote(&input)), Req::PromptInput);
         }
-        self.prompt = Some(Prompt { label, input, kind });
+        self.prompt = Some(Prompt { label, input, kind, pane: None });
         self.rebuild_decor();
     }
 
     fn prompt_key(&mut self, name: &str) {
         let Some(p) = self.prompt.as_mut() else { return };
+        if let PromptKind::Command { copy: Some(cp), template } = &p.kind {
+            let (cp, template) = (*cp, template.clone().unwrap_or_default());
+            // -1: the next key is the answer.
+            if cp.single {
+                self.prompt = None;
+                let ch = match name {
+                    "Space" => Some(" ".to_string()),
+                    n if n.chars().count() == 1 => Some(n.to_string()),
+                    _ => None,
+                };
+                if let Some(ch) = ch.filter(|_| !matches!(name, "Escape" | "C-c" | "C-g")) {
+                    self.run_template(&template, &ch, Some(cp.pane));
+                }
+                self.rebuild_decor();
+                return;
+            }
+            // -N: digits; any other key ends it (the count is set) and then
+            // goes on as a key.
+            if cp.numeric && !(name.len() == 1 && name.as_bytes()[0].is_ascii_digit()) {
+                let input = self.prompt.take().map(|p| p.input).unwrap_or_default();
+                self.run_template(&template, &input, Some(cp.pane));
+                self.rebuild_decor();
+                self.key_name(name);
+                return;
+            }
+        }
         if let PromptKind::Confirm { command, key } = &p.kind {
             let yes = name == key;
             let command = command.clone();
@@ -1021,20 +1250,34 @@ impl Client {
             self.rebuild_decor();
             return;
         }
+        let search = match &p.kind {
+            PromptKind::Command { copy: Some(CopyPrompt { pane, search: Some(down), .. }), .. } => Some((*pane, *down)),
+            _ => None,
+        };
         match name {
             "Enter" => {
                 let p = self.prompt.take().unwrap();
-                if let PromptKind::Command { template } = p.kind {
-                    let line = match template {
-                        Some(t) => t.replace("%%%", &p.input).replace("%%", &p.input).replace("%1", &p.input),
-                        None => p.input.clone(),
-                    };
-                    if !line.trim().is_empty() {
-                        self.send(&line, Req::User);
+                if let PromptKind::Command { template, copy } = p.kind {
+                    if let Some((pane, _)) = search {
+                        self.with_copy(pane, |m, _| m.end_preview());
+                    }
+                    match template {
+                        Some(t) => self.run_template(&t, &p.input, copy.map(|c| c.pane)),
+                        None if !p.input.trim().is_empty() => self.send(&p.input, Req::User),
+                        None => {}
                     }
                 }
+                if let Some((pane, _)) = search {
+                    self.copy_changed(pane);
+                }
             }
-            "Escape" | "C-c" | "C-g" => self.prompt = None,
+            "Escape" | "C-c" | "C-g" => {
+                self.prompt = None;
+                if let Some((pane, down)) = search {
+                    self.with_copy(pane, |m, g| m.search_preview(g, down, None));
+                    self.copy_changed(pane);
+                }
+            }
             "BSpace" | "C-h" => {
                 p.input.pop();
             }
@@ -1043,8 +1286,280 @@ impl Client {
             n if n.chars().count() == 1 => p.input.push_str(n),
             _ => {}
         }
+        // A search shows where it would go as it's typed.
+        if let (Some((pane, down)), Some(p)) = (search, self.prompt.as_ref()) {
+            let text = p.input.clone();
+            self.with_copy(pane, |m, g| m.search_preview(g, down, Some(&text)));
+            self.copy_changed(pane);
+        }
         self.rebuild_decor();
     }
+
+    // A prompt's command with its input put in: from copy mode, its words
+    // are filled in one by one (no quoting needed) and run there.
+    fn run_template(&mut self, template: &str, input: &str, copy: Option<u32>) {
+        let fill = |s: &str| s.replace("%%%", input).replace("%%", input).replace("%1", input);
+        if copy.is_some() {
+            let words: Vec<String> = tokens(template).iter().map(|w| fill(w)).collect();
+            for c in words.split(|w| w == ";") {
+                if !c.is_empty() {
+                    self.run_command(c, copy);
+                }
+            }
+        } else {
+            let line = fill(template);
+            if !line.trim().is_empty() {
+                self.send(&line, Req::User);
+            }
+        }
+    }
+
+    /// Run a key binding's commands for a pane in copy mode: copy mode's
+    /// own (send-keys -X, command-prompt, copy-mode) here, the rest in tmux.
+    fn run_commands(&mut self, cmd: &str, copy: Option<u32>) {
+        let words = tokens(cmd);
+        for c in words.split(|w| w == ";") {
+            if !c.is_empty() {
+                self.run_command(c, copy);
+            }
+        }
+    }
+
+    fn run_command(&mut self, w: &[String], copy: Option<u32>) {
+        let in_copy = copy.filter(|id| self.panes.get(id).is_some_and(|p| p.copy.is_some()));
+        match w[0].as_str() {
+            "send-keys" | "send" => {
+                let (mut x, mut f, mut n) = (false, false, None);
+                let mut i = 1;
+                while i < w.len() && w[i].starts_with('-') && w[i].len() > 1 && w[i] != "--" {
+                    let fl = &w[i][1..];
+                    for (j, ch) in fl.char_indices() {
+                        match ch {
+                            'X' => x = true,
+                            'F' => f = true,
+                            'N' | 't' | 'c' => {
+                                let v = if j + 1 < fl.len() {
+                                    fl[j + 1..].to_string()
+                                } else {
+                                    i += 1;
+                                    w.get(i).cloned().unwrap_or_default()
+                                };
+                                if ch == 'N' {
+                                    n = v.parse::<u32>().ok();
+                                }
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                    i += 1;
+                }
+                if w.get(i).is_some_and(|a| a == "--") {
+                    i += 1;
+                }
+                let args = &w[i.min(w.len())..];
+                if let Some(id) = in_copy {
+                    if x {
+                        if let Some((cmd, rest)) = args.split_first() {
+                            self.copy_command(id, cmd, rest, f, n);
+                        }
+                        return;
+                    }
+                    if args.is_empty() {
+                        // send-keys -N: the count for the next command.
+                        if let Some(n) = n {
+                            self.with_copy(id, |m, _| m.prefix = n.max(1));
+                        }
+                        return;
+                    }
+                }
+                if x {
+                    return; // not in a mode: tmux would refuse it
+                }
+                self.send(&join_words(w), Req::User);
+            }
+            "command-prompt" => self.open_command_prompt(&w[1..], in_copy),
+            "copy-mode" => {
+                if let Some(id) = copy.or(self.active_pane()) {
+                    self.copy_mode_command(id, &w[1..]);
+                }
+            }
+            _ => self.send(&join_words(w), Req::User),
+        }
+    }
+
+    // copy-mode [-deHMqu]: enter (or with -q leave) copy mode.
+    fn copy_mode_command(&mut self, id: u32, args: &[String]) {
+        let flags: String = args.iter().filter(|a| a.starts_with('-')).flat_map(|a| a[1..].chars()).collect();
+        if flags.contains('q') {
+            self.exit_copy(id);
+            return;
+        }
+        self.enter_copy(id, &flags);
+    }
+
+    /// Put a pane in copy mode (as copy-mode with `flags`: e leaves at the
+    /// bottom, u pages up, d down, H hides the position). Its history is
+    /// loaded if it isn't yet.
+    fn enter_copy(&mut self, id: u32, flags: &str) {
+        let opts = self.copy_opts.clone();
+        let Some(p) = self.panes.get_mut(&id) else { return };
+        let mut load = false;
+        if p.copy.is_none() {
+            p.scroll_wanted = 0;
+            p.term.scroll_to_bottom();
+            let (cx, cy) = p.term.cursor();
+            let cache = RefCell::new(HashMap::new());
+            let g = TermGrid::new(&p.term, &cache);
+            let hsize = copymode::Grid::hsize(&g);
+            let mut mode = CopyMode::new(&g, opts, cx as u32, cy as u32);
+            if let Some(s) = p.last_search.clone() {
+                mode.set_search_string(s);
+            }
+            mode.scroll_exit = flags.contains('e');
+            mode.hide_position = flags.contains('H');
+            load = !p.history && p.seeding == 0 && !p.term.alt_screen();
+            p.copy = Some(Box::new(Copy { mode, cache, pending: Vec::new(), overflow: false, hsize, deadline: None, drag_at: None, loading: load, queue: Vec::new() }));
+        }
+        if load {
+            self.seed_with(id, true);
+        }
+        for (f, cmd) in [('u', "page-up"), ('d', "page-down")] {
+            if flags.contains(f) {
+                self.copy_scroll(id, cmd, 1);
+            }
+        }
+        self.copy_changed(id);
+    }
+
+    // A scroll in copy mode, or once the history is in if it's loading.
+    fn copy_scroll(&mut self, id: u32, cmd: &'static str, n: u32) {
+        if let Some(c) = self.panes.get_mut(&id).and_then(|p| p.copy.as_mut()) {
+            if c.loading {
+                c.queue.push((cmd, n));
+                return;
+            }
+        }
+        self.copy_command(id, cmd, &[], false, Some(n));
+    }
+
+    /// Leave copy mode: the pane shows what came meanwhile.
+    fn exit_copy(&mut self, id: u32) {
+        let Some(p) = self.panes.get_mut(&id) else { return };
+        let Some(c) = p.copy.take() else { return };
+        if let Some(s) = c.mode.search_string() {
+            p.last_search = Some(s.to_string());
+        }
+        p.term.scroll_to_bottom();
+        if c.overflow {
+            let history = p.history;
+            self.seed_with(id, history);
+        } else if !c.pending.is_empty() {
+            p.term.write(&c.pending);
+        }
+        self.changed = true;
+        self.update_positions();
+    }
+
+    // f with the pane's copy mode and its grid.
+    fn with_copy<R>(&mut self, id: u32, f: impl FnOnce(&mut CopyMode, &TermGrid) -> R) -> Option<R> {
+        let p = self.panes.get_mut(&id)?;
+        let c = p.copy.as_mut()?;
+        let Copy { mode, cache, .. } = &mut **c;
+        let g = TermGrid::new(&p.term, cache);
+        Some(f(mode, &g))
+    }
+
+    /// Run a copy-mode command (send-keys -X `name` `args`, with -F
+    /// `format` and -N `count`) on a pane in copy mode.
+    fn copy_command(&mut self, id: u32, name: &str, args: &[String], format: bool, count: Option<u32>) {
+        // tmux parses a command's arguments: -- ends its (no) flags, as in
+        // the default search bindings' search-forward -- "%%".
+        let args = match args.split_first() {
+            Some((first, rest)) if first == "--" => rest,
+            _ => args,
+        };
+        let out = self.with_copy(id, |m, g| {
+            if let Some(n) = count {
+                m.prefix = n.max(1);
+            }
+            let args: Vec<String> = if format { args.iter().map(|a| m.expand(g, a)).collect() } else { args.to_vec() };
+            let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+            m.command(g, name, &refs)
+        });
+        let Some(out) = out else { return };
+        if let Some(text) = out.copy.as_deref() {
+            self.copy_out(text, out.append);
+        }
+        if out.refresh {
+            self.copy_refresh(id);
+        }
+        if out.cancel {
+            self.exit_copy(id);
+        } else {
+            self.copy_changed(id);
+        }
+    }
+
+    // Copy mode moved or changed: show it.
+    fn copy_changed(&mut self, id: u32) {
+        if let Some(p) = self.panes.get_mut(&id) {
+            if let Some(c) = p.copy.as_ref() {
+                p.term.set_scrolled(c.mode.oy as u64);
+            }
+        }
+        self.changed = true;
+        self.update_positions();
+    }
+
+    /// Copied text: to the clipboard and a new tmux buffer (or the newest
+    /// one, appended), as tmux's copy commands with set-clipboard.
+    fn copy_out(&mut self, text: &str, append: bool) {
+        if text.is_empty() {
+            return;
+        }
+        // Bench builds: SVNOCLIPBOARD for test scripts, which check the
+        // tmux buffer and leave the clipboard alone.
+        #[cfg(feature = "bench")]
+        let clipboard = std::env::var_os("SVNOCLIPBOARD").is_none();
+        #[cfg(not(feature = "bench"))]
+        let clipboard = true;
+        if clipboard {
+            crate::clipboard::set_text(windows::Win32::Foundation::HWND(self.hwnd as *mut _), text);
+        }
+        let chars: Vec<char> = text.chars().collect();
+        for (i, chunk) in chars.chunks(4096).enumerate() {
+            let s: String = chunk.iter().collect();
+            let a = if append || i > 0 { "-a " } else { "" };
+            self.send(&format!("set-buffer {a}-- {}", quote_text(&s)), Req::Ignore);
+        }
+    }
+
+    // refresh-now: what the pane printed since copy mode began comes in
+    // below; the view stays on its text (or at the bottom, if there).
+    fn copy_refresh(&mut self, id: u32) {
+        let Some(p) = self.panes.get_mut(&id) else { return };
+        let Some(c) = p.copy.as_mut() else { return };
+        if c.overflow {
+            let history = p.history;
+            c.loading = true;
+            self.seed_with(id, history);
+            return;
+        }
+        let pending = std::mem::take(&mut c.pending);
+        p.term.scroll_to_bottom();
+        p.term.write(&pending);
+        c.cache.borrow_mut().clear();
+        let g = TermGrid::new(&p.term, &c.cache);
+        let hsize = copymode::Grid::hsize(&g);
+        c.mode.grew_below(&g, hsize as i64 - c.hsize as i64);
+        c.hsize = hsize;
+    }
+}
+
+// Words as a tmux command line.
+fn join_words(w: &[String]) -> String {
+    w.iter().map(|s| quote(s)).collect::<Vec<_>>().join(" ")
 }
 
 impl Panes for Client {
@@ -1141,6 +1656,13 @@ impl Panes for Client {
         let mut panes: Vec<(&u32, &mut Pane)> = self.panes.iter_mut().filter(|(id, _)| rects.iter().any(|(r, _)| r == *id)).collect();
         panes.sort_by_key(|(id, _)| rects.iter().position(|(r, _)| r == *id));
         let hover = self.hover;
+        let mut copy_cursor = None;
+        let cs = self.copy_styles.clone();
+        let pal = self.palette;
+        let color = |c: Color| match c {
+            Color::Default => None,
+            c => Some(resolve(c, &pal, 0)),
+        };
         for (id, p) in panes {
             let r = rects.iter().find(|(i, _)| i == id).unwrap().1;
             let Some(pl) = place(r, offset, top, cols, pane_rows) else { continue };
@@ -1148,8 +1670,29 @@ impl Panes for Client {
             let is_active = active == Some(*id);
             let hover = hover.filter(|h| h.0 == *id && h.1 >= sy && h.1 - sy < pl.view.h).map(|(_, row, a, b)| (pl.view.y + row - sy, a, b));
             let frozen = p.held.get().is_some_and(|t| t.elapsed() < HOLD_TIMEOUT);
+            let mut marks = Vec::new();
+            if let Some(c) = p.copy.as_ref() {
+                let g = TermGrid::new(&p.term, &c.cache);
+                for s in c.mode.spans(&g) {
+                    let st = match s.kind {
+                        copymode::SpanKind::Selection => &cs.selection,
+                        copymode::SpanKind::Mark => &cs.mark,
+                        copymode::SpanKind::CurrentMatch => &cs.current,
+                        copymode::SpanKind::Match => &cs.matched,
+                    };
+                    let (mut fg, mut bg) = (color(st.fg), color(st.bg));
+                    if st.reverse {
+                        std::mem::swap(&mut fg, &mut bg);
+                    }
+                    marks.push(ghostty::Mark { row: s.row as u16, a: s.a as u16, b: s.b as u16, fg, bg });
+                }
+                let (x, y) = (c.mode.cx.min(p.size.0.saturating_sub(1) as u32) as u16, c.mode.cy as u16);
+                if is_active && !prompt && x >= sx && y >= sy && x - sx < pl.view.w && y - sy < pl.view.h {
+                    copy_cursor = Some((pl.view.x + x - sx, pl.view.y + y - sy));
+                }
+            }
+            let in_copy = p.copy.is_some();
             views.push(PaneView {
-                id: *id,
                 term: &p.term,
                 rs: &mut p.rs,
                 x: pl.view.x,
@@ -1160,17 +1703,17 @@ impl Panes for Client {
                 sy,
                 fg: if is_active { fg_act } else { fg_in },
                 bg: if is_active { bg_act } else { bg_in },
-                cursor: is_active && !prompt,
+                cursor: is_active && !prompt && !in_copy,
                 frozen,
                 hover,
-                marks: Vec::new(),
+                marks,
             });
         }
         if std::mem::take(&mut self.moved) {
             self.decor_dirty.iter_mut().for_each(|d| *d = true);
         }
         self.changed = false;
-        Scene { cols: self.cols, rows: self.rows, panes: views, decor: &self.decor, decor_dirty: &mut self.decor_dirty, cursor: self.prompt_cursor, fill: Some(0) }
+        Scene { cols: self.cols, rows: self.rows, panes: views, decor: &self.decor, decor_dirty: &mut self.decor_dirty, cursor: self.prompt_cursor.or(copy_cursor), fill: Some(0) }
     }
 
     /// Where the window's cursor is (the active pane's), to tell an echo.
@@ -1250,31 +1793,117 @@ impl Panes for Client {
         self.panes.get(&id).is_some_and(|p| !p.term.alt_screen())
     }
 
-    /// Scroll a pane through its history by `rows` (up is negative). The
-    /// first scroll back loads the history from tmux.
+    /// Scroll a pane through its history by `rows` (up is negative), in
+    /// copy mode: scrolling back enters it (leaving again at the bottom, as
+    /// copy-mode -e).
     fn scroll(&mut self, id: u32, rows: isize) {
-        let Some(p) = self.panes.get_mut(&id) else { return };
-        if p.term.alt_screen() {
-            return;
-        }
-        if !p.history || p.seeding > 0 {
-            if rows < 0 || p.scroll_wanted < 0 {
-                p.scroll_wanted = (p.scroll_wanted + rows).min(0);
-                if !p.history && p.seeding == 0 {
-                    self.seed_with(id, true);
-                }
+        let Some(p) = self.panes.get(&id) else { return };
+        if p.copy.is_none() {
+            if rows >= 0 || p.term.alt_screen() {
+                return;
             }
-            return;
+            self.enter_copy(id, "e");
         }
-        p.term.scroll(rows);
-        self.changed = true;
-        self.update_positions();
+        let (cmd, n) = if rows < 0 { ("scroll-up", -rows) } else { ("scroll-down", rows) };
+        self.copy_scroll(id, cmd, n as u32);
     }
 
-    fn load_history(&mut self, id: u32) {
-        if self.panes.get(&id).is_some_and(|p| !p.history && p.seeding == 0 && !p.term.alt_screen()) {
-            self.seed_with(id, true);
+    fn has_copy_mode(&self) -> bool {
+        true
+    }
+
+    fn in_copy(&self, id: u32) -> bool {
+        self.panes.get(&id).is_some_and(|p| p.copy.is_some())
+    }
+
+    /// The left button, as tmux's default bindings: a drag enters copy mode
+    /// (copy-mode -M) and selects, copying on release; a double or triple
+    /// click selects a word or line (entering with -H) and copies 0.3 s
+    /// later; a single click does nothing.
+    fn copy_mouse(&mut self, id: u32, ev: CopyMouse, col: u16, row: u16) {
+        let (x, y) = (col as u32, row as u32);
+        let in_copy = self.in_copy(id);
+        let set = |s: &mut Self, f: &dyn Fn(&mut Copy)| {
+            if let Some(c) = s.panes.get_mut(&id).and_then(|p| p.copy.as_mut()) {
+                f(c);
+            }
+        };
+        match ev {
+            CopyMouse::Down => {}
+            CopyMouse::Double | CopyMouse::Triple => {
+                if !in_copy {
+                    self.enter_copy(id, "H");
+                }
+                self.with_copy(id, |m, g| m.move_mouse(g, x, y));
+                self.copy_command(id, if ev == CopyMouse::Double { "select-word" } else { "select-line" }, &[], false, None);
+                let at = Instant::now() + Duration::from_millis(300);
+                set(self, &|c| c.deadline = Some(at));
+            }
+            CopyMouse::DragStart => {
+                if !in_copy {
+                    self.enter_copy(id, "");
+                }
+                set(self, &|c| c.deadline = None);
+                self.with_copy(id, |m, g| m.start_drag(g, x, y));
+                self.copy_changed(id);
+            }
+            CopyMouse::Drag => {
+                let scrolled = self.with_copy(id, |m, g| m.drag_update(g, x, y)).unwrap_or(false);
+                let at = scrolled.then(|| Instant::now() + Duration::from_millis(50));
+                set(self, &|c| c.drag_at = at);
+                self.copy_changed(id);
+            }
+            CopyMouse::DragEnd => {
+                self.with_copy(id, |m, _| m.drag_release());
+                set(self, &|c| c.drag_at = None);
+                self.copy_command(id, "copy-pipe-and-cancel", &[], false, None);
+            }
         }
+    }
+
+    /// The wheel: in copy mode 5 rows a notch; up in a pane whose program
+    /// has neither the mouse nor the alternate screen, into copy mode
+    /// (copy-mode -e: that notch only enters, as in tmux).
+    fn copy_wheel(&mut self, id: u32, notches: i32) -> bool {
+        let Some(p) = self.panes.get(&id) else { return false };
+        let mut n = notches.unsigned_abs();
+        if p.copy.is_none() {
+            if notches <= 0 || p.term.alt_screen() || p.term.mouse_tracking() {
+                return false;
+            }
+            self.enter_copy(id, "e");
+            n -= 1;
+        }
+        if n > 0 {
+            self.copy_scroll(id, if notches > 0 { "scroll-up" } else { "scroll-down" }, 5 * n);
+        }
+        true
+    }
+
+    fn copy_tick(&mut self) -> Option<Instant> {
+        let now = Instant::now();
+        let ids: Vec<u32> = self.panes.iter().filter(|(_, p)| p.copy.is_some()).map(|(id, _)| *id).collect();
+        let mut next: Option<Instant> = None;
+        for id in ids {
+            let Some(c) = self.panes.get(&id).and_then(|p| p.copy.as_ref()) else { continue };
+            let (deadline, mut drag_at) = (c.deadline, c.drag_at);
+            if deadline.is_some_and(|d| d <= now) {
+                self.copy_command(id, "copy-pipe-and-cancel", &[], false, None);
+                continue;
+            }
+            if drag_at.is_some_and(|d| d <= now) {
+                let more = self.with_copy(id, |m, g| m.drag_tick(g)).unwrap_or(false);
+                drag_at = more.then(|| now + Duration::from_millis(50));
+                if let Some(c) = self.panes.get_mut(&id).and_then(|p| p.copy.as_mut()) {
+                    c.drag_at = drag_at;
+                }
+                self.copy_changed(id);
+            }
+            for t in [deadline, drag_at].into_iter().flatten() {
+                next = Some(next.map_or(t, |n| n.min(t)));
+            }
+        }
+        next
     }
 
     /// The window got or lost the keyboard: tell the active pane, if its
@@ -1387,13 +2016,13 @@ fn resolve(c: Color, palette: &[u32; 256], default: u32) -> u32 {
 // screen (the normal one first if an alternate one is up), cursor and modes;
 // the history, if asked for, goes into the scrollback first.
 fn apply_seed(p: &mut Pane, state: &str, cell: (u32, u32)) {
-    let f: Vec<&str> = state.splitn(7, ' ').collect();
-    if f.len() < 6 {
+    let f: Vec<&str> = state.splitn(8, ' ').collect();
+    if f.len() < 7 {
         return;
     }
     let num = |i: usize| f[i].parse::<u32>().unwrap_or(0);
     let (alt, cx, cy, cursor, w, h) = (num(0) == 1, num(1), num(2), num(3) == 1, num(4) as u16, num(5) as u16);
-    let modes: Vec<u32> = f.get(6).map_or(Vec::new(), |m| m.split(',').filter_map(|v| v.trim().parse().ok()).collect());
+    let modes: Vec<u32> = f.get(7).map_or(Vec::new(), |m| m.split(',').filter_map(|v| v.trim().parse().ok()).collect());
     if (w, h) != p.size && w > 0 && h > 0 {
         p.size = (w, h);
         p.term.resize(w, h, cell.0, cell.1);
@@ -1404,7 +2033,8 @@ fn apply_seed(p: &mut Pane, state: &str, cell: (u32, u32)) {
     // it there), written from the top line by line, then scrolled off.
     p.history = false;
     let history = seed.history.filter(|_| !alt);
-    p.term.set_scrollback(if history.is_some() { HISTORY } else { 0 });
+    // As much as tmux keeps (its history-limit), as output adds more.
+    p.term.set_scrollback(if history.is_some() { (num(6) as usize).max(1) } else { 0 });
     if let Some(lines) = history {
         let mut v = Vec::new();
         for l in &lines {

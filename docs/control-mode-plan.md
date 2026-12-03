@@ -63,9 +63,10 @@ draws what tmux describes, with nothing of our own design yet.
   if typed; checked live: `C-hjkl` (the `if-shell` vim check),
   `M-h`/`M-l`, `M-+`/`M--`, prefix `M-b` + `c`. `command-prompt` and
   `confirm-before` bindings open a local prompt in the status line
-  (labels and `-I` input expanded by tmux, `%%` templates); bindings for
-  UI tmux doesn't show a control client (copy mode, choose-tree, menus,
-  popups) say so in the status line instead.
+  (labels and `-I` input expanded by tmux, `%%` templates; `-P` over the
+  pane's last row); `copy-mode` bindings open the app's copy mode (see
+  Copy mode below); bindings for other UI tmux doesn't show a control
+  client (choose-tree, menus, popups) say so in the status line instead.
 - **Paste** goes through a tmux buffer (`set-buffer` + `paste-buffer -p
   -d`, so bracketed paste follows the pane), with its quoting checked
   against tmux's own parser.
@@ -73,24 +74,19 @@ draws what tmux describes, with nothing of our own design yet.
   selects the pane under it. A pane whose program asked for the mouse (vim,
   Claude Code) gets its events, encoded for the pane's own cells and sent
   with `send-keys -H` (presses, releases, drags, wheel; motion once per
-  cell); Shift keeps the mouse local. Otherwise the left button selects
-  within the pane (drag, double and triple click), Ctrl+C copies, a click
-  opens a link and hovering underlines it.
-- **Scrollback**: the wheel (3 rows a notch) and Shift+PgUp/PgDn (a page,
-  the pane under the mouse or the active one) scroll a pane's history; in
-  an alternate screen without the mouse (less, man) the wheel sends Up/Down
-  as normal mode does. The first scroll back loads the last 10,000 lines
-  of tmux's history (`capture-pane -J`, wrapped lines joined so the pane
-  wraps them again; tmux takes ~30 ms for 10,000 lines, ~240 ms for its
-  100,000 and holds up every client meanwhile, so not the whole of it).
+  cell). Otherwise, as tmux's default mouse bindings, the wheel, a drag and
+  a double or triple click go into copy mode, and a click opens a link
+  (hovering underlines it); Shift keeps the mouse local: the app's own
+  selection, copied with Ctrl+C.
+- **Scrollback** is copy mode's: the wheel up and Shift+PgUp enter it
+  (`copy-mode -e`); in an alternate screen without the mouse (less, man)
+  the wheel sends Up/Down as normal mode does. Entering loads all of
+  tmux's history (`capture-pane -J`, wrapped lines joined so the pane
+  wraps them again; 100,000 lines of 195 columns: ~160 ms, +162 MB).
   Until then panes keep no scrollback: it would go unused, and keeping it
-  cost ~25% more parse time in a flood. The position shows at the pane's
-  top right in `mode-style`, like copy mode's. Typing or pasting returns
-  the active pane to the bottom; a reseed (resize, `%continue`) drops the
-  history and the next scroll loads it again. Only the shown window's
-  panes keep it: a window going out of view drops its panes' history
-  (~5.5 MB per 10,000 lines of a 64-column pane), so memory stays at one
-  window's worth.
+  cost ~25% more parse time in a flood. Only the shown window's panes keep
+  it: a window going out of view drops its panes' history (unless in copy
+  mode), so memory stays at one window's worth.
 - **Focus**: tmux counts a control client as always focused and sends
   `\e[I`/`\e[O` itself when panes change (with `focus-events` on); the
   window gaining or losing focus is sent to the active pane, if its program
@@ -131,14 +127,15 @@ draws what tmux describes, with nothing of our own design yet.
   passes (working set 89 MB). Before windows dropped their history when
   hidden, that came to 186 MB and grew with every window scrolled.
 
-- **Find** (Ctrl+Shift+F, in both modes): a bar at the top right; the
-  active pane's history is loaded and searched with libghostty's search
-  as the query is typed, every match in view highlighted, Enter/F3 to
-  older ones (see the README's Find).
+- **Copy mode** (2026-12-03, replacing the Ctrl+Shift+F find bar): a port
+  of tmux 3.8's copy mode (`src/copymode.rs`) run by the user's
+  `copy-mode-vi` bindings, drawn in tmux's styles, copying to the
+  clipboard and a tmux buffer; checked against tmux with
+  `tools/copymode/diff.py` (160 cases the same). See the README's Copy
+  mode.
 
-Not yet: scrolling further back than 10,000 lines, dragging borders, tmux's right-click menus and
-middle-click paste, multi-line status, copy-mode bindings (`C-f`) opening
-the app's scrollback view, and phase 2.
+Not yet: dragging borders, tmux's right-click menus and middle-click
+paste, multi-line status, regular-expression search, and phase 2.
 
 Checked live (mouse input posted to the window, a throwaway tmux server):
 reports arrive in the pane with its own coordinates (cell 5,3 as SGR
@@ -318,10 +315,11 @@ These need design choices and can come one at a time:
 
 - **Copy mode:** keyboard-first and modal, vi keys (`hjkl`, `w`/`b`,
   `v`/`V`, `y`, `/`), per pane, instant on the app's own scrollback.
-  Faithful to tmux's copy mode as the baseline, then better.
+  Faithful to tmux's copy mode as the baseline, then better. Baseline
+  done (2026-12-03, in control mode).
 - **Search:** incremental, every match highlighted in the pane's
-  scrollback, `n`/`N`, optional regex. First part done: the find bar
-  (Ctrl+Shift+F); left: `n`/`N` from copy mode, regex, all panes.
+  scrollback, `n`/`N`, optional regex. Done in copy mode as tmux does it;
+  left: regex, all panes.
 - **Hints:** one key labels URLs, paths, git hashes and IPs in the visible
   pane; typing a label copies or opens it.
 - **Prompt jumps:** with zsh marking prompts (OSC 133), jump between

@@ -71,36 +71,54 @@ With `"tmux": { "mode": "control", "session": "main" }` in `config.json`
 control-mode client (`tmux -C new-session -A -s main`) and draws the panes,
 borders, titles and status line itself, so a flooding pane can't stall the
 others. Keys go to tmux by name and run its bindings. The mouse goes to
-panes that ask for it (vim, Claude Code); elsewhere it selects within a
-pane, opens links, and the wheel or Shift+PgUp/PgDn scroll the pane's
-history (its last 10,000 lines), and Ctrl+Shift+F finds text in it (see
-Find, below). Ctrl+Shift+M switches every window between normal and
+panes that ask for it (vim, Claude Code); elsewhere a click opens a link,
+and the wheel, a drag or a double or triple click goes into copy mode as
+tmux's default mouse bindings do (see Copy mode, below; Shift keeps the
+app's own selection, copied with Ctrl+C). Ctrl+Shift+M switches every window between normal and
 control mode for this run, without editing `config.json`: the connection
 is made again with the mode's channel window and each window attaches to
 the same session the other way (content back after 124-158 ms, measured;
 almost all of it the new connection). After a switch the title says which
-mode is on. Copy mode, menus and popups aren't shown yet; see
+mode is on. Menus, popups and choose-tree aren't shown yet; see
 `docs/control-mode-plan.md`. Keypress latency, CPU and memory are
 measured with `tools\latency` (see its README).
 
-## Find
+## Copy mode (control mode)
 
-Ctrl+Shift+F opens a find bar at the window's top right for the active
-pane. Matches are highlighted as you type (black on light yellow, the
-selected one on orange, Ghostty's colors); letters match either case.
-Enter or F3 goes to the next older match and scrolls to it, Shift+Enter or
-Shift+F3 to a newer one, Backspace (Ctrl: a word) and Ctrl+V edit the
-query, Esc or Ctrl+Shift+F closes it. While it's open, keys go to the bar;
-the mouse, Ctrl+C on a selection and Shift+PgUp/PgDn work as always. In
-control mode it searches the pane's last 10,000 lines of history (loaded
-when the bar opens); in normal mode tmux holds the history, so it searches
-the screen. tmux's own copy mode (`C-f`, `prefix [`) is untouched.
+tmux doesn't show a control client its copy mode, so the app has its own:
+a port of tmux 3.8's (`src/copymode.rs`, from `window-copy.c` and
+`grid-reader.c`) driven by your bindings. The `copy-mode-vi` (or
+`copy-mode`) table comes from `list-keys`; `send-keys -X` commands run in
+the app, anything else goes to tmux. Whatever binding runs `copy-mode`
+enters it (`C-f`, `prefix [`), and so do tmux's default mouse bindings: the
+wheel up (`copy-mode -e`, leaving at the bottom; 5 rows a notch), a drag
+(selects, copies on release) and a double or triple click (a word or line,
+copied 0.3 s later). The cursor, selection, position (`[0/99946]` at the
+top right) and matches are drawn in tmux's styles (`mode-style`,
+`copy-mode-match-style`, `copy-mode-current-match-style`). `/` and `?`
+open their `command-prompt -P` over the pane's last row and show where the
+search would go as you type, with the number of results; `n`/`N`, `*`/`#`
+and the pane's last search carry on as in tmux. Copying puts the text on
+the Windows clipboard and in a new tmux buffer (`copy-pipe` commands copy
+but don't run their pipe). Output that comes while a pane is in copy mode
+is held and shown when it leaves. In normal mode tmux draws its own copy
+mode, as before.
 
-Measured (`cargo test --release search_cost -- --ignored --nocapture`, a
-200-column terminal with 10,000 lines): a new query takes 16-20 ms, then
-each frame of new output 0.35 ms (0.7 ms at worst) to keep the matches
-current; with the bar closed drawing is unchanged (render benchmark within
-noise, 0 px differ).
+Entering loads the pane's whole history (`capture-pane -J`, as tmux's copy
+mode reaches all of it), kept while its window is shown. Measured live
+(`seq | sed`, a 195-column pane): from the key to the position shown, 52 ms
+with 300 lines, 37-65 ms with 10,000 (+16 MB), 158-164 ms with 100,000
+(+162 MB). With 100,000 lines a search keystroke takes 45-145 ms until the
+screen settles, the first ~360 ms (its rows read from the terminal once);
+searching 10,000 read rows takes ~2.5 ms.
+
+`tools/copymode/diff.py` runs the same commands in tmux's copy mode (a
+throwaway server on the host) and in `src/copymode.rs` and compares the
+cursor, scroll position and copied text: all 160 cases in `cases.txt`
+match tmux 3.8. Known differences: search is plain text (tmux 3.8's
+regular-expression search only differs for text with special characters),
+the result count is exact (tmux stops counting after 200 ms), and the
+pane's top line time isn't shown.
 
 ## Renderer
 

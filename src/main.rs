@@ -18,8 +18,8 @@
 mod bench;
 mod boxdraw;
 mod clipboard;
+mod copymode;
 mod direct;
-mod find;
 mod font;
 mod gpu;
 mod presentlog;
@@ -59,10 +59,6 @@ const WM_APP_OUTPUT: u32 = WM_APP + 1;
 const WM_APP_NEW_WINDOW: u32 = WM_APP + 2;
 // Ctrl+Shift+M: every window to the other mode (normal / tmux control).
 const WM_APP_TOGGLE_MODE: u32 = WM_APP + 4;
-// Bench builds: Ctrl+Shift+F for test scripts, whose posted keys can't
-// carry modifiers.
-#[cfg(feature = "bench")]
-const WM_APP_FIND: u32 = WM_APP + 16;
 // Not in the windows crate's WindowsAndMessaging module.
 const WM_MOUSELEAVE: u32 = 0x02A3;
 // Fires if a program holds the screen (synchronized output) for too long.
@@ -80,6 +76,9 @@ const PREWARM_TIMER: usize = 4;
 // A new window stays cloaked (invisible) until its first frame is drawn; at
 // the latest this long after it was made.
 const UNCLOAK_TIMER: usize = 5;
+// Copy mode's timers (control mode: a drag held at the top or bottom, a
+// double click's copy; see Panes::copy_tick).
+const COPY_TIMER: usize = 6;
 const UNCLOAK_AFTER_MS: u32 = 500;
 const PREWARM_FIRST_MS: u32 = 1;
 const PREWARM_EVERY_MS: u32 = 10;
@@ -181,6 +180,18 @@ fn load_config() -> std::result::Result<Config, String> {
     Err("config.json not found next to svanterm3000.exe or in the working directory".into())
 }
 
+// The left button pressed for copy mode (control mode, see on_button).
+#[derive(Clone, Copy)]
+struct CopyPress {
+    pane: u32,
+    // The pane's cell pressed, and the last one dragged to.
+    at: (u16, u16),
+    last: (u16, u16),
+    // 1, 2 or 3: a single, double or triple click.
+    clicks: u8,
+    dragging: bool,
+}
+
 struct App {
     id: ssh::WindowId,
     hwnd: HWND,
@@ -239,15 +250,14 @@ struct App {
     // made a selection there: a plain click opens a link on release.
     press_cell: Option<(u16, u16)>,
     press_selected: bool,
+    // Control mode: the left button's press for copy mode, and the last
+    // press (when, the pane, its cell, the click count) to count clicks.
+    copy_press: Option<CopyPress>,
+    last_click: Option<(Instant, u32, (u16, u16), u8)>,
     // The pane the mouse buttons went down in (drags and releases go to
     // it), and the last motion reported (pane, cell or pixel, buttons).
     mouse_pane: Option<u32>,
     last_motion: Option<(u32, i32, i32, u8)>,
-    // The find bar (Ctrl+Shift+F), if open, and the decoration drawn with
-    // it: the panes' with the bar over it.
-    find: Option<find::Find>,
-    find_decor: Vec<Option<render::DecorCell>>,
-    find_dirty: Vec<bool>,
     // Bench builds: when the mode was switched, until a frame shows the
     // active pane's content (its cursor off the top left), for the trace.
     #[cfg(feature = "bench")]
@@ -374,38 +384,7 @@ impl App {
         let t0 = Instant::now();
         #[cfg(feature = "bench")]
         let (s0, m0) = (self.renderer.stats, self.fonts.misses);
-        // The find bar's pane: its size, for matches across wrapped lines.
-        let find_size = self.find.as_ref().and_then(|f| self.panes.pane_rect(f.pane)).map(|p| (p.w, p.h));
         let mut scene = self.panes.scene();
-        if let Some(f) = self.find.as_mut() {
-            let pane = f.pane;
-            for v in scene.panes.iter_mut().filter(|v| v.id == pane) {
-                let (w, h) = find_size.unwrap_or((v.w, v.h));
-                v.marks = f.marks(v.term, w, h);
-            }
-            // The bar over the decoration, on the top row (always read
-            // again: an unchanged row is left alone by its fingerprint).
-            let (cols, rows) = (scene.cols as usize, scene.rows as usize);
-            self.find_decor.clear();
-            if scene.decor.len() == cols * rows {
-                self.find_decor.extend_from_slice(scene.decor);
-            } else {
-                self.find_decor.resize(cols * rows, None);
-            }
-            self.find_dirty.clear();
-            self.find_dirty.resize(rows, false);
-            for (y, d) in scene.decor_dirty.iter_mut().enumerate().take(rows) {
-                self.find_dirty[y] = std::mem::take(d);
-            }
-            let (bar, x0, cursor) = f.bar(scene.cols);
-            if rows > 0 {
-                self.find_decor[x0 as usize..x0 as usize + bar.len()].copy_from_slice(&bar);
-                self.find_dirty[0] = true;
-            }
-            scene.decor = &self.find_decor;
-            scene.decor_dirty = &mut self.find_dirty;
-            scene.cursor = Some((cursor, 0));
-        }
         self.renderer.draw_scene(&mut scene, &mut self.fonts, full);
         drop(scene);
         #[cfg(feature = "bench")]
@@ -655,15 +634,11 @@ impl App {
         let ctrl = mods as u32 & GHOSTTY_MODS_CTRL != 0;
         let shift = mods as u32 & GHOSTTY_MODS_SHIFT != 0;
         let alt = mods as u32 & GHOSTTY_MODS_ALT != 0;
-        if vk == b'F' as u16 && ctrl && shift {
-            self.toggle_find();
-        } else if vk == b'M' as u16 && ctrl && shift {
+        if vk == b'M' as u16 && ctrl && shift {
             // Every window switches, outside this handler (see toggle_mode).
             unsafe {
                 let _ = PostMessageW(self.hwnd, WM_APP_TOGGLE_MODE, WPARAM(0), LPARAM(0));
             }
-        } else if self.find.is_some() && self.find_key(vk, ctrl, shift) {
-            return true;
         } else if vk == b'N' as u16 && ctrl && shift {
             // A new window, created outside this handler (see WM_APP_NEW_WINDOW).
             unsafe {
@@ -747,7 +722,7 @@ impl App {
                 let hit = self.panes.pane_at(col, row).map(|h| h.0);
                 self.mouse_pane = hit;
                 // Shift forces local selection, as in xterm.js.
-                self.reporting = !shift && hit.and_then(|id| self.panes.term(id)).is_some_and(|t| t.mouse_tracking());
+                self.reporting = !shift && hit.is_some_and(|id| !self.panes.in_copy(id) && self.panes.term(id).is_some_and(|t| t.mouse_tracking()));
                 if let Some(id) = hit {
                     self.panes.select(id);
                 }
@@ -778,6 +753,42 @@ impl App {
         }
         let Some(r) = self.panes.pane_rect(id) else { return };
         let (pc, pr, px, py) = pane_point(r, x, y, cw, ch);
+        // Control mode: the left button works tmux's copy mode, as tmux's
+        // default mouse bindings (Shift: the local selection, as always).
+        if down && self.buttons == 1 && !shift && self.panes.has_copy_mode() {
+            self.panes.clear_selection(None);
+            let double = std::time::Duration::from_millis(unsafe { GetDoubleClickTime() } as u64);
+            let clicks = match self.last_click {
+                Some((t, pane, at, n)) if pane == id && at == (pc, pr) && t.elapsed() < double && n < 3 => n + 1,
+                _ => 1,
+            };
+            self.last_click = Some((Instant::now(), id, (pc, pr), clicks));
+            self.copy_press = Some(CopyPress { pane: id, at: (pc, pr), last: (pc, pr), clicks, dragging: false });
+            let ev = match clicks {
+                2 => panes::CopyMouse::Double,
+                3 => panes::CopyMouse::Triple,
+                _ => panes::CopyMouse::Down,
+            };
+            self.panes.copy_mouse(id, ev, pc, pr);
+            self.copy_timer();
+            self.after_input();
+            return;
+        }
+        if !down {
+            if let Some(cp) = self.copy_press.take() {
+                if cp.dragging {
+                    self.panes.copy_mouse(cp.pane, panes::CopyMouse::DragEnd, cp.last.0, cp.last.1);
+                    self.copy_timer();
+                } else if cp.clicks == 1 && cp.at == (pc, pr) {
+                    // A plain click on a link opens it, as without copy mode.
+                    if let Some(uri) = self.panes.term(id).and_then(|t| t.link_at(pc, pr, r.w)) {
+                        open_link(&uri);
+                    }
+                }
+                self.after_input();
+                return;
+            }
+        }
         let now = self.started.elapsed().as_nanos() as u64;
         let repeat = unsafe { GetDoubleClickTime() } as u64 * 1_000_000;
         let geo = (r.w as u32, cw as u32, r.h as u32 * ch as u32);
@@ -875,7 +886,7 @@ impl App {
                 None => return,
             },
         };
-        let tracking = self.panes.term(id).is_some_and(|t| t.mouse_tracking());
+        let tracking = !self.panes.in_copy(id) && self.panes.term(id).is_some_and(|t| t.mouse_tracking());
         let shift = Self::mods() as u32 & GHOSTTY_MODS_SHIFT != 0;
         if tracking && (self.reporting || self.buttons == 0) && !(self.buttons == 0 && shift) {
             // One report per cell moved into, as xterm and tmux report (per
@@ -891,6 +902,21 @@ impl App {
                 .find(|(i, _)| self.buttons & (1 << i) != 0)
                 .map(|(_, b)| b);
             self.pane_report(id, GhosttyMouseAction_GHOSTTY_MOUSE_ACTION_MOTION, held, x, y);
+            self.after_input();
+        } else if let Some(mut cp) = self.copy_press.filter(|_| !self.reporting && self.buttons & 1 != 0) {
+            // Copy mode: dragging selects (once off the cell pressed).
+            let (pc, pr, _, _) = pane_point(r, x, y, cw, ch);
+            if (pc, pr) == cp.last {
+                return;
+            }
+            if !cp.dragging {
+                self.panes.copy_mouse(cp.pane, panes::CopyMouse::DragStart, cp.at.0, cp.at.1);
+                cp.dragging = true;
+            }
+            cp.last = (pc, pr);
+            self.copy_press = Some(cp);
+            self.panes.copy_mouse(cp.pane, panes::CopyMouse::Drag, pc, pr);
+            self.copy_timer();
             self.after_input();
         } else if !self.reporting && self.buttons & 1 != 0 {
             let (pc, pr, px, py) = pane_point(r, x, y, cw, ch);
@@ -914,6 +940,10 @@ impl App {
         let shift = Self::mods() as u32 & GHOSTTY_MODS_SHIFT != 0;
         let (col, row) = self.cell_at(x, y);
         let Some((id, _)) = self.panes.pane_at(col, row) else { return };
+        if !shift && self.panes.copy_wheel(id, notches) {
+            self.after_input();
+            return;
+        }
         let Some(t) = self.panes.term(id) else { return };
         let (tracking, alt_screen) = (t.mouse_tracking(), t.alt_screen());
         if tracking && !shift {
@@ -929,6 +959,19 @@ impl App {
             self.panes.scroll(id, -(notches as isize) * 3);
         }
         self.after_input();
+    }
+
+    // Copy mode's timers (see Panes::copy_tick): run what's due, and set
+    // COPY_TIMER for the next one.
+    fn copy_timer(&mut self) {
+        match self.panes.copy_tick() {
+            Some(t) => unsafe {
+                SetTimer(self.hwnd, COPY_TIMER, (t.saturating_duration_since(Instant::now()).as_millis() as u32).max(1), None);
+            },
+            None => unsafe {
+                let _ = KillTimer(self.hwnd, COPY_TIMER);
+            },
+        }
     }
 
     // Shift+PgUp/PgDn: a page of history in the pane under the mouse (or
@@ -967,19 +1010,12 @@ impl App {
             units.push(unit);
         }
         let text = String::from_utf16_lossy(&units);
-        if let Some(f) = self.find.as_mut() {
-            if !alt {
-                f.type_text(&text);
-                self.request_draw();
-            }
-            return;
-        }
         self.panes.text(&text, alt);
         self.after_input();
     }
 
     // The other mode (toggle_mode): new panes, and a shell for them on the
-    // new connection; what the old mode had going (find, a press, a hold)
+    // new connection; what the old mode had going (a press, a hold)
     // is dropped.
     fn switch_mode(&mut self, control: bool, exec: Option<String>, title: &HSTRING) {
         let cell = (self.fonts.cell_w as u32, self.fonts.cell_h as u32);
@@ -990,13 +1026,14 @@ impl App {
         self.held = at.held;
         self.hold_since = at.hold_since;
         self.hold_armed = at.hold_armed;
-        self.find = None;
         self.buttons = 0;
         self.reporting = false;
         self.mouse_pane = None;
         self.last_motion = None;
         self.press_cell = None;
         self.press_selected = false;
+        self.copy_press = None;
+        self.last_click = None;
         self.echo_from = None;
         #[cfg(feature = "bench")]
         {
@@ -1006,55 +1043,6 @@ impl App {
             let _ = SetWindowTextW(self.hwnd, title);
         }
         self.draw(true);
-    }
-
-    // Ctrl+Shift+F: open the find bar on the active pane (loading its
-    // history in control mode), or close it.
-    fn toggle_find(&mut self) {
-        if self.find.take().is_some() {
-            self.draw(true); // what the bar covered
-            return;
-        }
-        let Some(id) = self.panes.active_pane() else { return };
-        self.panes.load_history(id);
-        self.flush();
-        self.find = self.panes.term(id).and_then(|t| find::Find::new(id, t));
-        self.request_draw();
-    }
-
-    // A key while the find bar is open: Esc closes it, Enter / F3 go to
-    // the next older match (Shift: newer), Backspace (Ctrl: a word) and
-    // Ctrl+V edit the query. Whether it's handled here: Ctrl+C (a
-    // selection), Shift+PgUp/PgDn and Ctrl+Shift+N work as always; every
-    // other key stays here, and its WM_CHAR, if any, types into the query
-    // (control characters don't: AltGr ones like @ do).
-    fn find_key(&mut self, vk: u16, ctrl: bool, shift: bool) -> bool {
-        let Some(f) = self.find.as_mut() else { return false };
-        // Keys that also make a WM_CHAR, which is then dropped.
-        let mut chars = true;
-        if vk == VK_ESCAPE.0 {
-            self.find = None;
-            self.suppress_char = true;
-            self.draw(true);
-            return true;
-        } else if vk == VK_RETURN.0 || vk == VK_F3.0 {
-            f.step(!shift);
-            chars = vk == VK_RETURN.0;
-        } else if vk == VK_BACK.0 {
-            f.backspace(ctrl);
-        } else if vk == b'V' as u16 && ctrl && !shift {
-            if let Some(text) = clipboard::get_text(self.hwnd) {
-                f.type_text(&text);
-            }
-        } else if (vk == b'C' as u16 && ctrl && !shift && self.panes.has_selection()) || (vk == b'N' as u16 && ctrl && shift) || (shift && !ctrl && (vk == VK_PRIOR.0 || vk == VK_NEXT.0)) {
-            return false;
-        } else {
-            self.suppress_char = false;
-            return true;
-        }
-        self.suppress_char = chars;
-        self.request_draw();
-        true
     }
 }
 
@@ -1239,6 +1227,13 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 });
                 LRESULT(0)
             }
+            WM_TIMER if wp.0 == COPY_TIMER => {
+                with_app(&mut |app| {
+                    app.copy_timer();
+                    app.after_input();
+                });
+                LRESULT(0)
+            }
             WM_TIMER if wp.0 == UNCLOAK_TIMER => {
                 with_app(&mut |app| app.cloaked = false);
                 uncloak(hwnd);
@@ -1276,11 +1271,6 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             }
             WM_APP_TOGGLE_MODE => {
                 toggle_mode();
-                LRESULT(0)
-            }
-            #[cfg(feature = "bench")]
-            WM_APP_FIND => {
-                with_app(&mut |app| app.toggle_find());
                 LRESULT(0)
             }
             // The GPU renderer, made on another thread, takes over from GDI.
@@ -1627,12 +1617,11 @@ fn open_window() -> bool {
                     press_cell: None,
                     mouse_pane: None,
                     last_motion: None,
-                    find: None,
-                    find_decor: Vec::new(),
-                    find_dirty: Vec::new(),
                     #[cfg(feature = "bench")]
                     switched: None,
                     press_selected: false,
+                    copy_press: None,
+                    last_click: None,
                     cloaked: true,
                 },
             )
@@ -1787,6 +1776,18 @@ fn main() {
             }
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
+            // The characters TranslateMessage just posted for a keystroke go
+            // now: they're posted messages, so the input peek above would
+            // take a key typed after them first (a Backspace before the
+            // letters it should delete, while the app is busy).
+            if matches!(msg.message, WM_KEYDOWN | WM_SYSKEYDOWN) {
+                let mut ch = MSG::default();
+                while PeekMessageW(&mut ch, msg.hwnd, WM_CHAR, WM_DEADCHAR, PM_REMOVE).as_bool()
+                    || PeekMessageW(&mut ch, msg.hwnd, WM_SYSCHAR, WM_SYSDEADCHAR, PM_REMOVE).as_bool()
+                {
+                    DispatchMessageW(&ch);
+                }
+            }
         }
         // Dropping the shared sender ends the ssh thread.
         SHARED.with(|s| s.borrow_mut().take());

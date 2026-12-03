@@ -139,7 +139,6 @@ impl Terminal {
     }
 
     /// Columns and rows.
-    #[cfg(feature = "bench")]
     pub fn size(&self) -> (u16, u16) {
         let (mut cols, mut rows) = (0u16, 0u16);
         unsafe {
@@ -340,6 +339,68 @@ impl Terminal {
         unsafe { ghostty_terminal_scroll_viewport(self.raw, s) };
     }
 
+    /// Scroll the view to `back` rows above the bottom.
+    pub fn set_scrolled(&mut self, back: u64) {
+        let (now, _) = self.scrolled();
+        if now != back {
+            self.scroll(now as isize - back as isize);
+        }
+    }
+
+    /// Row `y` of the scrollback and screen (0: the oldest), for copy mode.
+    pub fn read_row(&self, y: u32, cols: u16) -> crate::copymode::Row {
+        unsafe {
+            let point = GhosttyPoint { tag: GhosttyPointTag_GHOSTTY_POINT_TAG_SCREEN, value: GhosttyPointValue { coordinate: GhosttyPointCoordinate { x: 0, y } } };
+            let mut base: GhosttyGridRef = std::mem::zeroed();
+            if ghostty_terminal_grid_ref(self.raw, point, &mut base) != GhosttyResult_GHOSTTY_SUCCESS {
+                return crate::copymode::Row::new(false);
+            }
+            let mut row: GhosttyRow = 0;
+            let mut wrapped = false;
+            if ghostty_grid_ref_row(&base, &mut row) == GhosttyResult_GHOSTTY_SUCCESS {
+                ghostty_row_get(row, GhosttyRowData_GHOSTTY_ROW_DATA_WRAP, &mut wrapped as *mut _ as *mut c_void);
+            }
+            let mut out = crate::copymode::Row::new(wrapped);
+            let mut cps = [0u32; 16];
+            let mut s = String::new();
+            for x in 0..cols {
+                // The row's cells are side by side in its page.
+                let r = GhosttyGridRef { node: base.node, x: base.x + x, y: base.y };
+                let mut cell: GhosttyCell = 0;
+                ghostty_grid_ref_cell(&r, &mut cell);
+                let mut wide: GhosttyCellWide = 0;
+                ghostty_cell_get(cell, GhosttyCellData_GHOSTTY_CELL_DATA_WIDE, &mut wide as *mut _ as *mut c_void);
+                if wide == GhosttyCellWide_GHOSTTY_CELL_WIDE_SPACER_TAIL {
+                    out.push_pad();
+                    continue;
+                }
+                if wide == GhosttyCellWide_GHOSTTY_CELL_WIDE_SPACER_HEAD {
+                    out.push(' ');
+                    continue;
+                }
+                let mut tag: GhosttyCellContentTag = 0;
+                ghostty_cell_get(cell, GhosttyCellData_GHOSTTY_CELL_DATA_CONTENT_TAG, &mut tag as *mut _ as *mut c_void);
+                if tag == GhosttyCellContentTag_GHOSTTY_CELL_CONTENT_CODEPOINT_GRAPHEME {
+                    let mut n = 0usize;
+                    ghostty_grid_ref_graphemes(&r, cps.as_mut_ptr(), cps.len(), &mut n);
+                    s.clear();
+                    s.extend(cps[..n.min(cps.len())].iter().filter_map(|&c| char::from_u32(c)));
+                    out.push_cluster(&s);
+                } else {
+                    let mut cp: u32 = 0;
+                    if tag == GhosttyCellContentTag_GHOSTTY_CELL_CONTENT_CODEPOINT {
+                        ghostty_cell_get(cell, GhosttyCellData_GHOSTTY_CELL_DATA_CODEPOINT, &mut cp as *mut _ as *mut c_void);
+                    }
+                    out.push(if cp == 0 { ' ' } else { char::from_u32(cp).unwrap_or(' ') });
+                }
+            }
+            if !wrapped {
+                out.trim();
+            }
+            out
+        }
+    }
+
     /// How far the view is scrolled back, in rows (0 at the bottom), and
     /// how many rows of scrollback there are.
     pub fn scrolled(&self) -> (u64, u64) {
@@ -360,116 +421,16 @@ impl Drop for Terminal {
     }
 }
 
-/// A match drawn on screen: viewport row, first and last column
-/// (inclusive), and whether it's the selected match.
+/// Cells drawn in other colors (copy mode's selection and search matches):
+/// viewport row, first and last column (inclusive), and the colors (None:
+/// the pane's default).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Mark {
     pub row: u16,
     pub a: u16,
     pub b: u16,
-    pub current: bool,
-}
-
-/// A text search through a terminal's screen and scrollback (libghostty's:
-/// ASCII letters match either case). It may outlive its terminal: calls
-/// then do nothing.
-pub struct Search {
-    raw: GhosttySearch,
-}
-
-impl Search {
-    pub fn new(term: &Terminal) -> Option<Search> {
-        let mut raw = null_mut();
-        (unsafe { ghostty_search_new(std::ptr::null(), &mut raw, term.raw) } == GhosttyResult_GHOSTTY_SUCCESS).then_some(Search { raw })
-    }
-
-    /// Look for `needle` instead (empty: nothing), from scratch unless it's
-    /// the same.
-    pub fn set_needle(&mut self, needle: &str) {
-        let s = GhosttyString { ptr: needle.as_ptr(), len: needle.len() };
-        let p = if needle.is_empty() { std::ptr::null() } else { &s as *const _ as *const c_void };
-        unsafe { ghostty_search_set(self.raw, GhosttySearchOption_GHOSTTY_SEARCH_OPT_NEEDLE, p) };
-    }
-
-    /// Catch up with the terminal (new output, a scroll).
-    pub fn run(&mut self) {
-        unsafe { ghostty_search_run(self.raw) };
-    }
-
-    /// Select the next match toward older output (`older`) or newer,
-    /// wrapping around, and scroll it into view; whether there is one.
-    pub fn select(&mut self, older: bool) -> bool {
-        let r = unsafe { if older { ghostty_search_select_next(self.raw) } else { ghostty_search_select_prev(self.raw) } };
-        r == GhosttyResult_GHOSTTY_SUCCESS
-    }
-
-    fn get<T>(&self, key: GhosttySearchData, out: &mut T) -> bool {
-        unsafe { ghostty_search_get(self.raw, key, out as *mut T as *mut c_void) == GhosttyResult_GHOSTTY_SUCCESS }
-    }
-
-    /// How many matches there are, and the selected one's place among
-    /// them (0: the newest).
-    pub fn count(&self) -> (usize, Option<usize>) {
-        let (mut total, mut index) = (0usize, 0usize);
-        self.get(GhosttySearchData_GHOSTTY_SEARCH_DATA_TOTAL_MATCHES, &mut total);
-        let selected = self.get(GhosttySearchData_GHOSTTY_SEARCH_DATA_SELECTED_INDEX, &mut index);
-        (total, selected.then_some(index))
-    }
-
-    /// The matches in the terminal's view, row by row (a match across a
-    /// wrapped line is one mark per row), as of the last run.
-    pub fn marks(&self, term: &Terminal, cols: u16, rows: u16) -> Vec<Mark> {
-        unsafe {
-            let mut buf = GhosttySelectionBuffer { ptr: null_mut(), cap: 0, len: 0 };
-            let r = ghostty_search_get(self.raw, GhosttySearchData_GHOSTTY_SEARCH_DATA_VIEWPORT_MATCHES, &mut buf as *mut _ as *mut c_void);
-            if r != GhosttyResult_GHOSTTY_OUT_OF_SPACE || buf.len == 0 {
-                return Vec::new();
-            }
-            let mut sels: Vec<GhosttySelection> = vec![std::mem::zeroed(); buf.len];
-            buf = GhosttySelectionBuffer { ptr: sels.as_mut_ptr(), cap: sels.len(), len: 0 };
-            if ghostty_search_get(self.raw, GhosttySearchData_GHOSTTY_SEARCH_DATA_VIEWPORT_MATCHES, &mut buf as *mut _ as *mut c_void) != GhosttyResult_GHOSTTY_SUCCESS {
-                return Vec::new();
-            }
-            sels.truncate(buf.len);
-            let mut current: GhosttySelection = std::mem::zeroed();
-            let has_current = self.get(GhosttySearchData_GHOSTTY_SEARCH_DATA_SELECTED_MATCH, &mut current);
-            let point = |r: &GhosttyGridRef| {
-                let mut c = GhosttyPointCoordinate { x: 0, y: 0 };
-                (ghostty_terminal_point_from_grid_ref(term.raw, r, GhosttyPointTag_GHOSTTY_POINT_TAG_VIEWPORT, &mut c) == GhosttyResult_GHOSTTY_SUCCESS).then_some(c)
-            };
-            // The selected match, by where it starts and ends.
-            let cur = if has_current { (point(&current.start), point(&current.end)) } else { (None, None) };
-            let at = |c: Option<GhosttyPointCoordinate>| c.map(|c| (c.x, c.y));
-            let mut marks = Vec::new();
-            for s in &sels {
-                // A match partly above or below the view: from its first
-                // or to its last row in view.
-                let (start, end) = (point(&s.start), point(&s.end));
-                let (x0, y0) = match start {
-                    Some(c) => (c.x, c.y),
-                    None if end.is_some() => (0, 0),
-                    None => continue,
-                };
-                let (x1, y1) = match end {
-                    Some(c) => (c.x, c.y),
-                    None => (cols.saturating_sub(1), rows.saturating_sub(1) as u32),
-                };
-                let current = has_current && at(start) == at(cur.0) && at(end) == at(cur.1) && start.is_some();
-                for y in y0..=y1.min(rows.saturating_sub(1) as u32) {
-                    let a = if y == y0 { x0 } else { 0 };
-                    let b = if y == y1 { x1 } else { cols.saturating_sub(1) };
-                    marks.push(Mark { row: y as u16, a, b, current });
-                }
-            }
-            marks
-        }
-    }
-}
-
-impl Drop for Search {
-    fn drop(&mut self) {
-        unsafe { ghostty_search_free(self.raw) }
-    }
+    pub fg: Option<u32>,
+    pub bg: Option<u32>,
 }
 
 /// A frame's worth of terminal state with dirty tracking (see render.rs).
@@ -733,38 +694,32 @@ mod tests {
     }
 
     #[test]
-    fn search_marks() {
-        let mut t = term(20, 5);
+    fn rows_for_copy_mode() {
+        use crate::copymode::Text;
+        let mut t = term(10, 3);
         t.set_scrollback(1000);
-        // Line 3 wraps: "...needle" across columns 18-19 and the next row.
-        t.write(b"one Needle\r\nnothing\r\n0123456789012345678needle\r\nlast needle\r\n");
-        let mut s = Search::new(&t).unwrap();
-        s.set_needle("needle");
-        s.run();
-        assert_eq!(s.count(), (3, None));
-        assert!(s.select(true));
-        assert_eq!(s.count(), (3, Some(0)));
-        let m = s.marks(&t, 20, 5);
-        // The first line scrolled into history (6 rows of text, 5 shown);
-        // the newest match ("last needle", row 3) is selected.
-        assert_eq!(m, [Mark { row: 1, a: 19, b: 19, current: false }, Mark { row: 2, a: 0, b: 4, current: false }, Mark { row: 3, a: 5, b: 10, current: true }]);
-        // Older: the wrapped one, then the one in history (scrolled to).
-        assert!(s.select(true));
-        assert_eq!(s.count(), (3, Some(1)));
-        assert!(s.select(true));
-        assert_eq!(s.count(), (3, Some(2)));
-        s.run();
-        assert!(s.marks(&t, 20, 5).contains(&Mark { row: 0, a: 4, b: 9, current: true }));
-        assert_eq!(t.scrolled().0, 1);
-        s.set_needle("");
-        s.run();
-        assert_eq!(s.count().0, 0);
+        // A wrapped line, a wide character, then the screen.
+        t.write("0123456789abc\r\n\u{4e2d}x\r\nlast\r\nend".as_bytes());
+        let (_, hsize) = t.scrolled();
+        assert_eq!(hsize, 2);
+        let r = t.read_row(0, 10);
+        assert!(r.wrapped);
+        assert_eq!(r.cellsize(), 10);
+        let r = t.read_row(1, 10);
+        assert!(!r.wrapped);
+        assert_eq!((r.cellsize(), r.text(2), r.text(3)), (3, Text::Char('c'), Text::Char(' ')));
+        let r = t.read_row(2, 10);
+        assert_eq!((r.text(0), r.text(1), r.text(2)), (Text::Char('\u{4e2d}'), Text::Pad, Text::Char('x')));
+        assert_eq!(t.read_row(4, 10).cellsize(), 3);
     }
 
-    // cargo test --release search_cost -- --nocapture --ignored
+    // What copy mode costs on 10,000 lines of history: reading every row
+    // (a search's first pass) and searching.
+    // cargo test --release copy_mode_cost -- --nocapture --ignored
     #[test]
     #[ignore]
-    fn search_cost() {
+    fn copy_mode_cost() {
+        use crate::copymode::{CopyMode, Options, TermGrid};
         let (cols, rows) = (200u16, 60u16);
         let mut t = term(cols, rows);
         t.set_scrollback(10000);
@@ -773,41 +728,21 @@ mod tests {
             v.extend_from_slice(format!("{i:05} the quick brown fox jumps over the lazy dog {} error: something {}\r\n", "x".repeat(i % 90), i % 7).as_bytes());
         }
         t.write(&v);
-        let mut s = Search::new(&t).unwrap();
-        for needle in ["error", "e", "zzzz", "fox jumps over"] {
-            let t0 = Instant::now();
-            s.set_needle(needle);
-            s.run();
-            let ran = t0.elapsed();
-            let t1 = Instant::now();
-            s.select(true);
-            let sel = t1.elapsed();
-            let t2 = Instant::now();
-            let m = s.marks(&t, cols, rows);
-            println!("{needle:>15}: {} matches, search {:?}, select {:?}, marks {:?} ({} marks)", s.count().0, ran, sel, t2.elapsed(), m.len());
-        }
-        s.set_needle("error");
-        s.run();
-        // New output each frame (a flood): catching up.
-        let line = b"flood line with an error in it and more text to fill the row out a bit\r\n".repeat(50);
-        let mut worst = std::time::Duration::ZERO;
-        let mut sum = std::time::Duration::ZERO;
-        for _ in 0..200 {
-            t.write(&line);
-            let t0 = Instant::now();
-            s.run();
-            let _ = s.marks(&t, cols, rows);
-            let d = t0.elapsed();
-            worst = worst.max(d);
-            sum += d;
-        }
-        println!("catch-up after 50 lines, 200 frames: mean {:?}, worst {:?}, {} matches", sum / 200, worst, s.count().0);
-        // Nothing new: the per-frame cost while idle.
+        let cache = std::cell::RefCell::new(std::collections::HashMap::new());
+        let g = TermGrid::new(&t, &cache);
         let t0 = Instant::now();
-        for _ in 0..200 {
-            s.run();
-            let _ = s.marks(&t, cols, rows);
+        for y in 0..crate::copymode::Grid::hsize(&g) + rows as u32 {
+            crate::copymode::Grid::row(&g, y);
         }
-        println!("idle frame: {:?}", t0.elapsed() / 200);
+        println!("read {} rows: {:?}", cache.borrow().len(), t0.elapsed());
+        for needle in ["error", "e", "zzzz", "fox jumps over"] {
+            let mut c = CopyMode::new(&g, Options::default(), 0, rows as u32 - 1);
+            let t0 = Instant::now();
+            c.command(&g, "search-backward", &[needle]);
+            let first = t0.elapsed();
+            let t1 = Instant::now();
+            c.command(&g, "search-again", &[]);
+            println!("{needle:>15}: {}, first {:?}, again {:?}", c.position(&g).unwrap(), first, t1.elapsed());
+        }
     }
 }

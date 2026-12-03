@@ -1,0 +1,170 @@
+# Copy mode cases for diff.py: commands separated by " ; ", each
+# "[count*]name [argument]". Each starts in a fresh copy mode at the pane's
+# cursor (bottom left, under "end of output").
+cursor-up
+3*cursor-up ; end-of-line
+cursor-up ; 5*cursor-right ; cursor-left
+2*cursor-up ; start-of-line ; 3*next-word
+2*cursor-up ; 4*next-word-end
+2*cursor-up ; end-of-line ; 3*previous-word
+2*cursor-up ; next-space ; next-space-end
+2*cursor-up ; end-of-line ; previous-space
+cursor-up ; back-to-indentation
+2*cursor-up ; back-to-indentation
+history-top
+history-top ; history-bottom
+page-up
+page-up ; page-down
+2*page-up ; halfpage-down
+halfpage-up
+halfpage-up ; halfpage-up ; cursor-down
+5*scroll-up
+5*scroll-up ; 2*scroll-down
+5*scroll-up ; top-line
+5*scroll-up ; middle-line
+5*scroll-up ; bottom-line
+10*scroll-up ; scroll-middle
+10*scroll-up ; scroll-top
+10*scroll-up ; scroll-bottom
+cursor-up ; begin-selection ; 3*cursor-up ; copy-selection
+2*cursor-up ; begin-selection ; 2*next-word ; copy-selection-and-cancel
+3*cursor-up ; select-line ; copy-selection
+3*cursor-up ; 2*select-line ; copy-selection
+3*cursor-up ; 5*cursor-right ; select-word ; copy-selection
+3*cursor-up ; begin-selection ; cursor-up ; other-end ; copy-selection
+3*cursor-up ; 3*cursor-right ; rectangle-toggle ; begin-selection ; 3*cursor-up ; 4*cursor-right ; copy-selection
+3*cursor-up ; begin-selection ; cursor-up ; clear-selection
+3*cursor-up ; begin-selection ; stop-selection ; cursor-up ; copy-selection
+3*cursor-up ; copy-end-of-line
+3*cursor-up ; 4*cursor-right ; copy-end-of-line
+3*cursor-up ; copy-line
+4*cursor-up ; 2*copy-line
+search-backward error
+search-backward error ; search-again
+search-backward error ; 3*search-again
+search-backward error ; search-reverse
+search-backward error ; search-again ; search-reverse
+search-backward Error
+search-backward ERROR
+search-backward zzzz
+search-forward fox
+search-forward fox ; search-again
+history-top ; search-forward error
+history-top ; search-forward error ; 2*search-again
+search-backward fox jumps
+search-backward-text error
+search-forward-text quick
+search-backward 中文
+search-backward ascii ; begin-selection ; 4*cursor-right ; copy-selection
+search-backward error ; begin-selection ; next-word-end ; copy-selection
+2*cursor-up ; jump-forward u
+2*cursor-up ; jump-forward u ; jump-again
+2*cursor-up ; jump-forward u ; jump-again ; jump-reverse
+2*cursor-up ; end-of-line ; jump-backward o
+2*cursor-up ; jump-to-forward t
+2*cursor-up ; end-of-line ; jump-to-backward e
+2*cursor-up ; 3*jump-forward e
+search-backward bracket ; next-matching-bracket
+search-backward paren ; previous-matching-bracket
+search-backward-text (paren ; next-matching-bracket
+search-backward nested ; previous-matching-bracket
+search-backward nested ; previous-matching-bracket ; next-matching-bracket
+search-backward second ; next-paragraph
+search-backward second ; previous-paragraph
+search-backward continues ; 2*next-paragraph
+goto-line 5
+goto-line 30
+goto-line 1000
+3*cursor-up ; set-mark ; 10*cursor-up ; jump-to-mark
+3*cursor-up ; set-mark ; 10*cursor-up ; jump-to-mark ; jump-to-mark
+search-backward 中文 ; cursor-right ; cursor-right
+search-backward 中文 ; next-word ; select-word ; copy-selection
+search-backward 中文 ; select-line ; copy-selection
+search-backward very ; cursor-down ; end-of-line
+search-backward very ; end-of-line
+search-backward very ; select-line ; copy-selection
+search-backward very ; begin-selection ; 2*cursor-down ; copy-selection
+search-backward twice ; start-of-line
+search-backward twice ; back-to-indentation
+search-backward wraps ; 3*previous-word
+search-backward edge ; 4*next-word
+search-backward edge ; next-word-end ; next-word-end ; next-word-end
+search-backward key ; 3*next-word
+search-backward key ; 3*next-word-end
+search-backward key ; selection-mode word ; begin-selection ; next-word ; copy-selection
+search-backward key ; select-word ; copy-selection
+search-backward key ; 4*cursor-right ; select-word ; copy-selection
+search-backward key ; 3*cursor-right ; select-word ; copy-selection
+cursor-up ; cursor-down-and-cancel
+5*scroll-up ; 6*scroll-down-and-cancel
+page-up ; page-down-and-cancel
+5*scroll-up ; cursor-centre-vertical
+3*cursor-up ; 10*cursor-right ; 4*cursor-up
+3*cursor-up ; end-of-line ; 2*cursor-up
+3*cursor-up ; end-of-line ; cursor-up ; cursor-down
+history-top ; cursor-up
+history-bottom ; cursor-down
+search-backward line 05 ; begin-selection ; search-backward line 02 ; copy-selection
+# Selections that extend and swap ends.
+3*cursor-up ; select-line ; 2*cursor-up ; copy-selection
+3*cursor-up ; select-line ; 2*cursor-down ; copy-selection
+3*cursor-up ; select-line ; other-end ; cursor-up ; copy-selection
+3*cursor-up ; 4*cursor-right ; begin-selection ; other-end ; cursor-down ; copy-selection
+3*cursor-up ; 4*cursor-right ; begin-selection ; 2*cursor-up ; other-end ; other-end ; next-word ; copy-selection
+3*cursor-up ; select-word ; 2*next-word ; copy-selection
+3*cursor-up ; 2*cursor-right ; select-word ; previous-word ; copy-selection
+3*cursor-up ; selection-mode line ; begin-selection ; cursor-up ; copy-selection
+3*cursor-up ; 8*cursor-right ; selection-mode word ; begin-selection ; previous-word ; copy-selection
+3*cursor-up ; 8*cursor-right ; selection-mode char ; begin-selection ; previous-word ; copy-selection
+# Rectangles, also past the end of short lines.
+5*cursor-up ; end-of-line ; rectangle-on ; begin-selection ; 3*cursor-down ; copy-selection
+5*cursor-up ; rectangle-on ; begin-selection ; 3*cursor-down ; end-of-line ; copy-selection
+5*cursor-up ; begin-selection ; rectangle-toggle ; 2*cursor-down ; 3*cursor-right ; rectangle-off ; copy-selection
+# Paging with a selection; scrolling at the ends.
+3*cursor-up ; begin-selection ; page-up ; copy-selection
+3*cursor-up ; begin-selection ; halfpage-up ; halfpage-down ; copy-selection
+history-top ; page-up ; scroll-up
+history-bottom ; 3*scroll-down
+history-top ; begin-selection ; cursor-down ; 2*next-word ; copy-selection
+history-top ; previous-word ; previous-space
+history-top ; 3*page-down ; history-top
+# Wrapped lines.
+search-backward very ; next-word ; 12*next-word ; copy-selection
+search-backward very ; 16*next-word-end
+search-backward over ; 18*previous-word
+search-backward over ; start-of-line ; end-of-line
+search-backward pane ; back-to-indentation
+search-backward pane ; cursor-up ; cursor-up ; cursor-down
+search-backward over ; 3*previous-space
+search-backward very ; jump-forward w ; 3*jump-again
+search-backward over ; jump-backward g ; 2*jump-again
+search-backward very ; begin-selection ; end-of-line ; copy-selection
+search-backward very ; copy-end-of-line
+search-backward edge ; copy-line
+# Wide characters.
+search-backward 中文 ; begin-selection ; 3*cursor-right ; copy-selection
+search-backward 字符 ; cursor-left ; cursor-left
+search-backward mixed ; 3*previous-word
+search-backward 中文 ; end-of-line ; 5*cursor-left
+search-backward 中文 ; cursor-up ; cursor-down ; 3*cursor-right ; cursor-up ; cursor-down
+# Searches.
+search-forward zzzz ; search-again
+history-top ; search-backward fox ; search-again
+search-backward Error ; search-again
+search-backward e ; 20*search-again
+search-forward line 0 ; 5*search-again ; search-reverse
+search-backward-text fox jumps ; search-again ; begin-selection ; search-again ; copy-selection
+search-backward error ; cursor-down ; search-again
+search-backward  ; cursor-up
+# Misc.
+3*cursor-up ; 4*cursor-right ; middle-line ; bottom-line ; top-line
+history-top ; bottom-line
+10*scroll-up ; cursor-centre-vertical ; 5*cursor-down
+3*cursor-up ; set-mark ; history-top ; jump-to-mark ; begin-selection ; jump-to-mark ; copy-selection
+3*cursor-up ; next-paragraph ; previous-paragraph ; previous-paragraph
+history-top ; 3*next-paragraph
+search-backward brace ; next-matching-bracket ; next-matching-bracket
+search-backward brace ; previous-matching-bracket
+search-backward end] ; previous-matching-bracket
+search-backward ) ; previous-matching-bracket
+4*cursor-up ; 5*cursor-right ; goto-line 3 ; cursor-down

@@ -23,9 +23,9 @@ pub struct Renderer {
     // The link underlined in the last frame: window row, first and last
     // window column.
     prev_hover: Option<(u16, u16, u16)>,
-    // The search matches highlighted in the last frame: window row, first
-    // and last window column, selected.
-    prev_marks: Vec<(u16, u16, u16, bool)>,
+    // The marked cells in the last frame: window row, first and last
+    // window column, colors.
+    prev_marks: Vec<(u16, u16, u16, Option<u32>, Option<u32>)>,
     // The rows of the frame being drawn (kept for their allocations).
     frame: Vec<RowData>,
     // The fingerprint of what each row of the window shows, if known.
@@ -129,11 +129,6 @@ unsafe impl Sync for CellDraw {}
 
 #[derive(Clone, Copy)]
 struct Rgb(u32);
-
-// Search matches, in Ghostty's default colors: black on light yellow, the
-// selected one on orange.
-const MATCH_BG: Rgb = Rgb(0xffe082);
-const MATCH_SELECTED_BG: Rgb = Rgb(0xf2a57e);
 
 fn selection_bg(bg: Rgb) -> Rgb {
     let mix = |v: u32| (v * 7 + 255 * 3) / 10;
@@ -410,7 +405,7 @@ impl Renderer {
     #[cfg(feature = "bench")]
     pub fn draw(&mut self, term: &Terminal, rs: &mut RenderState, fonts: &mut Fonts, hover: Option<(u16, u16, u16)>, full: bool) {
         let (cols, rows) = term.size();
-        let view = PaneView { id: 0, term, rs, x: 0, y: 0, w: cols, h: rows, sx: 0, sy: 0, fg: None, bg: None, cursor: true, frozen: false, hover, marks: Vec::new() };
+        let view = PaneView { term, rs, x: 0, y: 0, w: cols, h: rows, sx: 0, sy: 0, fg: None, bg: None, cursor: true, frozen: false, hover, marks: Vec::new() };
         let mut scene = Scene { cols, rows, panes: vec![view], decor: &[], decor_dirty: &mut [], cursor: None, fill: None };
         self.draw_scene(&mut scene, fonts, full);
     }
@@ -516,15 +511,16 @@ impl Renderer {
                     }
                 }
             }
-            // Search matches, in window cells: rows where they came or went.
-            let mut marks: Vec<(u16, u16, u16, bool)> = Vec::new();
+            // Marked cells (copy mode), in window cells: rows where they
+            // came, went or changed color.
+            let mut marks: Vec<(u16, u16, u16, Option<u32>, Option<u32>)> = Vec::new();
             for p in scene.panes.iter() {
                 for m in &p.marks {
                     if m.row < p.sy || m.row - p.sy >= p.h || m.b < p.sx || m.a - m.a.min(p.sx) >= p.w {
                         continue;
                     }
                     let (a, b) = (m.a.max(p.sx) - p.sx, (m.b - p.sx).min(p.w - 1));
-                    marks.push((p.y + m.row - p.sy, p.x + a, p.x + b, m.current));
+                    marks.push((p.y + m.row - p.sy, p.x + a, p.x + b, m.fg, m.bg));
                 }
             }
             if marks != self.prev_marks {
@@ -580,7 +576,7 @@ impl Renderer {
                             .then_some((row_sel.start_x, row_sel.end_x));
                         ghostty_render_state_row_get(p.rs.rows, GhosttyRenderStateRowData_GHOSTTY_RENDER_STATE_ROW_DATA_CELLS, &mut p.rs.cells as *mut _ as *mut c_void);
                         let n0 = rd.runs.len();
-                        // This row's search matches (marks are sorted by row).
+                        // This row's marked cells (marks are sorted by row).
                         let row = (y - top) as u16 + p.sy;
                         let first = p.marks.partition_point(|m| m.row < row);
                         let last = p.marks.partition_point(|m| m.row <= row);
@@ -679,8 +675,6 @@ impl Renderer {
 
 /// A terminal shown in part of the window (a tmux pane).
 pub struct PaneView<'a> {
-    /// Which pane (Panes' id).
-    pub id: u32,
     pub term: &'a Terminal,
     pub rs: &'a mut RenderState,
     /// Where, in window cells: the part of the pane in view.
@@ -701,7 +695,7 @@ pub struct PaneView<'a> {
     pub frozen: bool,
     /// The link under the mouse: window row, pane columns (inclusive).
     pub hover: Option<(u16, u16, u16)>,
-    /// Search matches to highlight, in the terminal's view, sorted by row.
+    /// Cells in other colors (copy mode), in the terminal's view, sorted by row.
     pub marks: Vec<Mark>,
 }
 
@@ -811,7 +805,7 @@ unsafe fn read_cells(cells: GhosttyRenderStateRowCells, rd: &mut RowData, ctx: &
                 std::mem::swap(&mut fg, &mut bg); // inverse
             }
             if let Some(m) = marks.iter().find(|m| x >= m.a && x <= m.b) {
-                (fg, bg) = (Rgb(0), if m.current { MATCH_SELECTED_BG } else { MATCH_BG });
+                (fg, bg) = (m.fg.map_or(ctx.def_fg, Rgb), m.bg.map_or(ctx.def_bg, Rgb));
             }
             let is_cursor = ctx.cur == Some((wx, y));
             if is_cursor && ctx.focused {
