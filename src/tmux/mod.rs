@@ -798,6 +798,11 @@ impl Client {
                 }
             }
         }
+        // The titles now, not at the subscription's next check (up to a
+        // second): a new pane has none, a pane moved between windows is
+        // made anew (tmux sends a subscription only when its value
+        // changes), and pane numbers in them change with the layout.
+        self.send("list-panes -s -F '#{pane_id} #{T:pane-border-format}'", Req::Titles);
         self.changed = true;
     }
 
