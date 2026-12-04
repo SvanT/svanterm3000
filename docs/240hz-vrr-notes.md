@@ -100,6 +100,39 @@ measured on this machine; the rest is from documentation (sources at the end).
   Battery + G-SYNC off: fixed 9.72 ms cycles (p10-p90 9.68-9.75), so both
   paths wait half a cycle on average.
 
+- **When the changed rows are drawn, against guarded tearing**
+  (docs/tearing-experiment.md). The measure: from the Present call to the
+  scan reaching a changed 40-row band, by where the band is (mains, 240 Hz,
+  200 samples a run; `tools/gpuprobe/bandtime.py`):
+
+  | | mean | top / middle / bottom third |
+  |---|---|---|
+  | composition swapchain (svanterm today), G-SYNC on or off | 5.2 ms | 4.0 / 5.2 / 6.5 |
+  | DXGI, G-SYNC off (2026-12-02) | 5.0 ms | 3.8 / 4.9 / 6.2 |
+  | DXGI tearing, 2 ms guard, G-SYNC off (0 cuts, half fall back) | 4.0 ms | 3.9 / 4.0 / 4.1 |
+  | DXGI tearing, 1 ms guard, G-SYNC off (1 cut in 198) | 3.1 ms | 3.1 / 3.1 / 3.2 |
+  | DXGI tearing, no guard, G-SYNC off (4 cuts in 198) | 2.8 ms | 2.7 / 2.8 / 3.0 |
+  | **DXGI, G-SYNC on** (2 runs) | **3.3-3.5 ms** | 2.0-2.4 / 3.3-3.7 / 4.6 |
+  | DXGI tearing allowed, G-SYNC on (2 runs) | 3.2-3.4 ms | 2.0-2.3 / 3.3-3.4 / 4.4 |
+
+  G-SYNC beats guarded tearing at the top and the middle. Tearing at a fixed
+  240 Hz still wins for the bottom rows (Claude Code's prompt): there the
+  scan is somewhere mid-screen when the frame comes, while with G-SYNC the
+  idle panel always starts a fresh scan from the top. That's also why the
+  two don't add up: with G-SYNC on, the panel was idle at 182-196 of 200
+  presents, so a tearing present almost always starts a fresh scan from the
+  top, the same as a normal one. Every option is within ~1-2 ms of the others;
+  all of them except the composition swapchain need a DXGI swap chain in
+  a whole-monitor window.
+  How it's measured: under G-SYNC our flip starts the scan (first scan start
+  0.2-1.5 ms after Present returned, then ~6.5 ms idle), so normal presents
+  count from that start (`bandtime.py ... 0`). PresentMon's flip times are
+  late under G-SYNC even for tearing presents (p50 1.2 ms vs scan start 0.6-0.7 ms),
+  so the G-SYNC tearing row uses the scan start too (it misses the few
+  mid-scan tears). At a fixed refresh a normal present counts from the
+  first scan start 0.5 ms after Present returned, which reproduces
+  PresentMon's flips (5.01 vs 5.00 ms).
+
 - NVIDIA driver profiles (read with `gpuprobe nvprofile app <exe>`): the
   "G-SYNC" app state is **1 (forced off) in NVIDIA's own profiles for
   chrome.exe, msedge.exe, claude.exe, Slack, Discord and Spotify**; Brave
@@ -178,6 +211,9 @@ Don't use `gpuprobe vblank` (synthetic under VRR) or `vrrprobe.ps1`
    present at once; keep the flood cap at the max refresh. Check with
    tearscan that the panel waits for our frames, that the window stays direct
    after pauses, and typing runs (`tools/latency/screen.ps1`) G-SYNC on/off.
+   Gain over today, measured: changed rows drawn 3.4 vs 5.2 ms on average
+   (bottom rows 4.6 vs 6.5). The same window with guarded tearing instead
+   (G-SYNC off) gets 3.1-4.0 ms, at the cost of the guard's rare cuts.
    Also untested: `IPresentationManager::SetPreferredPresentDuration`, the
    composition swapchain's present-duration hint, in case it brings VRR
    to the current path.
