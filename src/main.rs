@@ -124,6 +124,14 @@ fn bench_ms(var: &str) -> Option<u32> {
     }
 }
 
+// Bench builds, SVKEEPALIVE=promote: no keep-alive presents while the
+// window is on the direct path (echoes alone keep it there?), only to get
+// it there. Under G-SYNC keep-alives slower than the panel's VRR minimum
+// make it scan on its own, and echoes wait (docs/240hz-vrr-notes.md).
+fn keep_until_direct() -> bool {
+    cfg!(feature = "bench") && std::env::var_os("SVKEEPALIVE").is_some_and(|v| v == "promote")
+}
+
 fn keep_every_ms() -> u32 {
     bench_ms("SVKEEPEVERY").unwrap_or(KEEP_EVERY_MS)
 }
@@ -1269,8 +1277,9 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                     } else if app.last_present.elapsed().as_millis() as u32 >= keep_every_ms() / 2 {
                         // Off the direct path: promote, or (after a failed
                         // promotion) keep presenting anyway.
-                        let promoting = app.renderer.direct(app.frame) == Some(false) && latency_aid("SVPROMOTE") && app.start_promote();
-                        if promoting {
+                        let direct = app.renderer.direct(app.frame);
+                        let promoting = direct == Some(false) && latency_aid("SVPROMOTE") && app.start_promote();
+                        if promoting || (direct == Some(true) && keep_until_direct()) {
                         } else if app.renderer.keep_alive() {
                             app.last_present = Instant::now();
                         } else {

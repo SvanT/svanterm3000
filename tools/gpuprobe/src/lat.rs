@@ -45,6 +45,42 @@ fn qpc_ms(t: i64) -> f64 {
     t as f64 * 1000.0 / f as f64
 }
 
+// gpuprobe scantrace <monitor> <seconds> <file>: the monitor's scanline
+// (D3DKMTGetScanLine) polled for that long, written as tearscan's .scan
+// trace ("<qpc> <scanline> <in vblank>" per line), to join with another
+// program's QPC-stamped log (tools/latency/vrrtype.ps1).
+pub fn scantrace(monitor: &str, seconds: f64, path: &str) {
+    use windows::Wdk::Graphics::Direct3D::*;
+    unsafe {
+        let (_, output) = output_for(monitor);
+        let od = output.GetDesc().unwrap();
+        let mut open = D3DKMT_OPENADAPTERFROMGDIDISPLAYNAME { DeviceName: od.DeviceName, ..Default::default() };
+        assert!(D3DKMTOpenAdapterFromGdiDisplayName(&mut open).is_ok(), "D3DKMTOpenAdapterFromGdiDisplayName");
+        let mut f = 0;
+        let _ = QueryPerformanceFrequency(&mut f);
+        let end = qpc() + (seconds * f as f64) as i64;
+        let mut v: Vec<(i64, u32, u8)> = Vec::with_capacity(4_000_000);
+        while qpc() < end {
+            let mut s = D3DKMT_GETSCANLINE { hAdapter: open.hAdapter, VidPnSourceId: open.VidPnSourceId, ..Default::default() };
+            let t0 = qpc();
+            let _ = D3DKMTGetScanLine(&mut s);
+            let t1 = qpc();
+            // Keep blanking changes (exact to a poll, ~15 us) and otherwise a
+            // reading every 0.25 ms, to bound the file over minutes.
+            let t = (t0 + t1) / 2;
+            if v.last().is_none_or(|&(lt, _, b)| b != s.InVerticalBlank.0 || (t - lt) as f64 > f as f64 / 4000.0) {
+                v.push(((t0 + t1) / 2, s.ScanLine, s.InVerticalBlank.0));
+            }
+        }
+        use std::io::Write;
+        let mut w = std::io::BufWriter::new(std::fs::File::create(path).unwrap());
+        for (t, l, b) in &v {
+            writeln!(w, "{t} {l} {b}").unwrap();
+        }
+        println!("{} readings over {seconds} s -> {path}", v.len());
+    }
+}
+
 // The whole monitor and its work area.
 pub(crate) fn monitor_rects(name: &str) -> (RECT, RECT) {
     unsafe extern "system" fn each(m: HMONITOR, _: HDC, _: *mut RECT, data: LPARAM) -> BOOL {
@@ -291,11 +327,15 @@ unsafe fn setup(variant: &str, monitor: &str) -> (HWND, Show, IDXGIOutput) {
         let (whole, work) = monitor_rects(monitor);
         let (r, style) = if has("fs") { (whole, if has("nc") { WS_OVERLAPPEDWINDOW } else { WS_POPUP }) } else { (work, WS_OVERLAPPEDWINDOW) };
         let ex = if base == "gdi" || has("redir") { WINDOW_EX_STYLE(0) } else { WS_EX_NOREDIRECTIONBITMAP };
+        // noact: maximized but not brought to the foreground (G-SYNC follows
+        // the foreground window: measured 2026-12-04).
+        let style = if has("noact") { style | WS_MAXIMIZE } else { style };
         let hwnd = CreateWindowExW(ex, w!("gpuprobe-lat"), w!("SVTEST-gpuprobe-lat"), style, r.left, r.top, r.right - r.left, r.bottom - r.top, None, None, hinst, None).unwrap();
-        // max: a real maximized window; act: brought to the foreground
-        // (Windows treats only a foreground window covering the monitor as
-        // fullscreen, and may put the taskbar behind it).
-        let _ = ShowWindow(hwnd, if has("max") { SW_SHOWMAXIMIZED } else { SW_SHOWNOACTIVATE });
+        // max: a real maximized window, which ShowWindow also brings to the
+        // foreground; act: brought to the foreground (Windows treats only a
+        // foreground window covering the monitor as fullscreen, and may put
+        // the taskbar behind it).
+        let _ = ShowWindow(hwnd, if has("noact") { SW_SHOWNA } else if has("max") { SW_SHOWMAXIMIZED } else { SW_SHOWNOACTIVATE });
         if has("act") {
             SwitchToThisWindow(hwnd, true);
             let _ = SetForegroundWindow(hwnd);
@@ -815,6 +855,14 @@ pub(crate) fn comp_window(monitor: &str, variant: &str) -> Comp {
         surf.SetSourceRect(&RECT { left: 0, top: 0, right: w as i32, bottom: h as i32 }).unwrap();
         mgr.EnablePresentStatisticsKind(PresentStatisticsKind_IndependentFlipFrame, 1).unwrap();
         mgr.EnablePresentStatisticsKind(PresentStatisticsKind_CompositionFrame, 1).unwrap();
+        // "-dur<µs>[-tol<µs>]": the present-duration hint (a video player's way to
+        // ask for a matching refresh; does it bring VRR to this path?).
+        let opt = |k: &str| variant.split('-').find_map(|o| o.strip_prefix(k)).and_then(|n| n.parse::<u64>().ok());
+        if let Some(d) = opt("dur") {
+            let tol = opt("tol").unwrap_or(d / 10);
+            let r = mgr.SetPreferredPresentDuration(SystemInterruptTime { value: d * 10 }, SystemInterruptTime { value: tol * 10 });
+            println!("SetPreferredPresentDuration({d} us, tolerance {tol} us): {r:?}");
+        }
         let mut bufs = Vec::new();
         for _ in 0..3 {
             let desc = D3D11_TEXTURE2D_DESC {

@@ -512,6 +512,10 @@ fn main() {
         }
         return;
     }
+    if api == "scantrace" {
+        lat::scantrace(which, args[2].parse().unwrap(), &args[3]);
+        return;
+    }
     if api == "vblank" {
         // gpuprobe vblank <monitor> [count]: the monitor's vblank period as
         // IDXGIOutput::WaitForVBlank sees it, against the mode's refresh rate.

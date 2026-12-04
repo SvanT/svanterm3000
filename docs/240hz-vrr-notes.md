@@ -122,8 +122,9 @@ measured on this machine; the rest is from documentation (sources at the end).
   two don't add up: with G-SYNC on, the panel was idle at 182-196 of 200
   presents, so a tearing present almost always starts a fresh scan from the
   top, the same as a normal one. Every option is within ~1-2 ms of the others;
-  all of them except the composition swapchain need a DXGI swap chain in
-  a whole-monitor window.
+  all of them except the composition swapchain need a DXGI swap chain:
+  tearing in a whole-monitor window (to stay direct after pauses), G-SYNC in
+  the foreground window, maximized or whole-monitor (below).
   How it's measured: under G-SYNC our flip starts the scan (first scan start
   0.2-1.5 ms after Present returned, then ~6.5 ms idle), so normal presents
   count from that start (`bandtime.py ... 0`). PresentMon's flip times are
@@ -166,14 +167,73 @@ measured on this machine; the rest is from documentation (sources at the end).
   the overlay plane in a plain maximized window. Earlier tests: windows smaller than
   about half the monitor don't get a plane; a DXGI swap chain in a maximized
   window falls back to composition after pauses or being covered.
-- **Rendering under the taskbar:** not needed for the overlay plane itself,
-  which works in a plain maximized window with the taskbar on top. But VRR
-  only reaches a DXGI swap chain (above), and a maximized DXGI window falls
-  back to composition after pauses; a borderless window over the whole
-  monitor with `MarkFullscreenWindow(false)` kept DXGI direct (taskbar still
-  on top, grid in the work area). So with G-SYNC, the whole-monitor window
-  becomes the way to get VRR robustly (docs/tearing-experiment.md has the
-  window-handling cost).
+- **G-SYNC follows the foreground window; the window type doesn't matter.**
+  Measured 2026-12-04 (G-SYNC on, mains, DXGI flip-sequential swap chain on
+  the panel, checked before and after each run). "Panel waiting" = in
+  blanking when Present returned; with VRR it's 90%+, at a fixed 240 Hz about
+  10%:
+
+  | window | panel waiting | returned -> scan start |
+  |---|---|---|
+  | maximized window, in front, presents back to back | 57/60, 95/100 | 0.8-0.9 ms |
+  | maximized window, not in front (`noact`) | 2/60 | 2.3 ms |
+  | borderless whole-monitor window + `MarkFullscreenWindow(false)`, in front (`act`) | 55/60 | 0.9 ms |
+  | the same, not in front | 6/60 | 2.1 ms |
+  | maximized window in front, 50 / 150 ms between presents | 37/40, 31/40 | 1.1 / 0.9 ms |
+  | maximized window, 400 ms / 1 s / 7 s between presents (mostly "Composed: Flip") | 16/40, 6/25, 1/12 | 1.7-2.1 ms |
+
+  PresentMon's AllowsTearing column tells: 1 for the foreground window
+  (without the tearing flag), 0 otherwise. A first round of this said the
+  whole-monitor window gets no VRR: wrong, gpuprobe showed those windows
+  without activating them. So no taskbar trick is needed for VRR, and the
+  terminal you type in is the foreground window anyway.
+- **svanterm's DXGI presenter under G-SYNC, typing** (`tools/latency/vrrtype.ps1`:
+  posted keys, the window brought to the front, svanterm's present log
+  joined with a `gpuprobe scantrace` of the panel; echo row near the top;
+  key -> the scan that shows the echo starts, mean (p50), 2 rounds each,
+  computer idle; dev.svant.se echo ~5-6 ms of it):
+
+  | | typing, a key every 120-250 ms | keys 4-5 s apart |
+  |---|---|---|
+  | composition swapchain (today) | 8.45-8.47 (8.2-8.7) | 9.03-9.05 (9.5) |
+  | DXGI with keep-alive (SVPRESENTER=dxgi) | 8.10-8.88 (8.1-8.3) | 6.50-8.44 (6.0-7.0) |
+  | DXGI without keep-alive (SVKEEPALIVE=0) | 7.56-7.83 (7.5-8.1) | 9.11-10.53 (8.8-8.9) |
+  | DXGI, keep-alive only until direct (SVKEEPALIVE=promote) | 6.59-7.26 (6.1-6.5) | 7.04-7.62 (7.2-7.9) |
+  | DXGI, keep-alive every ~10-15 ms (SVKEEPEVERY=8; ~75/s reached) | 8.05-8.75 (8.3-8.4) | 6.74-7.11 (6.4-7.0) |
+  | DXGI, keep-alive every 150 ms (SVKEEPEVERY=150) | 7.87-8.10 (7.5) | 7.87-9.65 (8.0) |
+
+  - DXGI hands the echo over ~0.5 ms sooner (key -> present 5.2-5.5 vs
+    5.7-5.9 ms).
+  - With keep-alive, the window gets on the direct path after ~100 composed
+    presents and stays there: echoes "Hardware Composed: Independent Flip",
+    AllowsTearing=1. Keys seconds apart, after keep-alive has stopped, get
+    VRR: echo -> scan start p50 0.6-1.6 ms.
+  - While typing there is no gain. The keep-alive presents (~25-30 a second)
+    are under the panel's VRR minimum (~101 Hz), so the panel scans ~150
+    times a second on its own: only 12-13% of scans follow one of our
+    presents, and echoes wait for those scans (echo -> scan start ~3 ms,
+    even with the panel in blanking at the present).
+  - Without keep-alive the window never leaves "Composed: Flip" (keep-alive
+    also drives the promotion bursts), so there's no VRR at all. Its typing numbers
+    count from a 0 ms ready time on a fixed grid, so they are ~0.5 ms optimistic
+    against the composition swapchain's.
+  - **Echoes alone don't keep the window direct.** With keep-alive only until
+    direct, ~28 echoes in a row (5 a second) were direct, then Windows put
+    the window back to "Composed: Flip" after ~6 s, in both rounds; the
+    promotion burst (150 presents) then mostly failed while typing went on.
+    Echoes that were direct reached the scan in p50 6.0-6.1 ms (mean
+    6.3-7.1), ~2 ms sooner than today; composed ones 7.4-7.7 ms.
+  - **Presents between echoes slow the echoes, at any rate tried below the
+    panel's VRR minimum.** Keep-alive at ~75/s (the timer can't go faster
+    without a raised timer resolution) or at ~7/s: direct echoes p50 7.5-8.4,
+    no better than today. With 150 ms the window was still demoted. Below
+    ~101 Hz the panel keeps scanning on its own (cycles p50 6.8-7.4 ms) and
+    how the driver times those scans seems to depend on the recent presents:
+    not understood.
+  - svanterm's test window covers the whole monitor without being maximized
+    (IsZoomed false), and it stayed direct over 4-5 s pauses after
+    keep-alive stopped, unlike gpuprobe's maximized window (composed after
+    0.4-1 s).
 - **Refresh rate setting:** pick the fixed 240 Hz, not "Dynamic". Dynamic
   refresh rate (DRR) idles at a low rate and only raises it for inking,
   scrolling and games, which may not include a terminal's frames.
@@ -216,19 +276,52 @@ Don't use `gpuprobe vblank` (synthetic under VRR) or `vrrprobe.ps1`
 1. **G-SYNC is on as the daily setting** (decided 2026-12-04, also for the
    video player): watch for OLED flicker in apps that get VRR (VS Code,
    Brave, games).
-2. **A VRR presenter for svanterm:** a DXGI flip swap chain in a
-   borderless window over the whole monitor, `MarkFullscreenWindow(false)` so
-   the taskbar stays on top, the grid in the work area, own handling of
-   title/snapping/restore (docs/tearing-experiment.md). Echoes already
-   present at once; keep the flood cap at the max refresh. Check with
-   tearscan that the panel waits for our frames, that the window stays direct
-   after pauses, and typing runs (`tools/latency/screen.ps1`) G-SYNC on/off.
-   Gain over today, measured: changed rows drawn 3.4 vs 5.2 ms on average
+2. **A VRR presenter for svanterm:** the existing DXGI presenter
+   (SVPRESENTER=dxgi); the window must be in front (it is while typing). Measured
+   above: it gets VRR for keys seconds apart (~2.5 ms sooner than today) but
+   not while typing, because keep-alive presents put the panel into frame
+   doubling. Tried (2026-12-04, table above): keep-alive only until direct
+   (direct echoes ~2 ms sooner, but Windows demotes the window after ~6 s
+   of echoes alone), and keep-alive every ~10-15 ms or 150 ms (no gain).
+   Not solved: keeping a DXGI swap chain direct without presents that
+   disturb VRR. So no VRR presenter for now; the composition swapchain stays.
+   From the probe: changed rows drawn 3.4 vs 5.2 ms on average with VRR
    (bottom rows 4.6 vs 6.5). The same window with guarded tearing instead
    (G-SYNC off) gets 3.1-4.0 ms, at the cost of the guard's rare cuts.
-   Also untested: `IPresentationManager::SetPreferredPresentDuration`, the
-   composition swapchain's present-duration hint, in case it brings VRR
-   to the current path.
+   Tried too: `IPresentationManager::SetPreferredPresentDuration` on the
+   composition swapchain (gpuprobe `tearscan ... comp-max-dur<us>`, 150
+   samples each, G-SYNC on, mains): accepted (S_OK) with 4167, 10000 and
+   20000 us, but nothing changed. The panel stayed on fixed 4.17 ms cycles
+   (p10-p90 4.13-4.20) and was waiting at 13-14 of 150 presents, the same
+   as without the hint (11/150), while the DXGI control in the same run had
+   VRR (145/150, cycles 4.3-7.3 ms). So the composition swapchain gets no
+   VRR on this machine, hint or not.
+   Why the window is demoted: DWM has a minimum frame rate for keeping a
+   swap chain on an overlay plane. Microsoft documents a switch for it
+   ([DWM registry values](https://learn.microsoft.com/en-us/windows/win32/dwm/registry-values)):
+   `HKLM\Software\Microsoft\Windows\Dwm` `OverlayMinFPS` (DWORD) = 0
+   "disables its minimum frame rate requirement for assigning DirectX swap
+   chains to overlay planes" (Windows 11; "may be modified or removed").
+   The default rate isn't documented; community posts say ~20 fps, which
+   fits what we saw: 25-30 presents/s stayed direct, 5-12/s were demoted
+   after a few seconds. Tested 2026-12-04: set to 0 (DWORD, read back),
+   rebooted, mains, G-SYNC on, `vrrtype.ps1 -Present dxgi+promote, dxgi
+   -Rounds 2`. No change. Typing at ~5 echoes/s, the window was direct
+   for 4.9 and 5.1 s after promotion, then composed. About 2 s later it came
+   back to direct on its own at the same rate, then dropped again. Isolated keys after
+   that were composed (11 of 12) and re-promotion failed again. Normal
+   keep-alive (dxgi) was unchanged: typing 8.15-8.16, isolated 6.8-7.1 ms.
+   So on build 26300 either the value is ignored or the demotion is not
+   this frame-rate minimum. Direct echoes in the run (46 of 60) were p50
+   6.0 ms, the same ~2 ms gain as before, so the gain is there if the
+   window could stay direct.
+   Why presents between echoes cost: below the panel's minimum the driver
+   repeats frames on its own (LFC) and, per Blur Busters, starts the
+   repeats early so a new frame can still be shown in time; it times them
+   from the recent frame intervals, so keep-alives shape when the panel is
+   busy. Not documented by NVIDIA.
+   Left: all of this again on the 4K screen, whose VRR range will differ
+   from this panel's ~101-240 Hz.
 3. **When the 4K 240 Hz screen arrives:**
    - Check the monitor is on the RTX (`gpuprobe outputs`); with G-SYNC off,
      `gpuprobe vblank DISPLAY2` should say ~4.17 ms.
