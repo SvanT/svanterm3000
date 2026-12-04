@@ -133,6 +133,17 @@ measured on this machine; the rest is from documentation (sources at the end).
   first scan start 0.5 ms after Present returned, which reproduces
   PresentMon's flips (5.01 vs 5.00 ms).
 
+- **A second screen without VRR doesn't stop VRR on the panel.** Measured with
+  the Dell U2720Q (4K 60 Hz, no G-SYNC) plugged in as the main display, both
+  on the RTX, G-SYNC on, mains, 2 runs x 200, DXGI window on the panel:
+  - DXGI: Present returned -> scan start mean 0.79-0.96 ms, panel idle at
+    184-195 of 200 presents. Changed band drawn after 3.0-3.1 ms (top / middle /
+    bottom 1.8 / 3.0 / 4.1-4.4).
+  - Composition swapchain: unchanged at 2.1-2.2 ms to scan start, 5.1-5.3 ms
+    to the band.
+
+  That's the same as with the panel alone, so VRR is per screen here: the
+  other screens don't all need VRR.
 - NVIDIA driver profiles (read with `gpuprobe nvprofile app <exe>`): the
   "G-SYNC" app state is **1 (forced off) in NVIDIA's own profiles for
   chrome.exe, msedge.exe, claude.exe, Slack, Discord and Spotify**; Brave
@@ -202,9 +213,10 @@ d3d11-seq-max` then `python tools/gpuprobe/scanafter.py <tearscan .txt>`.
 Don't use `gpuprobe vblank` (synthetic under VRR) or `vrrprobe.ps1`
 (PresentMon's programmed flip times) to judge VRR.
 
-1. **Decide on G-SYNC as a daily setting** (user): watch for OLED flicker in
-   apps that get VRR (VS Code, Brave, games).
-2. **If kept on, a VRR presenter for svanterm:** a DXGI flip swap chain in a
+1. **G-SYNC is on as the daily setting** (decided 2026-12-04, also for the
+   video player): watch for OLED flicker in apps that get VRR (VS Code,
+   Brave, games).
+2. **A VRR presenter for svanterm:** a DXGI flip swap chain in a
    borderless window over the whole monitor, `MarkFullscreenWindow(false)` so
    the taskbar stays on top, the grid in the work area, own handling of
    title/snapping/restore (docs/tearing-experiment.md). Echoes already
