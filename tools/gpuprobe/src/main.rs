@@ -512,6 +512,14 @@ fn main() {
         }
         return;
     }
+    if api == "vblank" {
+        // gpuprobe vblank <monitor> [count]: the monitor's vblank period as
+        // IDXGIOutput::WaitForVBlank sees it, against the mode's refresh rate.
+        // Real at a fixed refresh (it found the 103 Hz battery rate); under
+        // VRR it stays at the nominal rate, so use tearscan's trace there.
+        lat::vblank(which, args.get(2).map_or(240, |s| s.parse().unwrap()));
+        return;
+    }
     if api == "nvprofile" {
         nvprofile::run(&args[1..]);
         return;

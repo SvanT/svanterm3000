@@ -70,6 +70,30 @@ pub(crate) fn monitor_rects(name: &str) -> (RECT, RECT) {
 }
 
 // The DXGI output (and its adapter) showing a monitor.
+// gpuprobe vblank <monitor> [count]: the vblank period WaitForVBlank sees,
+// and the refresh rate of the monitor's current mode.
+pub fn vblank(monitor: &str, count: usize) {
+    unsafe {
+        let (_, output) = output_for(monitor);
+        let name = output.GetDesc().unwrap().DeviceName;
+        let mut mode = DEVMODEW { dmSize: std::mem::size_of::<DEVMODEW>() as u16, ..Default::default() };
+        let _ = EnumDisplaySettingsW(PCWSTR(name.as_ptr()), ENUM_CURRENT_SETTINGS, &mut mode);
+        let _ = output.WaitForVBlank();
+        let mut last = qpc();
+        let mut gaps = Vec::with_capacity(count);
+        for _ in 0..count {
+            let _ = output.WaitForVBlank();
+            let t = qpc();
+            gaps.push(qpc_ms(t - last));
+            last = t;
+        }
+        let mean = gaps.iter().sum::<f64>() / gaps.len() as f64;
+        gaps.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let p = |q: f64| gaps[((gaps.len() - 1) as f64 * q) as usize];
+        println!("{monitor}: mode {}x{} at {} Hz; vblank period mean {mean:.3} ms ({:.1} Hz), min {:.3} p50 {:.3} max {:.3}", mode.dmPelsWidth, mode.dmPelsHeight, mode.dmDisplayFrequency, 1000.0 / mean, p(0.0), p(0.5), p(1.0));
+    }
+}
+
 pub(crate) fn output_for(name: &str) -> (IDXGIAdapter1, IDXGIOutput) {
     unsafe {
         let f: IDXGIFactory1 = CreateDXGIFactory1().unwrap();
@@ -673,7 +697,77 @@ pub fn promote(monitor: &str, phases: &str, variant: &str) {
 pub fn compswap(monitor: &str, phases: &str, variant: &str) {
     use windows::Win32::Graphics::CompositionSwapchain::*;
     unsafe {
-        let (adapter, _output) = output_for(monitor);
+        // Kept whole: its composition tree must live as long as the window.
+        let cw = comp_window(monitor, variant);
+        let Comp { hwnd, ctx, bufs, surf, mgr, .. } = &cw;
+        let hwnd = *hwnd;
+        let mut seen: std::collections::HashMap<u64, char> = std::collections::HashMap::new();
+        let drain = |seen: &mut std::collections::HashMap<u64, char>| {
+            while let Ok(st) = mgr.GetNextPresentStatistics() {
+                let id = st.GetPresentId();
+                let k = st.GetKind();
+                if k == PresentStatisticsKind_IndependentFlipFrame {
+                    seen.insert(id, 'H');
+                } else if k == PresentStatisticsKind_CompositionFrame {
+                    seen.entry(id).or_insert('C');
+                }
+            }
+        };
+        let mut n = 0u32;
+        let mut present = || -> u64 {
+            n += 1;
+            let g = GRAYS[(n % 2) as usize] as f32 / 255.0;
+            comp_present(ctx, bufs, surf, mgr, None, g)
+        };
+        compswap_phases(monitor, phases, hwnd, &mut present, &mut seen, &drain);
+        let _ = DestroyWindow(hwnd);
+    }
+}
+
+// A composition swapchain (presentation.h) in a window: maximized over the
+// work area, or with "fs" in the variant borderless over the whole monitor
+// ("mark": the taskbar told it isn't fullscreen). Three displayable buffers.
+pub(crate) struct Comp {
+    pub hwnd: HWND,
+    pub output: IDXGIOutput,
+    pub ctx: ID3D11DeviceContext1,
+    pub bufs: Vec<(ID3D11Texture2D, ID3D11RenderTargetView, windows::Win32::Graphics::CompositionSwapchain::IPresentationBuffer)>,
+    pub surf: windows::Win32::Graphics::CompositionSwapchain::IPresentationSurface,
+    pub mgr: windows::Win32::Graphics::CompositionSwapchain::IPresentationManager,
+    // The composition tree showing the surface: must outlive the window's use.
+    _keep: (IDCompositionDevice, IDCompositionTarget, IDCompositionVisual, windows::core::IUnknown),
+}
+
+// Fill a free buffer (all of it, or just `rect`) with gray `g` and present
+// it; returns the present id (0 if no buffer came free within 100 ms).
+pub(crate) fn comp_present(ctx: &ID3D11DeviceContext1, bufs: &[(ID3D11Texture2D, ID3D11RenderTargetView, windows::Win32::Graphics::CompositionSwapchain::IPresentationBuffer)], surf: &windows::Win32::Graphics::CompositionSwapchain::IPresentationSurface, mgr: &windows::Win32::Graphics::CompositionSwapchain::IPresentationManager, rect: Option<RECT>, g: f32) -> u64 {
+    unsafe {
+        let start = qpc();
+        loop {
+            if let Some((_, rtv, pb)) = bufs.iter().find(|b| b.2.IsAvailable().unwrap_or(0) != 0) {
+                match rect {
+                    Some(r) => ctx.ClearView(rtv, &[g, g, g, 1.0], Some(&[r])),
+                    None => ctx.ClearRenderTargetView(rtv, &[g, g, g, 1.0]),
+                }
+                ctx.Flush();
+                surf.SetBuffer(pb).unwrap();
+                let id = mgr.GetNextPresentId();
+                mgr.Present().unwrap();
+                return id;
+            }
+            if qpc_ms(qpc() - start) > 100.0 {
+                println!("  no buffer free for 100 ms");
+                return 0;
+            }
+            std::thread::sleep(std::time::Duration::from_micros(200));
+        }
+    }
+}
+
+pub(crate) fn comp_window(monitor: &str, variant: &str) -> Comp {
+    use windows::Win32::Graphics::CompositionSwapchain::*;
+    unsafe {
+        let (adapter, output) = output_for(monitor);
         let hinst: HINSTANCE = GetModuleHandleW(None).unwrap().into();
         extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
             unsafe { DefWindowProcW(h, m, w, l) }
@@ -743,39 +837,13 @@ pub fn compswap(monitor: &str, phases: &str, variant: &str) {
             let pb = mgr.AddBufferFromResource(&tex).unwrap();
             bufs.push((tex, rtv.unwrap(), pb));
         }
-        let mut seen: std::collections::HashMap<u64, char> = std::collections::HashMap::new();
-        let drain = |seen: &mut std::collections::HashMap<u64, char>| {
-            while let Ok(st) = mgr.GetNextPresentStatistics() {
-                let id = st.GetPresentId();
-                let k = st.GetKind();
-                if k == PresentStatisticsKind_IndependentFlipFrame {
-                    seen.insert(id, 'H');
-                } else if k == PresentStatisticsKind_CompositionFrame {
-                    seen.entry(id).or_insert('C');
-                }
-            }
-        };
-        let mut n = 0u32;
-        let mut present = || -> u64 {
-            n += 1;
-            let start = qpc();
-            loop {
-                if let Some((_, rtv, pb)) = bufs.iter().find(|b| b.2.IsAvailable().unwrap_or(0) != 0) {
-                    let g = GRAYS[(n % 2) as usize] as f32 / 255.0;
-                    ctx.ClearRenderTargetView(rtv, &[g, g, g, 1.0]);
-                    ctx.Flush();
-                    surf.SetBuffer(pb).unwrap();
-                    let id = mgr.GetNextPresentId();
-                    mgr.Present().unwrap();
-                    return id;
-                }
-                if qpc_ms(qpc() - start) > 100.0 {
-                    println!("  no buffer free for 100 ms");
-                    return 0;
-                }
-                std::thread::sleep(std::time::Duration::from_micros(200));
-            }
-        };
+        Comp { hwnd, output, ctx: ctx.cast().unwrap(), bufs, surf, mgr, _keep: (dc, target, visual, content) }
+    }
+}
+
+// compswap's phases (see there).
+unsafe fn compswap_phases(monitor: &str, phases: &str, hwnd: HWND, present: &mut dyn FnMut() -> u64, seen: &mut std::collections::HashMap<u64, char>, drain: impl Fn(&mut std::collections::HashMap<u64, char>)) {
+    unsafe {
         present();
         for phase in phases.split(',') {
             let (a, b) = phase.split_once(':').unwrap();
@@ -794,7 +862,7 @@ pub fn compswap(monitor: &str, phases: &str, variant: &str) {
                     let _ = SetWindowPos(hwnd, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
                     pump();
                 }
-                drain(&mut seen);
+                drain(seen);
                 println!("  {a} {count} ms");
                 continue;
             }
@@ -805,17 +873,16 @@ pub fn compswap(monitor: &str, phases: &str, variant: &str) {
                 ids.push(present());
                 let next = t + (interval / qpc_ms(1)) as i64;
                 while qpc() < next {
-                    drain(&mut seen);
+                    drain(seen);
                     pump();
                     std::thread::sleep(std::time::Duration::from_micros(500));
                 }
             }
             std::thread::sleep(std::time::Duration::from_millis(100));
-            drain(&mut seen);
+            drain(seen);
             let pattern: String = ids.iter().map(|id| *seen.get(id).unwrap_or(&'.')).collect();
             println!("    {pattern}");
         }
-        let _ = DestroyWindow(hwnd);
     }
 }
 
@@ -1118,8 +1185,33 @@ pub fn tearscan(monitor: &str, variant: &str, samples: usize) {
     use std::sync::atomic::{AtomicBool, Ordering};
     use windows::Wdk::Graphics::Direct3D::*;
     unsafe {
-        let (hwnd, show, output) = setup(variant, monitor);
-        let Show::Swap { ctx, rtv, sc, tear, .. } = &show else { unreachable!() };
+        // "comp..." variants present through the composition swapchain
+        // (the app's path; it never tears), the rest through DXGI.
+        let is_comp = variant.starts_with("comp");
+        let swap = (!is_comp).then(|| setup(variant, monitor));
+        let compw = is_comp.then(|| comp_window(monitor, variant));
+        let (hwnd, output) = match (&swap, &compw) {
+            (Some((h, _, o)), _) => (*h, o.clone()),
+            (_, Some(c)) => (c.hwnd, c.output.clone()),
+            _ => unreachable!(),
+        };
+        let tear = &match &swap {
+            Some((_, Show::Swap { tear, .. }, _)) => *tear,
+            _ => false,
+        };
+        // Fill `r` with gray `c` and present.
+        let flip = |r: RECT, c: f32, flags: DXGI_PRESENT| match (&swap, &compw) {
+            (Some((_, Show::Swap { ctx, rtv, sc, .. }, _)), _) => {
+                ctx.ClearView(rtv, &[c, c, c, 1.0], Some(&[r]));
+                let mut rects = [r];
+                let params = DXGI_PRESENT_PARAMETERS { DirtyRectsCount: 1, pDirtyRects: rects.as_mut_ptr(), pScrollRect: std::ptr::null_mut(), pScrollOffset: std::ptr::null_mut() };
+                let _ = sc.Present1(0, flags, &params);
+            }
+            (_, Some(cw)) => {
+                comp_present(&cw.ctx, &cw.bufs, &cw.surf, &cw.mgr, Some(r), c);
+            }
+            _ => unreachable!(),
+        };
         let mut rc = RECT::default();
         let _ = GetClientRect(hwnd, &mut rc);
         let mut origin = POINT::default();
@@ -1167,16 +1259,13 @@ pub fn tearscan(monitor: &str, variant: &str, samples: usize) {
         let present = |y: i32, g: u32, flags: DXGI_PRESENT| -> (i64, u32, i64, u32) {
             let c = g as f32 / 255.0;
             let r = RECT { left: 0, top: y, right: rc.right, bottom: y + band };
-            ctx.ClearView(rtv, &[c, c, c, 1.0], Some(&[r]));
-            let mut rects = [r];
-            let params = DXGI_PRESENT_PARAMETERS { DirtyRectsCount: 1, pDirtyRects: rects.as_mut_ptr(), pScrollRect: std::ptr::null_mut(), pScrollOffset: std::ptr::null_mut() };
             let scan = || {
                 let mut s = D3DKMT_GETSCANLINE { hAdapter: ha, VidPnSourceId: src, ..Default::default() };
                 let _ = D3DKMTGetScanLine(&mut s);
                 s.ScanLine
             };
             let (t0, s0) = (qpc(), scan());
-            let _ = sc.Present1(0, flags, &params);
+            flip(r, c, flags);
             let (t1, s1) = (qpc(), scan());
             (t0, s0, t1, s1)
         };

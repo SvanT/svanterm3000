@@ -177,6 +177,29 @@ pub fn run(args: &[String]) {
                 println!("0x{id:08X}: global {g}, test profile {p}");
             }
         }
+        Some("app") => {
+            // gpuprobe nvprofile app <exe name> <id> ...: the driver profile
+            // an executable belongs to (read only), and those settings in it.
+            let find_app: unsafe extern "C" fn(Session, *const u16, *mut Profile, *mut DrsApplication) -> i32 = api.f(0xEEE566B2, "DRS_FindApplicationByName");
+            let get_info: unsafe extern "C" fn(Session, Profile, *mut DrsProfile) -> i32 = api.f(0x61CD6FD6, "DRS_GetProfileInfo");
+            let mut profile = std::ptr::null_mut();
+            let mut app = zeroed::<DrsApplication>();
+            app.version = version::<DrsApplication>(4);
+            let r = unsafe { find_app(api.session, unicode(&args[1]).as_ptr(), &mut profile, &mut *app) };
+            if r != OK {
+                return println!("{}: in no profile ({r}): global settings apply", args[1]);
+            }
+            let mut info = zeroed::<DrsProfile>();
+            info.version = version::<DrsProfile>(1);
+            let name = if unsafe { get_info(api.session, profile, &mut *info) } == OK { text(&info.profile_name) } else { "?".into() };
+            println!("{}: profile \"{name}\"", args[1]);
+            for id in &args[2..] {
+                let id = number(id);
+                // Location 0: set in this profile; otherwise inherited.
+                let v = api.setting(profile, id).map_or("not set".into(), |v| format!("0x{:X}{}", v.0, if v.1 == 0 { " (this profile)" } else { " (inherited)" }));
+                println!("  0x{id:08X}: {v}");
+            }
+        }
         Some("set") => {
             let exe = std::fs::canonicalize(&args[1]).expect("exe path").to_string_lossy().trim_start_matches(r"\\?\").to_string();
             let profile = api.profile().unwrap_or_else(|| {
