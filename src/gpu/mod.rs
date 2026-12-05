@@ -555,6 +555,9 @@ impl Grid {
             crate::presentlog::keep_alive(true);
             self.backend.keep_alive(&f);
             crate::presentlog::keep_alive(false);
+        } else {
+            // A draw is owed: no keep-alive (the next draw presents).
+            crate::presentlog::mark("keep-dirty");
         }
     }
 

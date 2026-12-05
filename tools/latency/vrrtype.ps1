@@ -23,12 +23,16 @@ param(
     [int]$Typing = 60,
     [int]$Isolated = 12,
     [int[]]$Covers = @(),
-    [ValidateSet('idle', 'flood')][string]$Scenario = 'idle',
+    [ValidateSet('idle', 'flood', 'silent')][string]$Scenario = 'idle',
     # With -Covers: minimize the window for that long instead of covering it.
     [switch]$Minimize,
     [string]$Monitor = 'DISPLAY1',
     # Also log present modes (PresentMon 2.x; no admin needed with a session name).
-    [string]$PresentMon
+    [string]$PresentMon,
+    # Diagnostics for refused promotions: PresentMon logs every process, and
+    # after each switch back the visible windows above this one that overlap
+    # it are written to <base>.above.
+    [switch]$Diag
 )
 . "$PSScriptRoot\common.ps1"
 Add-Type -TypeDefinition @'
@@ -46,6 +50,37 @@ public static class VrrType {
     [StructLayout(LayoutKind.Sequential)] public struct RECT { public int L, T, R, B; }
     [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
     [DllImport("user32.dll")] public static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra);
+    delegate bool EnumProc(IntPtr h, IntPtr l);
+    [DllImport("user32.dll")] static extern bool EnumWindows(EnumProc f, IntPtr l);
+    [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
+    [DllImport("user32.dll")] static extern int GetWindowLong(IntPtr h, int i);
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr h, System.Text.StringBuilder s, int n);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowText(IntPtr h, System.Text.StringBuilder s, int n);
+    [DllImport("dwmapi.dll")] static extern int DwmGetWindowAttribute(IntPtr h, int a, out int v, int n);
+    [DllImport("dwmapi.dll")] static extern int DwmGetWindowAttribute(IntPtr h, int a, out RECT v, int n);
+    // Visible, uncloaked windows above `target` in z-order (EnumWindows goes
+    // top first) whose frame overlaps it: one line each.
+    public static string Above(IntPtr target) {
+        RECT t; DwmGetWindowAttribute(target, 9, out t, 16); // DWMWA_EXTENDED_FRAME_BOUNDS
+        var sb = new System.Text.StringBuilder();
+        EnumWindows((h, l) => {
+            if (h == target) return false;
+            if (!IsWindowVisible(h)) return true;
+            int cloaked; DwmGetWindowAttribute(h, 14, out cloaked, 4);
+            if (cloaked != 0) return true;
+            RECT r; if (DwmGetWindowAttribute(h, 9, out r, 16) != 0) GetWindowRect(h, out r);
+            if (r.R <= t.L || r.L >= t.R || r.B <= t.T || r.T >= t.B || r.R - r.L <= 0 || r.B - r.T <= 0) return true;
+            uint pid; GetWindowThreadProcessId(h, out pid);
+            string proc = "?"; try { proc = System.Diagnostics.Process.GetProcessById((int)pid).ProcessName; } catch {}
+            var c = new System.Text.StringBuilder(256); GetClassName(h, c, 256);
+            var w = new System.Text.StringBuilder(256); GetWindowText(h, w, 256);
+            sb.AppendFormat("{0} pid {1} class '{2}' title '{3}' at {4},{5} {6}x{7} exstyle 0x{8:x}", proc, pid, c, w, r.L, r.T, r.R - r.L, r.B - r.T, GetWindowLong(h, -20));
+            sb.AppendLine();
+            return true;
+        }, IntPtr.Zero);
+        return sb.ToString();
+    }
 }
 '@
 $probe = Join-Path $Root 'tools\gpuprobe\target\release\gpuprobe.exe'
@@ -71,13 +106,21 @@ function Measure-Run([string]$presenter, [int]$round) {
     # "dxgi+noreturn": no promotion when the window comes back to the front
     # (bench SVRETURN=0), as before 2026-12-05.
     if ($opt -eq 'noreturn') { $env:SVRETURN = '0' }
+    # "dxgi+promgap<ms>": promotion presents at most every <ms> (SVPROMOTEGAP).
+    if ($opt -match '^promgap([\d.]+)$') { $env:SVPROMOTEGAP = $Matches[1] }
+    # "dxgi+keepbehind": keep-alive goes on while another window has the focus (SVKEEPBEHIND=1).
+    if ($opt -eq 'keepbehind') { $env:SVKEEPBEHIND = '1' }
+    # "dxgi+nosure": promotion on coming back stops as soon as direct() says so (SVPROMOTESURE=0).
+    if ($opt -eq 'nosure') { $env:SVPROMOTESURE = '0' }
+    # "dxgi+promn<n>": promotion gives up after <n> presents (SVPROMOTEN), not 150.
+    if ($opt -match '^promn(\d+)$') { $env:SVPROMOTEN = $Matches[1] }
     # "dxgi+keep8": a keep-alive every 8 ms (SVKEEPEVERY), above the panel's VRR minimum.
     if ($opt -match '^keep(\d+)$') { $env:SVKEEPEVERY = $Matches[1] }
     # "dxgi+for10000": keep-alive presents for 10 s after activity (SVKEEPFOR),
     # longer than the isolated keys' gaps.
     if ($opt -match '^for(\d+)$') { $env:SVKEEPFOR = $Matches[1] }
     $env:SVRENDERER = 'd3d11'; $env:SVPRESENTER = $which; $env:SVPRESENTLOG = "$base.present"; $env:SVNOCLIPBOARD = '1'
-    try { $p = Start-TestWindow $Exe $Scenarios[$Scenario] $title } finally { Remove-Item env:SVRENDERER, env:SVPRESENTER, env:SVPRESENTLOG, env:SVNOCLIPBOARD, env:SVKEEPALIVE, env:SVKEEPEVERY, env:SVKEEPFOR, env:SVRETURN -ErrorAction SilentlyContinue }
+    try { $p = Start-TestWindow $Exe $Scenarios[$Scenario] $title } finally { Remove-Item env:SVRENDERER, env:SVPRESENTER, env:SVPRESENTLOG, env:SVNOCLIPBOARD, env:SVKEEPALIVE, env:SVKEEPEVERY, env:SVKEEPFOR, env:SVRETURN, env:SVPROMOTEGAP, env:SVKEEPBEHIND, env:SVPROMOTESURE, env:SVPROMOTEN -ErrorAction SilentlyContinue }
     try {
         Start-Sleep 8
         $p.Refresh(); $h = $p.MainWindowHandle
@@ -89,7 +132,8 @@ function Measure-Run([string]$presenter, [int]$round) {
         if ([VrrType]::GetForegroundWindow() -ne $h) { throw "could not bring $title to the front" }
         $wr = [VrrType+RECT]::new(); [void][VrrType]::GetWindowRect($h, [ref]$wr)
         "$presenter round $round : window maximized $([VrrType]::IsZoomed($h)), rect $($wr.L),$($wr.T) - $($wr.R),$($wr.B)"
-        if ($PresentMon) { $pm = Start-Process $PresentMon -ArgumentList '--process_name', 'svanterm3000.exe', '--output_file', "$base.csv", '--no_console_stats', '--qpc_time', '--session_name', 'svtest', '--stop_existing_session' -PassThru -WindowStyle Hidden; Start-Sleep 2 }
+        $pmWho = if ($Diag) { @() } else { @('--process_name', 'svanterm3000.exe') }
+        if ($PresentMon) { $pm = Start-Process $PresentMon -ArgumentList ($pmWho + @('--output_file', "$base.csv", '--no_console_stats', '--qpc_time', '--session_name', 'svtest', '--stop_existing_session')) -PassThru -WindowStyle Hidden; Start-Sleep 2 }
         $seconds = $Typing * 0.2 + $Isolated * 4.6 + 3 + ($Covers | ForEach-Object { $_ + 4 } | Measure-Object -Sum).Sum
         $tr = Start-Process $probe -ArgumentList 'scantrace', $Monitor, $seconds, "$base.scan" -PassThru -WindowStyle Hidden
         Start-Sleep -Milliseconds 500
@@ -136,6 +180,7 @@ function Measure-Run([string]$presenter, [int]$round) {
                 [void][VrrType]::BringWindowToTop($h); [void][VrrType]::SetForegroundWindow($h)
             }
             Start-Sleep -Milliseconds 500
+            if ($Diag) { Add-Content "$base.above" "== back after $c s at $([Diagnostics.Stopwatch]::GetTimestamp()) (foreground $([VrrType]::GetForegroundWindow() -eq $h))"; Add-Content "$base.above" ([VrrType]::Above($h)) }
             "    $(if ($Minimize) { 'minimized' } else { 'covered' }) $c s ($(if ($Minimize) { 'was minimized' } else { 'other window in front' }): $wasFront), back in front: $([VrrType]::GetForegroundWindow() -eq $h)"
             for ($i = 0; $i -lt 4; $i++) { & $send ($(if ($i) { 'switch' } else { 'switch-first' })) $i; Start-Sleep -Milliseconds 150 }
             if ($o) { $o.WaitForExit(10000) | Out-Null }
@@ -144,7 +189,7 @@ function Measure-Run([string]$presenter, [int]$round) {
         }
         Set-Content "$base.keys" $keys
         $tr.WaitForExit(120000) | Out-Null
-        if ($PresentMon) { & $PresentMon --session_name svtest --terminate_existing_session 2>&1 | Out-Null; $pm.WaitForExit(10000) | Out-Null; Import-Csv "$base.csv" | Group-Object PresentMode, AllowsTearing | ForEach-Object { "    PresentMon: $($_.Count) x $($_.Name)" } }
+        if ($PresentMon) { & $PresentMon --session_name svtest --terminate_existing_session 2>&1 | Out-Null; $pm.WaitForExit(10000) | Out-Null; Import-Csv "$base.csv" | Where-Object Application -like 'svanterm*' | Group-Object PresentMode, AllowsTearing | ForEach-Object { "    PresentMon: $($_.Count) x $($_.Name)" } }
         "$presenter round $round : window in front for $script:fg of $($keys.Count) keys"
         $p.Refresh(); "    process CPU $([math]::Round($p.TotalProcessorTime.TotalSeconds, 2)) s since start"
     } finally {

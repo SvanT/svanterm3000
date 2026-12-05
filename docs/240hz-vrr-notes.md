@@ -438,6 +438,72 @@ ms after it. Still open: presenting faster than the refresh rate to promote
 sooner (if Windows counts presents), or keeping the keep-alive going while
 covered (~1.2 W while it runs; the power test decides).
 
+**Power test** (`kacost.ps1 -Variants none, off, always, off+covered,
+always+covered -Seconds 15 -Rounds 3`, ~7 min, laptop left alone; "covered"
+= gpuprobe occlude in front, which repaints, so compare covered with
+covered). Means of 3 rounds:
+
+| | mains: package / GPU | battery: package / GPU / system |
+|---|---|---|
+| no test window | 6.92 / 8.27 W | 3.83 / 8.45 / 21.7 W |
+| in front, keep-alive off | 6.84 / 9.22 W | 3.49 / 8.76 / 22.1 W |
+| in front, keep-alive on | 6.43 / 9.00 W | 4.05 / 9.47 / 23.4 W |
+| covered, keep-alive off | 7.00 / 8.68 W | 3.68 / 8.76 / 23.0 W |
+| covered, keep-alive on | 7.09 / 9.71 W | 3.84 / 9.24 / 23.8 W |
+
+On mains the keep-alive is lost in the noise in front (the CPU idles at
+~6.9 W there) and ~+1 W GPU while covered (8.8-10.5 W by round).
+On battery it costs +1.3 W system in front (+0.56 package, +0.71 GPU) and
++0.8 W covered: ~6% of the ~22 W this machine draws idle in Ultimate mode.
+Temperatures didn't move, but 15 s blocks are too short for heat.
+
+## Getting back on the overlay sooner, and when Windows refuses (2026-12-05)
+
+Battery, minimize returns unless said (`vrrtype.ps1 -Typing 0 -Isolated 0
+-Covers 3, 10 -Minimize -PresentMon ... [-Diag]`, PresentMon's first
+"Hardware Composed" present after the app's `back` mark):
+
+- **Windows counts presents, not time.** Direct after ~60-66 presents in
+  a row (3 s away) or ~100-109 (10 s or more), at any pace from 2.7 to 5 ms
+  apart; not within 1.5 s at 1.7 ms or at 21 ms. Presents may come faster
+  than the panel's refresh (2.7 ms on the 103 Hz battery panel).
+- **So promotion presents every 2 ms** (PROMOTE_GAP; they come every ~2.75
+  ms): direct 0.21-0.26 s after a 3 s minimize and 0.34-0.37 s after 10 s
+  (24 + 24 returns over three runs, one exception below), instead of
+  0.37-0.65 s at the refresh rate.
+- **No keep-alive while another window has the keyboard** (bench
+  SVKEEPBEHIND=1 keeps it): promotion on coming back is fast enough that
+  the plane doesn't need holding behind someone else's window.
+- **The whole burst goes out on coming back** (PROMOTE_SURE, 120 presents,
+  bench SVPROMOTESURE=0): right after a 3 s cover `direct()` read true after
+  one present and the first keys were composed (2 of 2 rounds). With and
+  without it, 16/16 returns promoted in the same run, at the same times.
+- **Windows sometimes refuses.** In two runs, many returns went 150-175
+  presents without promotion: 4 of 8 minimize returns in one, 4 of 4
+  minimize and 1 of 6 cover returns in the other. Those windows
+  went direct on their own later with the keep-alive running: ~4 s (228-235
+  presents) after a minimize, ~2.1 s (175-181) after a 3 s cover. The other
+  three runs since had none in 48 returns. Nothing was stacked above
+  the window. The Claude app, maximized behind, presented 0-3 frames in the
+  600 ms after a return, refused or not. DWM composed about as often in
+  both. Not explained; a 500-present burst (bench SVPROMOTEN) couldn't be
+  tested because that run had no refusals.
+- **The echo wait doesn't cost the plane.** Keep-alive and promotion
+  presents wait up to ECHO_WINDOW (100 ms) for an echo on its way. Keys that
+  draw nothing (`-Scenario silent`) left 57-60 gaps over 80 ms per window,
+  and 100% of presents stayed direct. Capping the wait at 50 ms (2-3 gaps)
+  changed nothing, so it wasn't kept. Single ~100 ms gaps are fine; only a
+  steady pace slower than ~80 ms loses the plane (see above).
+- **Once direct, half the burst's presents find no free buffer.** The bench
+  `keep-notready` mark: ~100-125 per window, nearly all after the window went
+  direct, where the swap chain holds a buffer until scanout. Our count
+  treats them as presents (which is why `presents until promoted` reads
+  ~80 where PresentMon counts ~63). Harmless as far as measured.
+- **Seen once, unexplained:** after a restore, 433 ms without a single
+  present or log mark (the swap chain wasn't stuck: the frame before was
+  displayed 14 ms later); direct after 1.0 s. Not seen again in 16 returns
+  with the `keep-notready` / `keep-dirty` marks in place.
+
 ## What svanterm already does for latency
 
 D3D11 + DXGI flip swap chain on an overlay plane with VRR (keep-alive 10 s

@@ -3,12 +3,18 @@
 # presents (bench SVKEEPALIVE=always: it never stops). Per variant: the
 # app's CPU per thread, keep-alive presents (present log), CPU package power
 # (Windows' Energy Meter, RAPL), GPU power (nvidia-smi) and, on battery, the
-# system's power (Power Meter). Short: ~25 s a variant.
+# system's power (Power Meter), the ACPI thermal zone and GPU temperature.
+# Short: ~25 s a variant; rounds alternate the order, and a summary of the
+# means per variant ends the run (also in <out>\results.csv).
 #   .\kacost.ps1 -Exe ..\..\target\release\svanterm3000.exe -Variants off, always, always+nothreads
 # Variants: "off" (SVKEEPALIVE=0: no presents while idle), "always", and
 # "+nothreads" (SVD3D11NOTHREADS=1: the D3D11 device without the driver's
 # internal threading), "+comp" (SVPRESENTER=comp: no keep-alive at all),
-# "+every<ms>" (SVKEEPEVERY: the keep-alive's interval), "+profile" (the UI thread's profile, <base>.profile, see src/sampler.rs).
+# "+every<ms>" (SVKEEPEVERY: the keep-alive's interval), "+profile" (the
+# UI thread's profile, <base>.profile, see src/sampler.rs), "+covered"
+# (another window, gpuprobe occlude, in front of it while measuring), and
+# "none" (no test window at all: the machine's baseline).
+#   .\kacost.ps1 -Exe ... -Variants none, off, always, off+covered, always+covered -Seconds 15 -Rounds 3
 param(
     [string]$Exe,
     [string[]]$Variants = @('off', 'always', 'always+nothreads'),
@@ -69,10 +75,32 @@ function Get-Threads($p) {
     $t
 }
 
+$probe = Join-Path $Root 'tools\gpuprobe\target\release\gpuprobe.exe'
+$results = [Collections.Generic.List[object]]::new()
+
+# Counters while the caller's window state holds: package and system power,
+# GPU power/busy/clock/temperature, thermal zone.
+function Measure-Power([string]$base) {
+    $smi = Start-Process nvidia-smi -ArgumentList '--query-gpu=power.draw,utilization.gpu,clocks.gr,temperature.gpu', '--format=csv,noheader,nounits', '-lms', '500' -PassThru -NoNewWindow -RedirectStandardOutput "$base.smi"
+    $ctr = Get-Counter '\Energy Meter(rapl_package0_pkg)\Power', '\Power Meter(power meter (0))\Power', '\Thermal Zone Information(*)\Temperature' -SampleInterval 1 -MaxSamples $Seconds -ErrorAction SilentlyContinue
+    Stop-Process $smi -ErrorAction SilentlyContinue; Start-Sleep -Milliseconds 200
+    $avg = { param($like) ($ctr.CounterSamples | Where-Object Path -like $like | Measure-Object CookedValue -Average).Average }
+    $g = @(Get-Content "$base.smi" | Where-Object { $_.Trim() -match '^[\d.]+(,\s*[\d.]+){3}$' } | ForEach-Object { , ($_.Trim() -split ',\s*' | ForEach-Object { [double]$_ }) })
+    $col = { param($i) ($g | ForEach-Object { $_[$i] } | Measure-Object -Average).Average }
+    [pscustomobject]@{ pkg = (& $avg '*rapl_package0_pkg*') / 1000; sys = (& $avg '*power meter (0)*') / 1000; tz = (& $avg '*_tz.thrm*') - 273.15; gw = & $col 0; gu = & $col 1; gc = & $col 2; gt = & $col 3 }
+}
+
 function Measure-Variant([string]$variant, [int]$round) {
+    $base = Join-Path $out "$variant-$round"
+    if ($variant -eq 'none') {
+        Start-Sleep 3
+        $m = Measure-Power $base
+        "{0,-22} r{1}: CPU package {2:N2} W, system {3:N1} W, {4:N1} C; GPU {5:N2} W, {6:N0}% busy, {7:N0} MHz, {8:N0} C" -f $variant, $round, $m.pkg, $m.sys, $m.tz, $m.gw, $m.gu, $m.gc, $m.gt
+        $results.Add([pscustomobject]@{ variant = $variant; round = $round; cpu_ms = 0; pkg = $m.pkg; sys = $m.sys; tz = $m.tz; gpu = $m.gw; gpu_mhz = $m.gc; gpu_c = $m.gt })
+        return
+    }
     Stop-RemoteTmux
     $title = "SVTEST-ka-$([guid]::NewGuid().ToString('N').Substring(0, 8))"
-    $base = Join-Path $out "$variant-$round"
     Remove-Item "$base.*" -ErrorAction SilentlyContinue
     $mode, $opts = $variant -split '\+'
     $env:SVRENDERER = 'd3d11'; $env:SVNOCLIPBOARD = '1'
@@ -96,12 +124,22 @@ function Measure-Variant([string]$variant, [int]$round) {
         [void][KaCost]::PostMessage($h, 0x102, [IntPtr]0x7f, [IntPtr]::Zero)
         Start-Sleep 3
         $front = [KaCost]::GetForegroundWindow() -eq $h
+        $o = $null
+        if ($opts -contains 'covered') {
+            # Another window in front, for the measurement and a bit more.
+            $o = Start-Process $probe -ArgumentList 'occlude', $Monitor, (($Seconds + 6) * 1000) -PassThru -NoNewWindow -RedirectStandardOutput "$base.occ"
+            $occ = [IntPtr]::Zero
+            for ($w = 0; $w -lt 50 -and $occ -eq [IntPtr]::Zero; $w++) { Start-Sleep -Milliseconds 20; $l = Get-Content "$base.occ" -ErrorAction SilentlyContinue | Select-Object -First 1; if ($l) { $occ = [IntPtr][long]$l } }
+            if ($occ -eq [IntPtr]::Zero) { throw 'no occluder window' }
+            [KaCost]::keybd_event(0x12, 0, 0, [UIntPtr]::Zero); [KaCost]::keybd_event(0x12, 0, 2, [UIntPtr]::Zero)
+            [void][KaCost]::BringWindowToTop($occ); [void][KaCost]::SetForegroundWindow($occ)
+            Start-Sleep 1
+            $front = -not ([KaCost]::GetForegroundWindow() -eq $occ)
+        }
         if ($PresentMon) { $pm = Start-Process $PresentMon -ArgumentList '--process_id', $p.Id, '--output_file', "$base.csv", '--no_console_stats', '--qpc_time', '--session_name', 'svkacost', '--stop_existing_session' -PassThru -WindowStyle Hidden; Start-Sleep 2 }
-        $smi = Start-Process nvidia-smi -ArgumentList '--query-gpu=power.draw,utilization.gpu,clocks.gr', '--format=csv,noheader,nounits', '-lms', '500' -PassThru -NoNewWindow -RedirectStandardOutput "$base.smi"
         $t0 = Get-Threads $p; $q0 = [Diagnostics.Stopwatch]::GetTimestamp()
-        $ctr = Get-Counter '\Energy Meter(rapl_package0_pkg)\Power', '\Power Meter(power meter (0))\Power' -SampleInterval 1 -MaxSamples $Seconds
+        $m = Measure-Power $base
         $t1 = Get-Threads $p; $q1 = [Diagnostics.Stopwatch]::GetTimestamp()
-        Stop-Process $smi -ErrorAction SilentlyContinue
         $modes = ''
         if ($PresentMon) {
             & $PresentMon --session_name svkacost --terminate_existing_session 2>&1 | Out-Null; $pm.WaitForExit(10000) | Out-Null
@@ -115,15 +153,12 @@ function Measure-Variant([string]$variant, [int]$round) {
         $nk = if (-not $Log) { -1 } else { @(Get-Content "$base.present" | Where-Object { $_ -match '^K (\d+)' -and [long]$Matches[1] -ge $q0 -and [long]$Matches[1] -le $q1 }).Count }
         $np = if (-not $Log) { -1 } else { @(Get-Content "$base.present" | Where-Object { $_ -match '^P (\d+)' -and [long]$Matches[1] -ge $q0 -and [long]$Matches[1] -le $q1 }).Count }
         $cpu = 0; $rows = foreach ($id in $t1.Keys) { $d = $t1[$id] - $(if ($t0.ContainsKey($id)) { $t0[$id] } else { 0 }); $cpu += $d; if ($d -ge 5) { [pscustomobject]@{ id = $id; name = [KaCost]::Name($id); start = & $where $id; ms = [math]::Round($d) } } }
-        $pkg = ($ctr.CounterSamples | Where-Object Path -like '*rapl_package0_pkg*' | Measure-Object CookedValue -Average).Average / 1000
-        $sys = ($ctr.CounterSamples | Where-Object Path -like '*power meter (0)*' | Measure-Object CookedValue -Average).Average / 1000
-        $g = Get-Content "$base.smi" | ForEach-Object { , ($_ -split ',\s*' | ForEach-Object { [double]$_ }) }
-        $gw = ($g | ForEach-Object { $_[0] } | Measure-Object -Average).Average
-        $gu = ($g | ForEach-Object { $_[1] } | Measure-Object -Average).Average
-        $gc = ($g | ForEach-Object { $_[2] } | Measure-Object -Average).Average
-        "{0,-22} r{1} front {2}: keep-alives {3} ({4:N1}/s), other presents {5}; app CPU {6:N0} ms ({7:N2} ms per keep-alive, {8:N1}% of a core); CPU package {9:N2} W, system {10:N1} W; GPU {11:N2} W, {12:N0}% busy, {13:N0} MHz{14}" -f $variant, $round, $front, $nk, ($nk / $secs), $np, $cpu, $(if ($nk -gt 0) { $cpu / $nk } else { 0 }), ($cpu / 10 / $secs), $pkg, $sys, $gw, $gu, $gc, $modes
+        $kas = if ($nk -ge 0) { " keep-alives $nk ($('{0:N1}' -f ($nk / $secs))/s), other presents $np;" } else { '' }
+        "{0,-22} r{1} front {2}:{3} app CPU {4:N0} ms ({5:N1}% of a core); CPU package {6:N2} W, system {7:N1} W, {8:N1} C; GPU {9:N2} W, {10:N0}% busy, {11:N0} MHz, {12:N0} C{13}" -f $variant, $round, $front, $kas, $cpu, ($cpu / 10 / $secs), $m.pkg, $m.sys, $m.tz, $m.gw, $m.gu, $m.gc, $m.gt, $modes
+        $results.Add([pscustomobject]@{ variant = $variant; round = $round; cpu_ms = $cpu * 10 / $secs; pkg = $m.pkg; sys = $m.sys; tz = $m.tz; gpu = $m.gw; gpu_mhz = $m.gc; gpu_c = $m.gt })
         $rows | Sort-Object ms -Descending | Select-Object -First 6 | ForEach-Object { "      thread {0,6} {1,-16} {2,-36} {3,5} ms" -f $_.id, $_.name, $_.start, $_.ms }
     } finally {
+        if ($o -and -not $o.HasExited) { Stop-Process $o -ErrorAction SilentlyContinue }
         Stop-TestWindow $p
         Stop-RemoteTmux
     }
@@ -132,4 +167,10 @@ function Measure-Variant([string]$variant, [int]$round) {
 for ($r = 1; $r -le $Rounds; $r++) {
     $order = if ($r % 2) { $Variants } else { $Variants[($Variants.Count - 1)..0] }
     foreach ($v in $order) { Measure-Variant $v $r }
+}
+$results | Export-Csv (Join-Path $out 'results.csv')
+"summary, means over rounds (app CPU per 10 s; system power only on battery):"
+$results | Group-Object variant | ForEach-Object {
+    $a = { param($n) ($_.Group | Measure-Object $n -Average).Average }
+    "  {0,-22} app CPU {1,5:N0} ms  package {2:N2} W  system {3:N1} W  GPU {4:N2} W {5,4:N0} MHz  temps {6:N1} / {7:N0} C" -f $_.Name, (& $a cpu_ms), (& $a pkg), (& $a sys), (& $a gpu), (& $a gpu_mhz), (& $a tz), (& $a gpu_c)
 }

@@ -460,6 +460,7 @@ impl Backend for D3d11 {
 
     fn keep_alive(&mut self, f: &Frame) {
         if !self.ready() {
+            crate::presentlog::mark("keep-notready");
             return; // no buffer free: a keep-alive isn't worth waiting for
         }
         self.no_wait = true;

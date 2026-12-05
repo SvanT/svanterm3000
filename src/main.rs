@@ -96,9 +96,16 @@ const KEEP_EVERY_MS: u32 = 40;
 // echo presented -> scan 8.8-9.1 ms; 10 s: 2.7-3.7; docs/240hz-vrr-notes.md).
 const KEEP_FOR: std::time::Duration = std::time::Duration::from_secs(10);
 // When the window isn't on an overlay, Windows puts it (back) there after
-// ~100 presents in a row (measured: gpuprobe promote): so present at the
-// refresh rate, up to this many times, until it is (~0.4 s at 240 Hz).
+// ~60-100 presents in a row: so present every PROMOTE_GAP, up to this many
+// times, until it is (~0.4 s).
 const PROMOTE_PRESENTS: u32 = 150;
+
+// Bench: SVPROMOTEN=<presents> changes PROMOTE_PRESENTS.
+fn promote_presents() -> u32 {
+    bench_ms("SVPROMOTEN").unwrap_or(PROMOTE_PRESENTS)
+}
+// Coming back to the front: this many of them go out regardless.
+const PROMOTE_SURE: u32 = 120;
 
 // Bench builds: SVKEEPALIVE=0, SVPROMOTE=0, SVKICK=0 and SVRETURN=0 turn the GPU
 // renderer's keep-alive, refresh-rate presents, GPU wake and promotion on\n// coming back to the front off, to compare.
@@ -134,6 +141,28 @@ fn bench_ms(var: &str) -> Option<u32> {
 // make it scan on its own, and echoes wait (docs/240hz-vrr-notes.md).
 fn keep_until_direct() -> bool {
     cfg!(feature = "bench") && std::env::var_os("SVKEEPALIVE").is_some_and(|v| v == "promote")
+}
+
+// Promotion presents this often. Windows counts presents, not time: a
+// window back after 3 s minimized went direct after ~63 presents, after
+// 10 s after ~103, at any pace from 2.7 to 5 ms; not within 1.5 s at 1.7 ms
+// or 21 ms (measured 2026-12-05, battery). Asked for 2 ms the presents
+// come every ~2.7 ms: direct 0.23-0.39 s after a restore instead of
+// 0.37-0.58 at the refresh rate. Bench: SVPROMOTEGAP=<ms, fractions too>.
+const PROMOTE_GAP: std::time::Duration = std::time::Duration::from_millis(2);
+
+fn promote_gap() -> std::time::Duration {
+    #[cfg(feature = "bench")]
+    if let Some(ms) = std::env::var("SVPROMOTEGAP").ok().and_then(|v| v.parse::<f64>().ok()) {
+        return std::time::Duration::from_secs_f64(ms / 1000.0);
+    }
+    PROMOTE_GAP
+}
+
+// Bench builds, SVKEEPBEHIND=1: keep-alive presents go on while another
+// window has the focus (as before 2026-12-05), to compare.
+fn keep_behind() -> bool {
+    cfg!(feature = "bench") && std::env::var_os("SVKEEPBEHIND").is_some_and(|v| v == "1")
 }
 
 fn keep_every_ms() -> u32 {
@@ -251,6 +280,10 @@ struct App {
     // refresh-rate presents are left to get onto an overlay.
     last_present: Instant,
     promote: u32,
+    // Of those, how many go out before the window's "direct" is believed:
+    // right after a switch back it can read direct and then not be (under
+    // G-SYNC a composed frame shows about as soon), see back_in_front.
+    promote_sure: u32,
     // When refresh-rate presents last ran out without the window going on an
     // overlay (no overlay there, or WARP): don't try again for a while.
     promote_failed: Option<Instant>,
@@ -476,7 +509,7 @@ impl App {
         self.echo_from.is_some() && self.last_input.elapsed() < ECHO_WINDOW
     }
 
-    // GPU renderer: present at the refresh rate until the window is on an
+    // GPU renderer: present every PROMOTE_GAP until the window is on an
     // overlay (see PROMOTE_PRESENTS). Whether it is promoting now (not after
     // a recent failure).
     fn start_promote(&mut self) -> bool {
@@ -484,7 +517,8 @@ impl App {
             return false;
         }
         if self.promote == 0 {
-            self.promote = PROMOTE_PRESENTS;
+            self.promote = promote_presents();
+            self.promote_sure = 0;
             crate::presentlog::mark("promote");
             pacer_schedule(Instant::now());
         }
@@ -499,7 +533,7 @@ impl App {
             self.promote = 0; // not a failure: back_in_front tries again
             return;
         }
-        if self.renderer.direct(self.frame) == Some(true) {
+        if self.promote_sure == 0 && self.renderer.direct(self.frame) == Some(true) {
             crate::presentlog::mark("promoted");
             self.promote = 0;
             self.promote_failed = None;
@@ -507,20 +541,22 @@ impl App {
         }
         // Never just before an echo: it would queue behind this present
         // and show a frame later.
-        if self.last_present.elapsed() >= self.frame.mul_f64(0.9) && !self.echo_pending() {
+        let gap = promote_gap();
+        if self.last_present.elapsed() >= gap && !self.echo_pending() {
             if !self.renderer.keep_alive() {
                 self.promote = 0;
                 return;
             }
             self.last_present = Instant::now();
             self.promote -= 1;
+            self.promote_sure = self.promote_sure.saturating_sub(1);
             if self.promote == 0 {
                 crate::presentlog::mark("promote-failed");
                 self.promote_failed = Some(Instant::now());
             }
         }
         if self.promote > 0 {
-            pacer_schedule((self.last_present + self.frame).max(Instant::now() + std::time::Duration::from_millis(1)));
+            pacer_schedule((self.last_present + gap).max(Instant::now() + std::time::Duration::from_micros(500)));
         }
     }
 
@@ -543,8 +579,15 @@ impl App {
         self.keep_from = Instant::now();
         unsafe { SetTimer(self.hwnd, KEEP_TIMER, keep_every_ms(), None) };
         if latency_aid("SVPROMOTE") {
+            // The whole burst Windows wants (~60-110 presents, ~0.3 s),
+            // whatever direct() says: after a 3 s cover it read direct after
+            // one present and the first keys were composed (2 of 2 rounds).
             self.promote_failed = None;
-            let _ = self.start_promote();
+            if self.start_promote() {
+                self.promote = promote_presents();
+                // Bench: SVPROMOTESURE=0 believes direct() from the start.
+                self.promote_sure = if latency_aid("SVPROMOTESURE") { PROMOTE_SURE } else { 0 };
+            }
         }
     }
 
@@ -751,6 +794,14 @@ impl App {
         self.draw(true);
         if gained {
             self.back_in_front();
+        } else if !keep_behind() {
+            // Another window has the keyboard: no keep-alive or promotion
+            // presents until this one is back in front (back_in_front gets
+            // it onto the overlay again before the first key).
+            unsafe {
+                let _ = KillTimer(self.hwnd, KEEP_TIMER);
+            }
+            self.promote = 0;
         }
     }
 
@@ -1319,7 +1370,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 // without typing).
                 let always = cfg!(feature = "bench") && std::env::var_os("SVKEEPALIVE").is_some_and(|v| v == "always");
                 with_app(&mut |app| {
-                    if (app.keep_from.elapsed() > keep_for() && !always) || app.minimized() {
+                    if (app.keep_from.elapsed() > keep_for() && !always) || app.minimized() || (!app.renderer.focused && !keep_behind() && !always) {
                         // Minimized: presents are composed and promotion
                         // fails (measured: ~1000 wasted presents in 43 s).
                         let _ = KillTimer(hwnd, KEEP_TIMER);
@@ -1728,6 +1779,7 @@ fn open_window() -> bool {
                     prewarm: 0,
                     last_present: Instant::now(),
                     promote: 0,
+                    promote_sure: 0,
                     promote_failed: None,
                     echo_from: None,
                     settled: (0, 0),

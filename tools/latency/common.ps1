@@ -27,7 +27,7 @@ function Stop-RemoteTmux {
     # still flooded took seconds to exit after it stopped answering, and a
     # new one on its socket meanwhile ended with "server exited
     # unexpectedly" (the window reconnected for ~9 s).
-    ssh -o BatchMode=yes (Get-SshHost) 'for s in svbench-lat svbench-flood; do tmux -L $s kill-server 2>/dev/null; i=0; while pgrep -u "$(id -u)" -f "^tmux .*-L $s " >/dev/null && [ $i -lt 150 ]; do sleep 0.1; i=$((i+1)); done; done; true'
+    ssh -o BatchMode=yes (Get-SshHost) 'for s in svbench-lat svbench-flood svbench-silent; do tmux -L $s kill-server 2>/dev/null; i=0; while pgrep -u "$(id -u)" -f "^tmux .*-L $s " >/dev/null && [ $i -lt 150 ]; do sleep 0.1; i=$((i+1)); done; done; true'
 }
 
 # Start an exe running a remote script under a unique title; returns the
@@ -46,4 +46,4 @@ function Stop-TestWindow($Process) {
 }
 
 # Scenario name -> remote script.
-$Scenarios = @{ idle = 'lat.sh'; flood = 'flood.sh'; 'flood-beside' = 'flood-beside.sh'; dense = 'dense.sh' }
+$Scenarios = @{ idle = 'lat.sh'; flood = 'flood.sh'; 'flood-beside' = 'flood-beside.sh'; dense = 'dense.sh'; silent = 'silent.sh' }
