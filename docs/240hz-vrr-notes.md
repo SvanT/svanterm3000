@@ -246,7 +246,36 @@ measured on this machine; the rest is from documentation (sources at the end).
   SystemSettings process then has Media Foundation's video stack loaded
   (`MFMediaEngine.dll`, `mfmkvsrcsnk.dll`, `DXVA2.DLL`, `mfsvr.dll`): the
   page's HDR video preview. The evening's 240 Hz may have had some other
-  app holding the same state. In the driver
+  app holding the same state.
+  **Root cause bisected (22:40-23:00, battery, Settings closed; each suspect
+  held while `panelhz` measured, scratch scripts lift.ps1/hold.ps1):**
+
+  | held | panel |
+  |---|---|
+  | display-required power request, MMCSS "Playback" thread | 9.72 ms |
+  | present-duration hint 4167 / 9722 us (comp swapchain) | 9.72 ms |
+  | `gpuprobe holddec vp9` (decoder created, nothing decoded) | 9.72 ms |
+  | WinRT MediaPlayer: created, no source / audio-only file paused | 9.72 ms |
+  | WinRT MediaPlayer: video opened (never played), paused, playing, frame-server mode, SDR sample too | 4.17 ms |
+  | `gpuprobe holdmf`: MFStartup, DXGI device manager, source reader open (sw or hw), one frame decoded in software | 9.72 ms |
+  | `gpuprobe holdmf read-hw`: one frame decoded on the GPU | 4.17 ms |
+  | `gpuprobe holddec <vp9/h264/hevc>-frame`: bare D3D11 decoder, one empty DecoderBeginFrame/EndFrame, no bitstream | 4.17 ms |
+
+  So the NVIDIA driver lifts the battery cap while a hardware video decoder
+  that has run a decode pass is alive, and puts it back the moment it's
+  released. Held 3 min: 4.165-4.171 ms throughout. Power: 22.5-23 W on
+  battery either way (2 rounds x 60 s, noise ~0.5 W). GPU memory 17.8 MB
+  (1920x1080 decoder). On AC, a playing video changed the panel to
+  6.835 ms (~146 Hz): the same machinery picks video-friendly rates.
+  A 256x256 or 64x64 H.264 decoder lifts it too; on AC a held idle decoder
+  leaves the panel at 240 Hz (4.168 ms).
+  **In svanterm (src/videohold.rs):** 2 s after start a thread makes its own
+  D3D11 device on the NVIDIA GPU, a 256x256 H.264 decoder, one empty decode
+  pass, and holds them for the app's life (remade if the device is lost;
+  `SVVIDEOHOLD=0`: off). Cost: +14.7 MB GPU memory, +10 threads (driver's).
+  Measured with a test window on battery: open 4.168 ms, closed 9.717 ms,
+  reopened 4.167 ms, and after a charger replug (in 23:04:00, out 23:04:33)
+  still 4.167 ms. In the driver
   `lowPowerHdr`/`lowPowerHdrAllowDwm` are two names in a list of display
   registry policies, next to `preferredVirtualRefreshMechanism`,
   `rgMethodVirtualRefreshUseFrontPorch`, `enableKeepPanelPowerDrrModeset`

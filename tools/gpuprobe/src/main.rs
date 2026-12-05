@@ -12,6 +12,7 @@
 //   monitor: the end of a monitor's device name (DISPLAY1); default primary
 use ash::vk;
 mod cs12;
+mod hold;
 mod lat;
 mod nvprofile;
 
@@ -558,6 +559,16 @@ fn main() {
     }
     if api == "cs12" {
         lat::cs12(which);
+        return;
+    }
+    if api == "holdmf" {
+        // gpuprobe holdmf <step> <file> <seconds>: see hold.rs.
+        hold::holdmf(which, monitor.unwrap_or(""), args.get(3).map_or(12.0, |s| s.parse().unwrap()));
+        return;
+    }
+    if api == "holddec" {
+        // gpuprobe holddec <vp9|h264|hevc> <seconds>: see hold.rs.
+        hold::holddec(which, monitor.map_or(12.0, |s| s.parse().unwrap()));
         return;
     }
     if api == "compswap" {

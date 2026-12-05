@@ -35,6 +35,7 @@ mod ssh;
 mod tmux;
 #[cfg(feature = "bench")]
 mod trace;
+mod videohold;
 #[cfg(feature = "bench")]
 mod sampler;
 
@@ -1904,6 +1905,8 @@ fn main() {
     };
     let forwards = ssh::Forwards { local: config.forward_ports.clone(), remote: config.reverse_forward_ports.clone() };
 
+    // The panel's full refresh on battery (src/videohold.rs), on its own thread.
+    videohold::start();
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let hinst: HINSTANCE = GetModuleHandleW(None).unwrap().into();
