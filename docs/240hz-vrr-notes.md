@@ -371,8 +371,31 @@ measured on this machine; the rest is from documentation (sources at the end).
   17.0 ms); present -> next scan p50/p90/max 2.30/4.02/4.20 ms, uniform over
   one 240 Hz cycle. So the setting works on the GPU side: the panel no longer
   follows a ~32 fps app and runs at a fixed 240 Hz (a monitor re-timing
-  frames itself would have left the GPU's timing swinging). Not checked:
-  which frame rates it still lets through as VRR.
+  frames itself would have left the GPU's timing swinging).
+  Which frame rates it lets through, mains, Anti-Flicker on
+  (`gpuprobe vrrrun DISPLAY2 d3d11-seq-max 6 <how>`, maximized DXGI window):
+
+  | frames/s | panel scans/s | cycle p10/p50/p90 | cycles <4.5 / 4.5-6 / 6-9.5 ms |
+  |---|---|---|---|
+  | 240 (Present(1)) | 237.0 | 4.09/4.17/4.25 | 1403 / 0 / 18 |
+  | 240 | 239.0 | 4.15/4.17/4.18 | 1427 / 0 / 6 |
+  | 200 | 225.2 | 4.14/4.19/5.01 | 916 / 426 / 8 |
+  | 167 | 221.7 | 4.15/4.22/5.02 | 727 / 598 / 4 |
+  | 143 | 217.5 | 4.16/4.73/5.02 | 571 / 731 / 2 |
+  | 120 | 226.3 | 4.12/4.18/4.98 | 959 / 392 / 6 |
+  | 100 | 225.2 | 4.12/4.20/5.00 | 903 / 437 / 10 |
+  | 83 | 209.3 | 4.17/4.97/5.02 | 303 / 951 / 1 |
+  | 60 | 223.5 | 4.13/4.18/5.02 | 872 / 461 / 7 |
+  | 50 | 222.0 | 4.12/4.23/5.01 | 819 / 501 / 11 |
+  | 40 | 221.2 | 4.12/4.26/5.00 | 745 / 576 / 5 |
+
+  So it isn't dead zones by frame rate here: the panel never holds a frame
+  longer than ~5.0 ms at any frame rate, i.e. VRR clamped to ~200-240 Hz. A
+  frame that arrives within ~0.8 ms after the 4.17 ms point is shown at once;
+  otherwise the panel refreshes on its own at 5.0 ms and the frame waits for
+  a later scan. Holds that differ by at most 0.8 ms don't flicker. For
+  svanterm on this screen, most of VRR's latency gain is gone (not measured
+  exactly), like G-SYNC off.
 - **"Variable refresh rate" (Windows graphics settings)** and **"Optimizations
   for windowed games"** are for games without VRR support or without flip
   model. They don't matter for svanterm.
