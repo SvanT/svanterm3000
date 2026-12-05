@@ -6,8 +6,8 @@
 # sit on the nominal refresh grid under VRR, so the scanline is the clock:
 # an echo is on screen when the first scan after its present starts.
 # Two patterns per window: "typing" (a key every 120-250 ms, so keep-alive
-# presents run between keys) and "isolated" (a key every 4-5 s, after
-# keep-alive has stopped). Bench build; G-SYNC state is whatever is set.
+# presents run between keys) and "isolated" (a key every 4-5 s, or
+# -IsolatedGap min, max seconds, after keep-alive has stopped). Bench build; G-SYNC state is whatever is set.
 # -Covers 3, 10, 30: then, per value, another window (gpuprobe occlude: full
 # size, repainting) is brought to the front for that many seconds, this one
 # is switched back to, and 4 keys follow ("switch-first", then "switch").
@@ -22,6 +22,8 @@ param(
     [int]$Rounds = 2,
     [int]$Typing = 60,
     [int]$Isolated = 12,
+    # Seconds between isolated keys, min and max (e.g. 20, 40: past the 10 s keep-alive).
+    [int[]]$IsolatedGap = @(4, 5),
     [int[]]$Covers = @(),
     [ValidateSet('idle', 'flood', 'silent')][string]$Scenario = 'idle',
     # With -Covers: minimize the window for that long instead of covering it.
@@ -134,7 +136,7 @@ function Measure-Run([string]$presenter, [int]$round) {
         "$presenter round $round : window maximized $([VrrType]::IsZoomed($h)), rect $($wr.L),$($wr.T) - $($wr.R),$($wr.B)"
         $pmWho = if ($Diag) { @() } else { @('--process_name', 'svanterm3000.exe') }
         if ($PresentMon) { $pm = Start-Process $PresentMon -ArgumentList ($pmWho + @('--output_file', "$base.csv", '--no_console_stats', '--qpc_time', '--session_name', 'svtest', '--stop_existing_session')) -PassThru -WindowStyle Hidden; Start-Sleep 2 }
-        $seconds = $Typing * 0.2 + $Isolated * 4.6 + 3 + ($Covers | ForEach-Object { $_ + 4 } | Measure-Object -Sum).Sum
+        $seconds = $Typing * 0.2 + $Isolated * (($IsolatedGap[0] + $IsolatedGap[-1]) / 2 + 0.6) + 3 + ($Covers | ForEach-Object { $_ + 4 } | Measure-Object -Sum).Sum
         $tr = Start-Process $probe -ArgumentList 'scantrace', $Monitor, $seconds, "$base.scan" -PassThru -WindowStyle Hidden
         Start-Sleep -Milliseconds 500
         $keys = [Collections.Generic.List[string]]::new()
@@ -151,7 +153,7 @@ function Measure-Run([string]$presenter, [int]$round) {
         }
         for ($i = 0; $i -lt $Typing; $i++) { & $send 'typing' $i; Start-Sleep -Milliseconds $rnd.Next(120, 251) }
         if ($Typing % 2) { & $send 'typing' 1; Start-Sleep -Milliseconds 200 }  # leave no ',' behind
-        for ($i = 0; $i -lt $Isolated; $i++) { Start-Sleep -Milliseconds $rnd.Next(4000, 5001); & $send 'isolated' $i }
+        for ($i = 0; $i -lt $Isolated; $i++) { Start-Sleep -Milliseconds $rnd.Next($IsolatedGap[0] * 1000, $IsolatedGap[-1] * 1000 + 1); & $send 'isolated' $i }
         if ($Isolated % 2) { & $send 'isolated' 1 }
         foreach ($c in $Covers) {
             # A key, then another window in front for $c s (closing itself

@@ -195,6 +195,60 @@ measured on this machine; the rest is from documentation (sources at the end).
   full rate are hitches in the probe (presents 216/s vs scans 227/s), not
   the panel. `gpuprobe vblank` on battery gave a varying 6.76 ms mean here
   (3.4-10.5), so WaitForVBlank isn't a fixed synthetic 4.17 ms on battery.
+- *2026-12-05 evening: a real 240 Hz on battery.* After the unplug at 20:47
+  the panel kept the 240 Hz timing on battery (blanking ends at line 1775,
+  comp swapchain cycles 4.167 ms, present -> scan mean 2.07-2.20 ms in
+  `tearscan comp-max`), unlike the unplug at 19:27 (103 Hz, lines to ~4140).
+  It survived a charger replug (21:05), Win+Ctrl+Shift+B, and sleep + wake on
+  battery (21:11). QueryDisplayConfig, G-Helper's config, the power plan and
+  the global DRS settings look the same as before. What differs between the
+  two unplugs (NVIDIA App's log, `%LOCALAPPDATA%\NVIDIA Corporation\NVIDIA
+  App\UXD\Log.NVIDIA App.exe.log1`, `SetGsyncGlobalState`): at 19:22 a
+  per-display VRR setting (`NVCPLAPI_SETTING_VRR_MODE_VALUE`, G-SYNC for the
+  new ASUS), and at 20:38-20:40, on mains with the ASUS attached, the global
+  G-SYNC switch went off/on/off/on. The same global toggling at 16:20-16:31
+  (on mains, before the ASUS arrived) didn't stop the 103 Hz at 19:27.
+  Test 21:27, laptop panel only, on mains: global G-SYNC off (21:27:36) and
+  on (21:27:44), unplugged (21:27:49): still 240 Hz (comp present -> scan
+  mean 2.32 ms, line 1775). So toggling G-SYNC doesn't bring the 103 Hz back.
+  A reboot on battery (21:29) does: refresh 9.718 ms, blanking to line 4141,
+  comp present -> scan mean 5.07 ms. So the 103 Hz mode is set at boot, and
+  something in the 20:08-20:47 session with the ASUS (connecting it, or the
+  G-SYNC toggles while it was attached) cleared it until the next reboot.
+  Test 21:32: on mains, the ASUS connected until its picture was up, then
+  disconnected, unplugged (21:33): still 103 Hz (line 4141, present -> scan
+  mean 4.93 ms), so connecting the ASUS alone doesn't clear it. Nor does a
+  global G-SYNC off/on with the ASUS attached (21:41-21:42, unplugged 21:42:
+  9.720 ms, line 4141). The System log shows one more difference before the
+  240 Hz unplug: Modern Standby 19:31-20:08 entered and left on battery while
+  in the 103 Hz mode, charger in 10 s after the wake; it came right after
+  the battery `vrrrun` runs (19:29-19:31). Repeating those runs alone
+  (21:45, sync1/pace5000/pace7000 x 8 s on battery) didn't clear it either:
+  9.717 ms, line 4141. Nor did a short Modern Standby on battery right
+  after them (21:45:51-21:47:02, 71 s): 9.716 ms, line 4141. Untested: a
+  long one (the original lasted 37 min). Not ASUS Smart Display Control:
+  its FRQ_Config.txt lists this panel (`834C,41AE,240,60`, AC/DC rates),
+  but its log (`C:\Users\Public\Roaming\ASUS\ASUS Smart Display
+  Control\OD_Log.txt`) says "Not OD Panel ... not support OD function" at
+  every start since 2025 and never sets a rate, and it didn't run at all
+  from 12-04 22:23 (ASUS services disabled) to the 21:29 reboot, which
+  covers both the 103 Hz and the 240 Hz unplug. The driver
+  (nvlddmkm.sys) has setting names `lowPowerHdr`, `lowPowerHdrAllowDwm`,
+  `RmDispLowPowerFeatures` (none set in the registry); the panel runs HDR.
+  HDR off on battery (22:01, Win+Alt+B): 240 Hz at once (95% of cycles
+  4.17 ms, 233 scans/s, line 1775, comp present -> scan mean 2.26 ms). HDR
+  back on (22:01:52): still 240 Hz (4.167 ms, line 1775, mean 2.22 ms). So
+  HDR isn't what caps it; switching HDR off and on clears the 103 Hz mode,
+  like whatever happened in the evening (HDR was on then too). It survives a
+  charger replug (in 22:03:25, out 22:03:38: 4.165 ms, line 1775, mean
+  2.13 ms). **Workaround: after a boot, Win+Alt+B twice.** Reading the
+  mode needs a probe that draws its own fixed-refresh frames: in the 103 Hz
+  mode, with the Claude app in front (it gets G-SYNC), a scanline-only trace
+  showed the panel following Claude's frames (4-15 ms cycles, top line 1775)
+  and a requestAnimationFrame page in its browser pane counted 180-240 fps,
+  while tearscan's window got 9.716 ms and line 4141. Quick check: a
+  `gpuprobe tearscan DISPLAY1 comp-max 150` with GPUPROBE_OUT set, then
+  `scanafter.py`: ~2.2 ms mean = 240 Hz, ~4.6-5.1 ms = the 103 Hz mode.
 - **The 2x2 grid**, Present returned -> next scan start, mean, 2 rounds x
   200 each (scanline trace; battery runs at 85-88%):
 
