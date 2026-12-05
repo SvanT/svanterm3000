@@ -1565,17 +1565,32 @@ pub unsafe fn create_window(class: PCWSTR, title: PCWSTR, hinst: HINSTANCE) -> R
     // its swap chain takes over (gpuprobe handoff).
     let ex = WINDOW_EX_STYLE(0);
     unsafe {
+        // SVWHOLE=1: a borderless window over the whole monitor, taskbar
+        // included; SVWHOLE=mark: also marked not fullscreen (the taskbar
+        // stays on top). To see whether it needs the overlay plane (it
+        // does, and keeps it while silent behind another window).
         #[cfg(feature = "bench")]
-        if let Some(mut r) = std::env::var("SVMONITOR").ok().and_then(|m| monitor_work_area(&m)) {
+        let whole = std::env::var("SVWHOLE").ok();
+        #[cfg(feature = "bench")]
+        if let Some(mut r) = std::env::var("SVMONITOR").ok().and_then(|m| monitor_rect(&m, whole.is_some())) {
             // SVSIZE=<w>x<h>: that window size instead, from the monitor's
             // top right corner leftwards (a 4K window off a smaller screen's
             // left edge, to time 4K frames on it).
             if let Some((w, h)) = std::env::var("SVSIZE").ok().and_then(|s| s.split_once('x').and_then(|(w, h)| Some((w.parse::<i32>().ok()?, h.parse::<i32>().ok()?)))) {
                 r = RECT { left: r.right - w, top: r.top, right: r.right, bottom: r.top + h };
             }
-            let hwnd = CreateWindowExW(ex, class, title, WS_OVERLAPPEDWINDOW, r.left, r.top, r.right - r.left, r.bottom - r.top, None, None, hinst, None)?;
+            let style = if whole.is_some() { WS_POPUP } else { WS_OVERLAPPEDWINDOW };
+            let hwnd = CreateWindowExW(ex, class, title, style, r.left, r.top, r.right - r.left, r.bottom - r.top, None, None, hinst, None)?;
             before_showing(hwnd);
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            if whole.as_deref() == Some("mark") {
+                use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx};
+                use windows::Win32::UI::Shell::{ITaskbarList2, TaskbarList};
+                let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+                let tl: ITaskbarList2 = CoCreateInstance(&TaskbarList, None, CLSCTX_INPROC_SERVER)?;
+                tl.HrInit()?;
+                tl.MarkFullscreenWindow(hwnd, false)?;
+            }
             return Ok(hwnd);
         }
         // Made maximized and the size of the screen it opens on (the work
@@ -1625,27 +1640,29 @@ fn uncloak(hwnd: HWND) {
 
 // The work area of the monitor whose device name ends with `name`.
 #[cfg(feature = "bench")]
-fn monitor_work_area(name: &str) -> Option<RECT> {
+// A monitor's work area, or (whole) all of it.
+#[cfg(feature = "bench")]
+fn monitor_rect(name: &str, whole: bool) -> Option<RECT> {
     unsafe extern "system" fn each(m: HMONITOR, _: HDC, _: *mut RECT, data: LPARAM) -> BOOL {
         unsafe {
-            let (name, out) = &mut *(data.0 as *mut (&str, Option<RECT>));
+            let (name, whole, out) = &mut *(data.0 as *mut (&str, bool, Option<RECT>));
             let mut info = MONITORINFOEXW::default();
             info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
             if GetMonitorInfoW(m, &mut info.monitorInfo as *mut MONITORINFO).as_bool() {
                 let dev = String::from_utf16_lossy(&info.szDevice);
                 if dev.trim_end_matches(char::from(0)).ends_with(*name) {
-                    *out = Some(info.monitorInfo.rcWork);
+                    *out = Some(if *whole { info.monitorInfo.rcMonitor } else { info.monitorInfo.rcWork });
                     return BOOL(0);
                 }
             }
             BOOL(1)
         }
     }
-    let mut data: (&str, Option<RECT>) = (name, None);
+    let mut data: (&str, bool, Option<RECT>) = (name, whole, None);
     unsafe {
         let _ = EnumDisplayMonitors(None, None, Some(each), LPARAM(&mut data as *mut _ as isize));
     }
-    data.1
+    data.2
 }
 
 // What a window needs to show a mode: its panes, and the output for them

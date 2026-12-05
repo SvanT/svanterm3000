@@ -504,6 +504,38 @@ Battery, minimize returns unless said (`vrrtype.ps1 -Typing 0 -Isolated 0
   displayed 14 ms later); direct after 1.0 s. Not seen again in 16 returns
   with the `keep-notready` / `keep-dirty` marks in place.
 
+## Sharing the overlay with another app (2026-12-05)
+
+`tools/latency/frontback.ps1`: two test windows on the panel, battery.
+A is "the other app": in front, presenting ~21/s (flip model, like the
+Claude app's Chromium). B is the terminal, behind it or switched to.
+
+- **Only one window gets the overlay, and it's the one that keeps
+  presenting, not the one in front.** With B presenting behind (the
+  keep-alive running unfocused), A in front had 0/315 presents on an
+  overlay and the hidden B 315/315 (2 rounds). With B silent behind (as
+  shipped since 7c0a78d) or absent, A had 100%.
+- **The last holder keeps it ~3 s after its last present.** Switching from
+  A (which presented until it lost the keyboard) to B: B's 150-present burst
+  got nothing, and B went on the overlay 2.97-3.23 s after coming to the
+  front, all 6 switches, carried there by its keep-alive. Switching back to
+  A after B had been silent for ~10 s: A was direct after 0.33-0.41 s (or
+  at once, 14 ms). Before that, switches every 3 s kept both windows
+  composed for many seconds.
+- So this is likely the "Windows sometimes refuses" above: the Claude app
+  (behind the test windows, presenting while it streams) sometimes held the
+  plane. In daily use: coming to svanterm from an app that just presented on
+  the overlay, the first ~3 s of echoes are composed; that app keeps the
+  plane for as long as it keeps presenting behind.
+- **A whole-monitor window doesn't share; it hogs.** B as a borderless window
+  over the whole monitor (bench SVWHOLE=1, or =mark: taskbar kept on top)
+  still uses the overlay ("Hardware Composed: Independent Flip", not the
+  primary plane), and keeps it while silent behind: A in front had 0/105
+  presents on an overlay (4 runs, both kinds) and never got it back after
+  a switch. B coming to the front was direct after 46-54 ms. So it would
+  win every switch and leave the Claude app composed all the time.
+  Maximized, as today, the two take turns.
+
 ## What svanterm already does for latency
 
 D3D11 + DXGI flip swap chain on an overlay plane with VRR (keep-alive 10 s
