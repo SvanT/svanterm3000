@@ -355,6 +355,24 @@ measured on this machine; the rest is from documentation (sources at the end).
   force it off for Chrome, Edge and several Electron apps. On this OLED
   panel, a refresh rate that swings (~100-240 Hz) may show as flicker in dark
   grays: not measured, worth watching in apps that do get VRR.
+  *Seen on the ASUS PG27UCWM (4K 240 Hz OLED, DISPLAY2), mains, 2026-12-05:*
+  the Claude app's gray UI flickers to lighter shades while scrolling and
+  even with only its thinking animation running. 10 s of PresentMon on
+  claude.exe + `gpuprobe scantrace DISPLAY2`: claude.exe presents 31.6/s
+  (Independent Flip, sync 0, intervals p10/p50/p90 18.7/32.5/41.9 ms) and
+  the panel's cycles swing 4.0-20.7 ms (p50 11.1, 90.8 scans/s; the 20.7 ms
+  holds are the panel's ~48 Hz floor). Present -> next scan p90 6.8 ms, which
+  a fixed 240 Hz can't produce. So the panel is in VRR under the Claude app
+  even though NVIDIA's "Claude Desktop" profile still sets G-SYNC app state
+  0x10A879CF = 1. Frame times jumping between ~4 and ~20 ms are the classic
+  trigger for OLED VRR flicker. With the monitor's OSD "OLED Anti-Flicker" on
+  (an on/off setting on this model), same capture: 225.4 scans/s, cycles
+  p10/p50/p90 4.10/4.18/5.01 ms (2216 of 2253 in 4-6 ms, 26 over 8 ms, max
+  17.0 ms); present -> next scan p50/p90/max 2.30/4.02/4.20 ms, uniform over
+  one 240 Hz cycle. So the setting works on the GPU side: the panel no longer
+  follows a ~32 fps app and runs at a fixed 240 Hz (a monitor re-timing
+  frames itself would have left the GPU's timing swinging). Not checked:
+  which frame rates it still lets through as VRR.
 - **"Variable refresh rate" (Windows graphics settings)** and **"Optimizations
   for windowed games"** are for games without VRR support or without flip
   model. They don't matter for svanterm.
