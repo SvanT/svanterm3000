@@ -570,6 +570,11 @@ fn main() {
         lat::formats(which);
         return;
     }
+    if api == "vrrrun" {
+        // gpuprobe vrrrun <monitor> <variant> <seconds> <sync1|pace<us>>: see lat.rs.
+        lat::vrrrun(which, monitor.unwrap_or("d3d11-seq-max"), args.get(3).map_or(10.0, |s| s.parse().unwrap()), args.get(4).map_or("sync1", |s| s.as_str()));
+        return;
+    }
     if api == "tearscan" {
         // gpuprobe tearscan <monitor> <variant> [samples]: see lat.rs.
         lat::tearscan(which, monitor.unwrap_or("d3d11-seq-tear-max"), args.get(3).and_then(|s| s.parse().ok()).unwrap_or(200));

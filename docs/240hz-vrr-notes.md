@@ -176,6 +176,25 @@ measured on this machine; the rest is from documentation (sources at the end).
   long blanking (4141 scanlines a cycle vs 1775 on mains), giving 9.72 ms
   cycles. With G-SYNC a DXGI frame ends that blanking early (cycles
   3.7-10.2 ms); the composition swapchain still gets the fixed 9.72 ms.
+- *Sustained, battery + G-SYNC on (100%, laptop panel only, 2026-12-05):*
+  `gpuprobe vrrrun DISPLAY1 d3d11-seq-max 8 <how>` (maximized DXGI window,
+  a bar sweeping down every frame, scanline trace; first 2 s not counted):
+
+  | presenting | presents/s | panel scans/s | cycle p10/p50/p90 | cycles <4.5 ms / 4.5-6 / 6-9.5 / >=9.5 |
+  |---|---|---|---|---|
+  | Present(1) loop | 216 | 226.6 | 4.10/4.17/4.28 ms | 1700 / 21 / 68 / 23 |
+  | every 4.17 ms | 217 | 227.4 | 4.10/4.17/4.27 ms | 1709 / 19 / 74 / 16 |
+  | every 5 ms | 200 | 198.8 | 4.19/4.97/5.77 ms | 402 / 1113 / 73 / 1 |
+  | every 7 ms | 143 | 153.2 | 4.17/6.79/8.79 ms | 253 / 202 / 705 / 65 |
+  | every 12 ms | 83 | 164.1 | 4.16/6.08/8.50 ms | 336 / 304 / 588 / 84 |
+
+  So a full 240 Hz on battery is real: 94% of cycles at 4.17 ms, and the
+  panel follows the frame rate in between (200 -> 5 ms, 143 -> 6.8 ms).
+  Below the ~103 Hz floor (12 ms frames) it scans again on its own after a
+  ~9.7 ms hold, so it runs faster than the frames. The few long cycles at
+  full rate are hitches in the probe (presents 216/s vs scans 227/s), not
+  the panel. `gpuprobe vblank` on battery gave a varying 6.76 ms mean here
+  (3.4-10.5), so WaitForVBlank isn't a fixed synthetic 4.17 ms on battery.
 - **The 2x2 grid**, Present returned -> next scan start, mean, 2 rounds x
   200 each (scanline trace; battery runs at 85-88%):
 

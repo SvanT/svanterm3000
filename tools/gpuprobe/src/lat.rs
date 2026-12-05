@@ -1395,3 +1395,100 @@ pub fn tearscan(monitor: &str, variant: &str, samples: usize) {
         let _ = DestroyWindow(hwnd);
     }
 }
+
+// gpuprobe vrrrun <monitor> <variant> <seconds> <how>: present continuously
+// (a bar sweeping down the window) and trace the panel's scanline, to see
+// what refresh VRR really reaches, e.g. 240 Hz on battery (where the fixed
+// refresh is 103 Hz). how: sync1 = Present(1) in a loop (capped at the
+// panel's maximum under VRR), pace<us> = Present(0) every <us>. The first
+// 2 s (getting onto the overlay) aren't counted.
+pub fn vrrrun(monitor: &str, variant: &str, seconds: f64, how: &str) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use windows::Wdk::Graphics::Direct3D::*;
+    unsafe {
+        let (hwnd, show, output) = setup(variant, monitor);
+        let Show::Swap { ctx, rtv, sc, .. } = &show else { panic!("needs a swap chain variant") };
+        let mut rc = RECT::default();
+        let _ = GetClientRect(hwnd, &mut rc);
+        let od = output.GetDesc().unwrap();
+        let mut open = D3DKMT_OPENADAPTERFROMGDIDISPLAYNAME { DeviceName: od.DeviceName, ..Default::default() };
+        assert!(D3DKMTOpenAdapterFromGdiDisplayName(&mut open).is_ok(), "D3DKMTOpenAdapterFromGdiDisplayName");
+        let (ha, src) = (open.hAdapter, open.VidPnSourceId);
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let stop2 = stop.clone();
+        // Scan starts (leaving vertical blank) and the highest line seen.
+        let poller = std::thread::spawn(move || {
+            let mut starts = Vec::with_capacity(100_000);
+            let (mut was, mut top) = (0u8, 0u32);
+            while !stop2.load(Ordering::Relaxed) {
+                let mut s = D3DKMT_GETSCANLINE { hAdapter: ha, VidPnSourceId: src, ..Default::default() };
+                let t0 = qpc();
+                let _ = D3DKMTGetScanLine(&mut s);
+                let t1 = qpc();
+                let vb = s.InVerticalBlank.0;
+                if was == 1 && vb == 0 {
+                    starts.push((t0 + t1) / 2);
+                }
+                was = vb;
+                top = top.max(s.ScanLine);
+                let until = t1 + 50; // ~5 us
+                while qpc() < until {
+                    std::hint::spin_loop();
+                }
+            }
+            (starts, top)
+        });
+        let sync = (how == "sync1") as u32;
+        let pace_us: Option<f64> = how.strip_prefix("pace").and_then(|n| n.parse().ok());
+        let tick = pace_us.map(|us| (us / 1000.0 / qpc_ms(1)) as i64);
+        let t_start = qpc();
+        let t_count = t_start + (2000.0 / qpc_ms(1)) as i64;
+        let t_end = t_count + (seconds * 1000.0 / qpc_ms(1)) as i64;
+        let band = 60;
+        let mut presents = Vec::new();
+        let mut i: i64 = 0;
+        loop {
+            if let Some(t) = tick {
+                let at = t_start + i * t;
+                while qpc() < at {
+                    std::hint::spin_loop();
+                }
+            }
+            let now = qpc();
+            if now >= t_end {
+                break;
+            }
+            let y = ((i * 12) % (rc.bottom - band) as i64) as i32;
+            ctx.ClearRenderTargetView(rtv, &[0.05, 0.05, 0.05, 1.0]);
+            ctx.ClearView(rtv, &[0.9, 0.9, 0.9, 1.0], Some(&[RECT { left: 0, top: y, right: rc.right, bottom: y + band }]));
+            let _ = sc.Present(sync, DXGI_PRESENT(0));
+            if now >= t_count {
+                presents.push(qpc());
+            }
+            i += 1;
+            if i % 16 == 0 {
+                pump();
+            }
+        }
+        let mode = show.mode();
+        stop.store(true, Ordering::Relaxed);
+        let (starts, top) = poller.join().unwrap();
+        let _ = DestroyWindow(hwnd);
+        let starts: Vec<i64> = starts.into_iter().filter(|&t| t >= t_count && t < t_end).collect();
+        let gaps = |v: &[i64]| -> Vec<f64> {
+            let mut g: Vec<f64> = v.windows(2).map(|w| qpc_ms(w[1] - w[0])).collect();
+            g.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            g
+        };
+        let pct = |g: &[f64], q: f64| g[((g.len() - 1) as f64 * q) as usize];
+        let pg = gaps(&presents);
+        let sg = gaps(&starts);
+        let secs = seconds;
+        println!("{how}: {} presents in {secs} s ({:.0}/s), interval p10/p50/p90 {:.2}/{:.2}/{:.2} ms; composition mode {mode:?}",
+            presents.len(), presents.len() as f64 / secs, pct(&pg, 0.1), pct(&pg, 0.5), pct(&pg, 0.9));
+        let n = |lo: f64, hi: f64| sg.iter().filter(|&&g| g >= lo && g < hi).count();
+        println!("  panel: {} scans ({:.1} Hz), cycle min/p10/p50/p90/max {:.2}/{:.2}/{:.2}/{:.2}/{:.2} ms, highest line {top}",
+            starts.len(), starts.len() as f64 / secs, sg[0], pct(&sg, 0.1), pct(&sg, 0.5), pct(&sg, 0.9), sg[sg.len() - 1]);
+        println!("  cycles <4.5 ms (~240 Hz) {}, 4.5-6 {}, 6-9.5 {}, >=9.5 (battery fixed rate) {}", n(0.0, 4.5), n(4.5, 6.0), n(6.0, 9.5), n(9.5, 1e9));
+    }
+}
