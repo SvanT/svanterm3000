@@ -512,6 +512,10 @@ fn main() {
         }
         return;
     }
+    if api == "occlude" {
+        lat::occlude(which, args[2].parse().unwrap());
+        return;
+    }
     if api == "scantrace" {
         lat::scantrace(which, args[2].parse().unwrap(), &args[3]);
         return;

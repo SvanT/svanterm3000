@@ -90,7 +90,11 @@ const PREWARM_GLYPHS: u32 = PREWARM_ORDER.len() as u32 * 2;
 // than through the compositor.
 const KEEP_TIMER: usize = 3;
 const KEEP_EVERY_MS: u32 = 40;
-const KEEP_FOR: std::time::Duration = std::time::Duration::from_secs(3);
+// Longer than the pauses between keys: under G-SYNC on battery the panel
+// drops back to its ~103 Hz timing once presents stop, and the next direct
+// echo then waits 15-37 ms for it to switch to VRR (3 s: isolated keys'
+// echo presented -> scan 8.8-9.1 ms; 10 s: 2.7-3.7; docs/240hz-vrr-notes.md).
+const KEEP_FOR: std::time::Duration = std::time::Duration::from_secs(10);
 // When the window isn't on an overlay, Windows puts it (back) there after
 // ~100 presents in a row (measured: gpuprobe promote): so present at the
 // refresh rate, up to this many times, until it is (~0.4 s at 240 Hz).

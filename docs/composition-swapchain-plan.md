@@ -259,6 +259,10 @@ paths 1-2 of 16-17); D3D12 failing -> D3D11 + composition; gdi, warp as
 before. `--bench-features` on the default: 0 of 156 differ. The keep-alive
 stays for the DXGI fallback; removing it can wait until that path is rare.
 
+(2026-12-05: the default is the DXGI swap chain again, with a 10 s
+keep-alive, because under G-SYNC only DXGI gets VRR; the composition
+presenter is `SVPRESENTER=comp`. See docs/240hz-vrr-notes.md.)
+
 The composition presenter the default where supported, DXGI swap chain
 where not (and `SVPRESENTER=dxgi` as the way back); remove the keep-alive
 and promotion if the DXGI path is only a fallback by then (decide from step

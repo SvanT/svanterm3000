@@ -31,6 +31,95 @@ measured on this machine; the rest is from documentation (sources at the end).
   the NVIDIA driver's battery behaviour. To check on mains power: run
   `gpuprobe vblank DISPLAY1`, which should report ~4.17 ms. At 103 Hz an echo waits
   on average ~4.9 ms for the next refresh, instead of ~2.1 ms at 240 Hz.
+- *What forces 103 Hz on battery (checked 2026-12-04 evening, G-SYNC on):*
+  not found, but everything switchable is ruled out. On battery, Windows still
+  reports a fixed 240 Hz mode (QueryDisplayConfig: 2560x1600, total
+  2640x1776, no boost/virtual-refresh flag) while the panel scans every 9.72
+  ms with the blanking stretched to line 4141. The panel's VRR range
+  (Settings → Advanced display) is 100-240 Hz, so it runs at its VRR minimum.
+  Ruled out, each with a fresh unplug and `tearscan comp-max` (comp
+  swapchain present → scan start, mean 4.7-5.5 ms on battery vs 2.27 ms on
+  mains in the same session):
+  - Windows dynamic refresh rate: "isn't supported" on this panel, off.
+  - Power plan (`powercfg /qh`, every AC/DC difference): only dimming and
+    video playback settings differ; Energy Saver turns on at 30% only.
+  - G-Helper (`screen_auto` 0; 60 → 240 Hz mode reset on battery; quit
+    entirely) and ASUS's own refresh switches (`AutoRefreshRate`,
+    `MultipleRefreshRate`, `MaxRefreshRateInternal` all 0).
+  - ASUS services and ASUSSmartDisplayControl stopped before unplugging.
+  - NVIDIA profile settings (`gpuprobe nvprofile global`, read only): only
+    G-SYNC/VSync and "Preferred refresh rate" = highest are set; Battery
+    Boost and the frame limiter only cap game frame rates.
+  - NVIDIA app: Battery Boost off and Power management mode "Prefer
+    maximum performance" (DRS 0x1057EB71 = 1), with a fresh unplug: comp
+    still 4.79-4.94 ms, flips down to line 4100+.
+  - Windows High performance plan, then unplugged: comp 4.60 ms, flips
+    down to line 4024.
+  It's system-wide: scrolling in Chrome for 30 s on battery, the panel
+  scanned 99-104 times a second throughout (cycle p50 9.72 ms, blanking to
+  line 4141) and Chrome presented ~104 frames/s, mostly on the overlay
+  plane (4554 of 4770 "Hardware Composed: Independent Flip").
+  Online, the closest match is a Lenovo forum thread (Legion Slim 7i, RTX
+  4070, dGPU mode, 2023): on battery the refresh drops in normal use and
+  comes back to 165 Hz when a game opens; Windows DRR and Battery Boost
+  were off; no fix
+  (https://forums.lenovo.com/t5/Gaming-Laptops/Refresh-Rate-changes-when-using-battery-on-dGPU-mode/m-p/5248687).
+  A game under G-SYNC would get VRR, which fits our DXGI result. NVIDIA
+  documents one battery rule nearby: under Advanced Optimus the display
+  doesn't switch to the dGPU on battery, so no G-SYNC there (Blur Busters
+  thread 13677 quoting NVIDIA's Advanced Optimus FAQ); not our case in
+  Ultimate mode.
+  Under VRR the cap doesn't apply: a borderless DXGI window under G-SYNC
+  on battery got scans of 4.0-4.5 ms when it presented that fast (present →
+  scan start mean 1.88 ms). Exclusive fullscreen (gpuprobe `excl`) does
+  not lift it (fixed 9.72 ms, 5.11 ms, no VRR). CS2 on battery ran ~60 fps,
+  CPU-bound (CPU busy 16.5 ms, GPU 3.7 ms; the Balanced plan caps the CPU
+  at 2.9-3.6 GHz on battery), panel in VRR repeating frames.
+  Typing test on battery (G-SYNC on, 2 rounds each, echo presented →
+  its scan starts, mean):
+
+  | path | typing | isolated keys |
+  |---|---|---|
+  | comp swapchain | 5.15-5.29 | 3.85-3.88 |
+  | DXGI + keep-alive | **2.66-2.75** | 9.44-11.74 (all direct; p90 20 ms) |
+  | DXGI, no keep-alive (all composed) | 5.03-5.17 | 4.26-5.36 |
+  So on battery DXGI wins while typing but loses on keys after a pause,
+  although those echoes are direct; why is open (the panel's battery idle
+  state?). **The bigger cost on battery is the network**: svanterm's own
+  marks split key → echo presented into key → SSH write (0.3 ms), SSH
+  write → read (network + server) and read → present (~1 ms, ~0.55 on
+  mains). Network + server on battery: p50 5.5-8.4 ms but **p90 31-63
+  ms** (one isolated round p50 31 ms); on mains p50 4.3, p90 4.6 ms. The
+  plan's Wi-Fi "Power Saving Mode" is Maximum Performance on mains but
+  Medium Power Saving on battery (MediaTek MT7925); ICMP ping every 200 ms
+  on battery: p50 5, p90 10, max 35 ms. **Fixed by the user setting the
+  battery value to Maximum Performance** (`powercfg /setdcvalueindex
+  SCHEME_CURRENT 19cbb8fa-5279-450e-9fac-8a3d5fedd0c1
+  12bbebe6-58d6-4636-95bb-3217ef867c1a 0`): rerun on battery, network +
+  server p50 5.2-5.5, p90 5.9-7.5 ms; ping p90 6 ms. Display stages in that
+  rerun (echo presented → scan, mean, typing / isolated): comp 4.9 /
+  3.9-4.7, DXGI + keep-alive 2.9 / 10.3-12.1, so DXGI's isolated-key loss
+  on battery is real. Why (scratchpad isoscan.py over those traces): the
+  isolated keys come 1-2 s after the last keep-alive, and by then the panel
+  is back on the stretched 9.7 ms battery timing (every cycle before the
+  key 9.7 ms). A composed echo just waits for the next slot on that grid
+  (0.2-7.4 ms). A direct DXGI echo there makes the panel leave that timing
+  for VRR, and the switch costs time: present → scan start 15-37 ms in
+  half the cases, with irregular cycles (5-32 ms) right after. **Fixed by
+  keeping the keep-alive going longer than the pauses** (`vrrtype.ps1
+  -Present dxgi+for10000`, bench SVKEEPFOR=10000, battery, Wi-Fi at max
+  performance, 2 rounds against plain dxgi in the same run): the panel stays
+  in VRR (frames end at line 1775, cycles 4-7 ms). Echo presented → scan
+  start, mean, typing / isolated: 10 s keep-alive 2.72-2.79 / **2.71-3.70**,
+  3 s keep-alive 2.82-2.89 / 8.76-9.11; key → scan start isolated 10.6-11.5
+  vs 15.3-17.1 ms. Cost: 1552-1553 keep-alive presents per 65 s run instead
+  of 1122-1138 (+38%), still nothing while idle past 10 s. With that, DXGI
+  beats the composition swapchain on battery for both typing (2.7 vs 4.9)
+  and isolated keys (2.7-3.7 vs 3.9-4.7).
+  So it's the NVIDIA driver's built-in battery policy or the firmware, with
+  no switch we've found. Idle with the foreground app not presenting, the
+  panel sometimes waits at line 1775 instead (cycles 4-10 ms), on mains
+  too. That idle pattern doesn't slow presents (mains comp 2.27 ms).
 - *Measured, on mains power (2026-12-04 10:33, G-SYNC still off):* the
   panel refreshes at 240.0 Hz (vblank 4.167 ms), idle and under load. So the
   103 Hz is a battery-only effect. **Baseline without VRR**
@@ -256,9 +345,50 @@ measured on this machine; the rest is from documentation (sources at the end).
   AMD would mean a cross-adapter copy, ~+145 ms swap chain creation and no
   G-SYNC.
 
+## DXGI + 10 s keep-alive as the default (2026-12-05)
+
+With the Dell leaving, the plan is the panel (and later the 4K screen) at
+240 Hz with G-SYNC on, so the presenter only VRR reaches became the default:
+DXGI, keep-alive 10 s after input (KEEP_FOR, was 3 s). The composition
+swapchain stays behind `SVPRESENTER=comp`. Before switching, the three
+reasons it became the default on 2026-12-01 were measured again under G-SYNC,
+DXGI + 10 s (bench SVKEEPFOR=10000) against comp, 2 rounds each, battery
+(Wi-Fi at max performance) and mains, with `tools/latency/vrrtype.ps1`
+(new: `-Covers 3, 10, 30` puts a repainting window, `gpuprobe occlude`,
+in front for that long and switches back, then 4 keys; `-Scenario flood`).
+Key → echo scan start, mean, unless noted:
+
+| | battery DXGI | battery comp | mains DXGI | mains comp |
+|---|---|---|---|---|
+| typing | 10.0 / 10.5 | 12.1 / 12.1 | 8.8 / 8.6 | 8.5 / 8.7 |
+| isolated keys (4-5 s apart) | 9.3 / 9.8 | 9.8 / 13.1 | 7.6 / 8.9 | 8.6 / 10.6 |
+| first key after a switch back | 9.6 / 9.9 | 11.5 / 16.6 | 8.3 / 6.9 | 9.6 / 10.1 |
+| flood, 60 keys | 12.6 / 13.9 | 18.7 / 18.2 | 12.9 / 11.7 | 11.5 / 12.3 |
+| flood, echo presented → scan | 2.4 / 2.2 | 7.3 / 7.4 | 2.6 / 2.5 | 2.5 / 2.6 |
+| process CPU, idle run (~75 s) | 4.9-5.0 s | 1.1-1.3 s | 3.5-4.1 s | 1.1-1.4 s |
+| process CPU, flood run | 14.6-16.0 s | 12.7-13.3 s | 9.6-10.3 s | 8.7-9.1 s |
+
+- **Switch back** (PresentMon per key): after a 3 s or 10 s cover DXGI's
+  echoes were direct; after 30 s all four keys were composed, as on
+  2026-12-01. They were still no slower than comp's direct echoes (mains
+  5.6-9.6 ms vs 9.2-10.4), because comp waits for the fixed grid.
+- **Flood tails:** 200 keys x 3 rounds on mains: mean 13.2 / 12.3 / 15.4
+  (DXGI) vs 13.2 / 14.3 / 15.6 (comp), p90 16.4-19.0 vs 17.8-20.1, max
+  162-197 vs 135-191. The tails are before the app sees the echo: SSH output
+  stops for ~100 ms (tmux's `TTY_BLOCK_INTERVAL`: tmux stops writing to a
+  client whose output backs up, then redraws) or longer (one 1.6 s gap),
+  with the app idle. 2-8 such gaps per DXGI run, 4-6 per comp run. So the
+  flood tails aren't the presenter. In the 60-key runs DXGI's `Present1`
+  took p50 0.13 ms, a few 3-4 ms calls while typing (comp max 1.6 ms); its
+  12-13 ms calls came right when the window was brought to the front.
+- **Cost:** CPU. The keep-alive now runs through most typing (~24 presents/s,
+  ~1550 per 65 s run), about 2.5 ms of process CPU per present. Battery
+  drain not measured. Making a keep-alive present cheaper is open.
+
 ## What svanterm already does for latency
 
-D3D11 + composition swapchain on an overlay plane (no keep-alive needed),
+D3D11 + DXGI flip swap chain on an overlay plane with VRR (keep-alive 10 s
+after input; before 2026-12-05 the composition swapchain, no keep-alive),
 echo drawn as soon as it arrives (the frame cap at the mode's refresh rate only
 applies to floods), partial redraw, GPU init off the UI thread. Earlier measurements on the
 panel at 240 Hz: keypress->screen mean ~8.7 ms, frame->screen ~2.3-2.6 ms;
@@ -284,7 +414,9 @@ Don't use `gpuprobe vblank` (synthetic under VRR) or `vrrprobe.ps1`
    (direct echoes ~2 ms sooner, but Windows demotes the window after ~6 s
    of echoes alone), and keep-alive every ~10-15 ms or 150 ms (no gain).
    Not solved: keeping a DXGI swap chain direct without presents that
-   disturb VRR. So no VRR presenter for now; the composition swapchain stays.
+   disturb VRR. (Later the same day: DXGI with a 10 s keep-alive measured at
+   least as fast as the composition swapchain on battery and mains, and it
+   is the default since 2026-12-05; see the section above.)
    From the probe: changed rows drawn 3.4 vs 5.2 ms on average with VRR
    (bottom rows 4.6 vs 6.5). The same window with guarded tearing instead
    (G-SYNC off) gets 3.1-4.0 ms, at the cost of the guard's rare cuts.

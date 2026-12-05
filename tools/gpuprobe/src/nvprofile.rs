@@ -7,6 +7,7 @@
 //   gpuprobe nvprofile set <exe> <id>=<value> ...
 //   gpuprobe nvprofile clear <id> ...          back to the global value
 //   gpuprobe nvprofile show <id> ...
+//   gpuprobe nvprofile global [word ...]       the global profile, read only
 //   gpuprobe nvprofile remove
 // Ids and values are hex (0x...) or decimal.
 use std::ffi::c_void;
@@ -198,6 +199,47 @@ pub fn run(args: &[String]) {
                 // Location 0: set in this profile; otherwise inherited.
                 let v = api.setting(profile, id).map_or("not set".into(), |v| format!("0x{:X}{}", v.0, if v.1 == 0 { " (this profile)" } else { " (inherited)" }));
                 println!("  0x{id:08X}: {v}");
+            }
+        }
+        Some("global") => {
+            // gpuprobe nvprofile global [word ...]: every setting the global
+            // profile holds (read only), with the driver's name; with words,
+            // only names containing one of them (case ignored). Then the
+            // driver's other known setting ids whose names match.
+            let enum_settings: unsafe extern "C" fn(Session, Profile, u32, *mut u32, *mut DrsSetting) -> i32 = api.f(0xAE3039DA, "DRS_EnumSettings");
+            let name: unsafe extern "C" fn(u32, *mut u16) -> i32 = api.f(0xD61CBE6E, "DRS_GetSettingNameFromId");
+            let words: Vec<String> = args[1..].iter().map(|w| w.to_lowercase()).collect();
+            let wanted = |n: &str| words.is_empty() || words.iter().any(|w| n.to_lowercase().contains(w));
+            let global = api.global();
+            let mut seen = std::collections::HashSet::new();
+            let mut i = 0;
+            loop {
+                let mut s = zeroed::<DrsSetting>();
+                s.version = version::<DrsSetting>(1);
+                let mut count = 1;
+                if unsafe { enum_settings(api.session, global, i, &mut count, &mut *s) } != OK || count == 0 {
+                    break;
+                }
+                i += 1;
+                seen.insert(s.setting_id);
+                let n = text(&s.setting_name);
+                if wanted(&n) {
+                    let v = if s.setting_type == 0 { format!("0x{:X}", s.current_value[0]) } else { format!("(type {})", s.setting_type) };
+                    let d = if s.is_predefined_valid != 0 && s.setting_type == 0 { format!(", default 0x{:X}", s.predefined_value[0]) } else { String::new() };
+                    println!("0x{:08X} {n}: {v}{d}{}", s.setting_id, if s.is_current_predefined != 0 { "" } else { " (changed)" });
+                }
+            }
+            println!("({i} settings in the global profile)");
+            let avail: unsafe extern "C" fn(*mut u32, *mut u32) -> i32 = api.f(0xF020614A, "DRS_EnumAvailableSettingIds");
+            let mut ids = vec![0u32; 8192];
+            let mut n = ids.len() as u32;
+            if unsafe { avail(ids.as_mut_ptr(), &mut n) } == OK && !words.is_empty() {
+                for &id in &ids[..n as usize] {
+                    let mut t = zeroed::<UnicodeString>();
+                    if !seen.contains(&id) && unsafe { name(id, t.as_mut_ptr()) } == OK && wanted(&text(&t)) {
+                        println!("0x{id:08X} {} (known, not in the global profile)", text(&t));
+                    }
+                }
             }
         }
         Some("set") => {

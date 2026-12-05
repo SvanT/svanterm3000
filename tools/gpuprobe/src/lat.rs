@@ -408,6 +408,14 @@ unsafe fn setup(variant: &str, monitor: &str) -> (HWND, Show, IDXGIOutput) {
             (f.CreateSwapChainForHwnd(&dev, hwnd, &desc, None, None).unwrap(), None)
         };
         let _ = f.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
+        // excl: exclusive fullscreen on the monitor, as many games ask for
+        // (does the driver lift its battery refresh cap for one?). Windows
+        // restores the desktop mode when the process exits.
+        if has("excl") {
+            let r = sc.SetFullscreenState(true, &output);
+            println!("SetFullscreenState(true): {r:?}");
+            sc.ResizeBuffers(0, 0, 0, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(desc.Flags as i32)).unwrap();
+        }
         let bb: ID3D11Texture2D = sc.GetBuffer(0).unwrap();
         let mut rtv = None;
         dev.CreateRenderTargetView(&bb, None, Some(&mut rtv)).unwrap();
@@ -973,6 +981,27 @@ pub fn cs12(monitor: &str) {
 
 // A window over the monitor's work area that paints a changing color on
 // every WM_PAINT (one per process, made on first use and shown on top).
+// gpuprobe occlude <monitor> <ms>: the full-size, repainting window of the
+// cover phase on its own, for another program's test (vrrtype.ps1 brings it
+// to the front, then back to the window under test). Prints its handle,
+// repaints ~10 times a second for <ms>, then closes.
+pub fn occlude(monitor: &str, ms: u64) {
+    unsafe {
+        let occ = occluder(monitor);
+        println!("{}", occ.0 as isize);
+        let until = std::time::Instant::now() + std::time::Duration::from_millis(ms);
+        while std::time::Instant::now() < until {
+            let _ = InvalidateRect(occ, None, true);
+            for _ in 0..10 {
+                pump();
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+        let _ = DestroyWindow(occ);
+        pump();
+    }
+}
+
 unsafe fn occluder(monitor: &str) -> HWND {
     static OCC: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
     unsafe {

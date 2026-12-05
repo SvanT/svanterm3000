@@ -1,6 +1,7 @@
-// The grid pass on D3D11, shown by a presenter (present11.rs): the
-// composition swapchain API where the system can show it directly, else (or
-// with SVPRESENTER=dxgi, and on WARP) a DXGI swap chain.
+// The grid pass on D3D11, shown by a presenter (present11.rs): a DXGI swap
+// chain, or with SVPRESENTER=comp the composition swapchain API where the
+// system can show it directly. DXGI is the default since 2026-12-05: under
+// G-SYNC only it gets VRR (docs/240hz-vrr-notes.md).
 //
 // One device for all windows on a GPU (Device, below): each window has its
 // own presenter, cells, atlas and blend tables on it. All windows run on one
@@ -91,7 +92,7 @@ impl Device {
             // The composition swapchain API asks for a device without the
             // driver's internal threading (measured: frames reach the screen
             // ~1 ms sooner, less CPU). Bench: SVD3D11NOTHREADS=1 for DXGI too.
-            let comp = !warp && std::env::var_os("SVPRESENTER").is_none_or(|v| v != "dxgi");
+            let comp = !warp && std::env::var_os("SVPRESENTER").is_some_and(|v| v == "comp");
             let mut flags = D3D11_CREATE_DEVICE_SINGLETHREADED;
             if comp || (cfg!(feature = "bench") && std::env::var_os("SVD3D11NOTHREADS").is_some_and(|v| v == "1")) {
                 flags |= D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS;

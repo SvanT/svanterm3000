@@ -163,26 +163,27 @@ pane's top line time isn't shown.
 ## Renderer
 
 The GPU draws with Direct3D 11: the same pixels as the CPU renderer. Frames
-go to the screen through the composition swapchain API (Windows 11, WDDM 3
-drivers): a maximized window is shown straight on the screen (a hardware
-plane) rather than through the compositor, ~2.5 ms sooner on the 240 Hz
-panel and tear-free, from the first key after a pause or after switching
-back from another window, with one present per frame. Smaller windows are
-composed (Windows only gives a plane to windows covering about half the
-monitor). GDI draws the window's first frames while the GPU device is made
-on another thread (~0.2 s).
+go to the screen through a DXGI flip swap chain: a maximized window is shown
+straight on the screen (a hardware plane) rather than through the
+compositor, and with G-SYNC on it gets variable refresh, so an echo starts
+the panel's next scan instead of waiting for it. To stay on the plane it
+presents the frame again every 40 ms for 10 s after input (the
+keep-alive), and after a pause it presents at the refresh rate until
+Windows puts it back there. Smaller windows are composed (Windows only gives
+a plane to windows covering about half the monitor). GDI draws the window's
+first frames while the GPU device is made on another thread (~0.2 s).
 
-`SVPRESENTER=dxgi` shows frames through a DXGI swap chain instead (also used
-where the composition swapchain can't show frames directly, and on WARP);
-it needs presents every ~47 ms after input to stay on the direct path
-(the keep-alive) and still loses it after a pause. `SVRENDERER` picks
-another renderer:
+`SVPRESENTER=comp` uses the composition swapchain API instead (Windows 11,
+WDDM 3 drivers): on the plane from the first key after a pause or a switch
+back, with one present per frame and no keep-alive, but never variable
+refresh (the default until 2026-12-05; measurements in
+docs/240hz-vrr-notes.md). `SVRENDERER` picks another renderer:
 
 - `gdi`: CPU rendering presented with GDI (also the default in remote
   desktop sessions, and for any value it doesn't know);
 - `warp`: Direct3D 11 on the CPU (used after a GPU is lost three times in
-  a row, where GDI can't draw the window again: after a DXGI swap chain;
-  after the composition swapchain GDI takes over).
+  a row, where GDI can't draw the window again: after a DXGI swap chain,
+  the default; with `SVPRESENTER=comp` GDI takes over).
 
 Direct3D 12, Vulkan and OpenGL renderers were built and measured (git
 history before 2026-12-02) and removed: none beat Direct3D 11 here.
