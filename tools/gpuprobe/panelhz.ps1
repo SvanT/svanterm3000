@@ -14,4 +14,4 @@ if ($out -notmatch 'refresh ([\d.]+) ms') { $out; throw 'no refresh in the probe
 $ms = [double]$Matches[1]
 $power = if ((Get-CimInstance Win32_Battery).BatteryStatus -eq 2) { 'AC' } else { 'battery' }
 '{0}: {1:N3} ms per refresh = {2:N0} Hz ({3})' -f $Monitor, $ms, (1000 / $ms), $power
-if ($ms -gt 6) { 'Battery cap is on. Win+Alt+B twice (HDR off, then on) clears it until the next reboot.' }
+if ($ms -gt 6) { 'Battery cap is on (~103 Hz for ordinary windows). While Settings > Display > HDR is open it lifts; see docs/240hz-vrr-notes.md.' }

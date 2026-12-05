@@ -235,13 +235,25 @@ measured on this machine; the rest is from documentation (sources at the end).
   covers both the 103 Hz and the 240 Hz unplug. The driver
   (nvlddmkm.sys) has setting names `lowPowerHdr`, `lowPowerHdrAllowDwm`,
   `RmDispLowPowerFeatures` (none set in the registry); the panel runs HDR.
-  HDR off on battery (22:01, Win+Alt+B): 240 Hz at once (95% of cycles
-  4.17 ms, 233 scans/s, line 1775, comp present -> scan mean 2.26 ms). HDR
-  back on (22:01:52): still 240 Hz (4.167 ms, line 1775, mean 2.22 ms). So
-  HDR isn't what caps it; switching HDR off and on clears the 103 Hz mode,
-  like whatever happened in the evening (HDR was on then too). It survives a
-  charger replug (in 22:03:25, out 22:03:38: 4.165 ms, line 1775, mean
-  2.13 ms). **Workaround: after a boot, Win+Alt+B twice.** Reading the
+  HDR off on battery (22:01): 240 Hz at once (95% of cycles 4.17 ms, 233
+  scans/s, line 1775, comp present -> scan mean 2.26 ms). HDR back on
+  (22:01:52): still 240 Hz (4.167 ms, line 1775, mean 2.22 ms), also through
+  a charger replug (22:03) and a G-Helper 60 -> 240 Hz switch (22:07).
+  **Correction (22:30): it isn't HDR and the toggle doesn't clear it.** The
+  user found that the panel runs 240 Hz on battery while Windows Settings'
+  HDR page is open, and the cap returns when it's closed; the HDR toggles
+  above were made there. Measured with the page open: 4.166 ms. The
+  SystemSettings process then has Media Foundation's video stack loaded
+  (`MFMediaEngine.dll`, `mfmkvsrcsnk.dll`, `DXVA2.DLL`, `mfsvr.dll`): the
+  page's HDR video preview. The evening's 240 Hz may have had some other
+  app holding the same state. In the driver
+  `lowPowerHdr`/`lowPowerHdrAllowDwm` are two names in a list of display
+  registry policies, next to `preferredVirtualRefreshMechanism`,
+  `rgMethodVirtualRefreshUseFrontPorch`, `enableKeepPanelPowerDrrModeset`
+  and `vblCooldownTimeMs`; "virtual refresh through the front porch" is
+  what the cap looks like (same mode, blanking stretched to line 4141).
+  None is documented online. Windows' own "turn off HDR on battery" is off
+  here (`DisableHDROnBattery` = 0). Reading the
   mode needs a probe that draws its own fixed-refresh frames: in the 103 Hz
   mode, with the Claude app in front (it gets G-SYNC), a scanline-only trace
   showed the panel following Claude's frames (4-15 ms cycles, top line 1775)
