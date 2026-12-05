@@ -100,8 +100,8 @@ const KEEP_FOR: std::time::Duration = std::time::Duration::from_secs(10);
 // refresh rate, up to this many times, until it is (~0.4 s at 240 Hz).
 const PROMOTE_PRESENTS: u32 = 150;
 
-// Bench builds: SVKEEPALIVE=0, SVPROMOTE=0 and SVKICK=0 turn the GPU
-// renderer's keep-alive, refresh-rate presents and GPU wake off, to compare.
+// Bench builds: SVKEEPALIVE=0, SVPROMOTE=0, SVKICK=0 and SVRETURN=0 turn the GPU
+// renderer's keep-alive, refresh-rate presents, GPU wake and promotion on\n// coming back to the front off, to compare.
 fn latency_aid(var: &str) -> bool {
     #[cfg(feature = "bench")]
     {
@@ -242,6 +242,11 @@ struct App {
     frame: std::time::Duration,
     monitor: isize,
     last_input: Instant,
+    // GPU renderer: keep-alive presents run until KEEP_FOR after this (the
+    // last input, or the window coming back to the front).
+    keep_from: Instant,
+    // Minimized (WM_SIZE): coming back from it is a return to the front.
+    iconic: bool,
     // GPU renderer: the last present (drawn or kept alive), and how many
     // refresh-rate presents are left to get onto an overlay.
     last_present: Instant,
@@ -490,6 +495,10 @@ impl App {
         if self.promote == 0 {
             return;
         }
+        if self.minimized() {
+            self.promote = 0; // not a failure: back_in_front tries again
+            return;
+        }
         if self.renderer.direct(self.frame) == Some(true) {
             crate::presentlog::mark("promoted");
             self.promote = 0;
@@ -512,6 +521,30 @@ impl App {
         }
         if self.promote > 0 {
             pacer_schedule((self.last_present + self.frame).max(Instant::now() + std::time::Duration::from_millis(1)));
+        }
+    }
+
+    fn minimized(&self) -> bool {
+        unsafe { IsIconic(self.hwnd) }.as_bool()
+    }
+
+    // GPU renderer, the window back in front (switched back to, or
+    // restored): get it onto an overlay again before the first key, and
+    // keep it there as after input. Windows takes a minimized window off
+    // the overlay, and a covered one once its keep-alive has stopped: the
+    // first echoes after that were all composed (measured 2026-12-05,
+    // 11-15 ms instead of 6-14). Promotion takes ~0.4 s at 240 Hz, usually
+    // before the first key. Bench: SVRETURN=0 turns it off, to compare.
+    fn back_in_front(&mut self) {
+        if !self.renderer.latency_aids() || !latency_aid("SVKEEPALIVE") || !latency_aid("SVRETURN") || self.minimized() {
+            return;
+        }
+        crate::presentlog::mark("back");
+        self.keep_from = Instant::now();
+        unsafe { SetTimer(self.hwnd, KEEP_TIMER, keep_every_ms(), None) };
+        if latency_aid("SVPROMOTE") {
+            self.promote_failed = None;
+            let _ = self.start_promote();
         }
     }
 
@@ -716,6 +749,9 @@ impl App {
         self.panes.focus(gained);
         self.flush();
         self.draw(true);
+        if gained {
+            self.back_in_front();
+        }
     }
 
     fn cell_at(&self, x: i32, y: i32) -> (u16, u16) {
@@ -1108,6 +1144,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
         if matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN | WM_CHAR | WM_SYSCHAR | WM_MOUSEWHEEL | WM_LBUTTONDOWN | WM_MBUTTONDOWN | WM_RBUTTONDOWN) {
             with_app(&mut |app| {
                 app.last_input = Instant::now();
+                app.keep_from = app.last_input;
                 app.echo_from = Some(app.settled);
                 if app.renderer.latency_aids() && latency_aid("SVKEEPALIVE") {
                     SetTimer(hwnd, KEEP_TIMER, keep_every_ms(), None);
@@ -1148,7 +1185,16 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             }
             WM_SIZE => {
                 let (w, h) = ((lp.0 & 0xffff) as i32, ((lp.0 >> 16) & 0xffff) as i32);
-                with_app(&mut |app| app.on_size(w, h));
+                with_app(&mut |app| {
+                    app.on_size(w, h);
+                    // Restored: focus may have come while still minimized.
+                    let iconic = wp.0 == SIZE_MINIMIZED as usize;
+                    if app.iconic && !iconic {
+                        app.iconic = false;
+                        app.back_in_front();
+                    }
+                    app.iconic |= iconic;
+                });
                 LRESULT(0)
             }
             WM_PAINT => {
@@ -1273,7 +1319,9 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 // without typing).
                 let always = cfg!(feature = "bench") && std::env::var_os("SVKEEPALIVE").is_some_and(|v| v == "always");
                 with_app(&mut |app| {
-                    if app.last_input.elapsed() > keep_for() && !always {
+                    if (app.keep_from.elapsed() > keep_for() && !always) || app.minimized() {
+                        // Minimized: presents are composed and promotion
+                        // fails (measured: ~1000 wasted presents in 43 s).
                         let _ = KillTimer(hwnd, KEEP_TIMER);
                     } else if app.promote > 0 || app.echo_pending() {
                         // Presenting at the refresh rate already, or an echo
@@ -1675,6 +1723,8 @@ fn open_window() -> bool {
                     frame: refresh_interval(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)),
                     monitor: MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST).0 as isize,
                     last_input: Instant::now(),
+                    keep_from: Instant::now(),
+                    iconic: false,
                     prewarm: 0,
                     last_present: Instant::now(),
                     promote: 0,

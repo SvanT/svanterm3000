@@ -11,6 +11,7 @@
 # -Covers 3, 10, 30: then, per value, another window (gpuprobe occlude: full
 # size, repainting) is brought to the front for that many seconds, this one
 # is switched back to, and 4 keys follow ("switch-first", then "switch").
+# -Minimize: minimize the window instead (then restore it).
 # -Scenario flood: a tmux pane floods below the echo pane; the echo is then
 # the first present after the app's echo mark.
 #   .\vrrtype.ps1 -Exe ..\..\target\release\svanterm3000.exe -Present comp, dxgi
@@ -23,6 +24,8 @@ param(
     [int]$Isolated = 12,
     [int[]]$Covers = @(),
     [ValidateSet('idle', 'flood')][string]$Scenario = 'idle',
+    # With -Covers: minimize the window for that long instead of covering it.
+    [switch]$Minimize,
     [string]$Monitor = 'DISPLAY1',
     # Also log present modes (PresentMon 2.x; no admin needed with a session name).
     [string]$PresentMon
@@ -38,6 +41,8 @@ public static class VrrType {
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
     [DllImport("user32.dll")] public static extern bool BringWindowToTop(IntPtr h);
     [DllImport("user32.dll")] public static extern bool IsZoomed(IntPtr h);
+    [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int cmd);
+    [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);
     [StructLayout(LayoutKind.Sequential)] public struct RECT { public int L, T, R, B; }
     [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
     [DllImport("user32.dll")] public static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra);
@@ -60,13 +65,19 @@ function Measure-Run([string]$presenter, [int]$round) {
     if ($opt -eq 'nokeep') { $env:SVKEEPALIVE = '0' }
     # "dxgi+promote": keep-alive presents only until the window is direct.
     if ($opt -eq 'promote') { $env:SVKEEPALIVE = 'promote' }
+    # "dxgi+always": keep-alive presents never stop once started (bench
+    # SVKEEPALIVE=always), also while another window is in front.
+    if ($opt -eq 'always') { $env:SVKEEPALIVE = 'always' }
+    # "dxgi+noreturn": no promotion when the window comes back to the front
+    # (bench SVRETURN=0), as before 2026-12-05.
+    if ($opt -eq 'noreturn') { $env:SVRETURN = '0' }
     # "dxgi+keep8": a keep-alive every 8 ms (SVKEEPEVERY), above the panel's VRR minimum.
     if ($opt -match '^keep(\d+)$') { $env:SVKEEPEVERY = $Matches[1] }
     # "dxgi+for10000": keep-alive presents for 10 s after activity (SVKEEPFOR),
     # longer than the isolated keys' gaps.
     if ($opt -match '^for(\d+)$') { $env:SVKEEPFOR = $Matches[1] }
     $env:SVRENDERER = 'd3d11'; $env:SVPRESENTER = $which; $env:SVPRESENTLOG = "$base.present"; $env:SVNOCLIPBOARD = '1'
-    try { $p = Start-TestWindow $Exe $Scenarios[$Scenario] $title } finally { Remove-Item env:SVRENDERER, env:SVPRESENTER, env:SVPRESENTLOG, env:SVNOCLIPBOARD, env:SVKEEPALIVE, env:SVKEEPEVERY, env:SVKEEPFOR -ErrorAction SilentlyContinue }
+    try { $p = Start-TestWindow $Exe $Scenarios[$Scenario] $title } finally { Remove-Item env:SVRENDERER, env:SVPRESENTER, env:SVPRESENTLOG, env:SVNOCLIPBOARD, env:SVKEEPALIVE, env:SVKEEPEVERY, env:SVKEEPFOR, env:SVRETURN -ErrorAction SilentlyContinue }
     try {
         Start-Sleep 8
         $p.Refresh(); $h = $p.MainWindowHandle
@@ -102,23 +113,33 @@ function Measure-Run([string]$presenter, [int]$round) {
             # A key, then another window in front for $c s (closing itself
             # 2 s after we've switched back, as when it stays open behind).
             & $send 'pre' 0; Start-Sleep -Milliseconds 200; & $send 'pre' 1; Start-Sleep 1
-            $occOut = "$base.occ$c"
-            $o = Start-Process $probe -ArgumentList 'occlude', $Monitor, ($c * 1000 + 2500) -PassThru -NoNewWindow -RedirectStandardOutput $occOut
-            $occ = [IntPtr]::Zero
-            for ($w = 0; $w -lt 50 -and $occ -eq [IntPtr]::Zero; $w++) { Start-Sleep -Milliseconds 20; $l = Get-Content $occOut -ErrorAction SilentlyContinue | Select-Object -First 1; if ($l) { $occ = [IntPtr][long]$l } }
-            if ($occ -eq [IntPtr]::Zero) { throw 'no occluder window' }
-            [VrrType]::keybd_event(0x12, 0, 0, [UIntPtr]::Zero); [VrrType]::keybd_event(0x12, 0, 2, [UIntPtr]::Zero)
-            [void][VrrType]::BringWindowToTop($occ); [void][VrrType]::SetForegroundWindow($occ)
-            Start-Sleep -Milliseconds ($c * 1000)
-            $wasFront = [VrrType]::GetForegroundWindow() -eq $occ
-            # Switch back, as Alt-Tab would.
-            [VrrType]::keybd_event(0x12, 0, 0, [UIntPtr]::Zero); [VrrType]::keybd_event(0x12, 0, 2, [UIntPtr]::Zero)
-            [void][VrrType]::BringWindowToTop($h); [void][VrrType]::SetForegroundWindow($h)
+            if ($Minimize) {
+                [void][VrrType]::ShowWindow($h, 6)  # SW_MINIMIZE
+                Start-Sleep -Milliseconds ($c * 1000)
+                $wasFront = [VrrType]::IsIconic($h)
+                [VrrType]::keybd_event(0x12, 0, 0, [UIntPtr]::Zero); [VrrType]::keybd_event(0x12, 0, 2, [UIntPtr]::Zero)
+                [void][VrrType]::ShowWindow($h, 9)  # SW_RESTORE
+                [void][VrrType]::BringWindowToTop($h); [void][VrrType]::SetForegroundWindow($h)
+                $o = $null
+            } else {
+                $occOut = "$base.occ$c"
+                $o = Start-Process $probe -ArgumentList 'occlude', $Monitor, ($c * 1000 + 2500) -PassThru -NoNewWindow -RedirectStandardOutput $occOut
+                $occ = [IntPtr]::Zero
+                for ($w = 0; $w -lt 50 -and $occ -eq [IntPtr]::Zero; $w++) { Start-Sleep -Milliseconds 20; $l = Get-Content $occOut -ErrorAction SilentlyContinue | Select-Object -First 1; if ($l) { $occ = [IntPtr][long]$l } }
+                if ($occ -eq [IntPtr]::Zero) { throw 'no occluder window' }
+                [VrrType]::keybd_event(0x12, 0, 0, [UIntPtr]::Zero); [VrrType]::keybd_event(0x12, 0, 2, [UIntPtr]::Zero)
+                [void][VrrType]::BringWindowToTop($occ); [void][VrrType]::SetForegroundWindow($occ)
+                Start-Sleep -Milliseconds ($c * 1000)
+                $wasFront = [VrrType]::GetForegroundWindow() -eq $occ
+                # Switch back, as Alt-Tab would.
+                [VrrType]::keybd_event(0x12, 0, 0, [UIntPtr]::Zero); [VrrType]::keybd_event(0x12, 0, 2, [UIntPtr]::Zero)
+                [void][VrrType]::BringWindowToTop($h); [void][VrrType]::SetForegroundWindow($h)
+            }
             Start-Sleep -Milliseconds 500
-            "    covered $c s (other window in front: $wasFront), back in front: $([VrrType]::GetForegroundWindow() -eq $h)"
+            "    $(if ($Minimize) { 'minimized' } else { 'covered' }) $c s ($(if ($Minimize) { 'was minimized' } else { 'other window in front' }): $wasFront), back in front: $([VrrType]::GetForegroundWindow() -eq $h)"
             for ($i = 0; $i -lt 4; $i++) { & $send ($(if ($i) { 'switch' } else { 'switch-first' })) $i; Start-Sleep -Milliseconds 150 }
-            $o.WaitForExit(10000) | Out-Null
-            Remove-Item $occOut -ErrorAction SilentlyContinue
+            if ($o) { $o.WaitForExit(10000) | Out-Null }
+            if (-not $Minimize) { Remove-Item $occOut -ErrorAction SilentlyContinue }
             Start-Sleep 1
         }
         Set-Content "$base.keys" $keys

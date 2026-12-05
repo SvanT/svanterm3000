@@ -231,7 +231,7 @@ and draw time. Set it before running `tools\latency\ab.ps1` on bench builds.
 vblanks and every draw over 2.5 ms (`tools\latency\screen.ps1` reads it),
 `SVBENCHGAP=<ms>` spaces `--bench-render`'s frames (a GPU that presents
 straight to the screen waits for the vblank otherwise), and
-`SVKEEPALIVE=0`, `SVPROMOTE=0`, `SVKICK=0` turn off the GPU renderer's
+`SVKEEPALIVE=0`, `SVPROMOTE=0`, `SVKICK=0`, `SVRETURN=0` turn off the GPU renderer's
 latency aids to compare, `SVKEEPEVERY=<ms>` and `SVKEEPFOR=<ms>` change how
 often and how long after input the keep-alive presents,
 `SVLOSE=<ms>` loses the GPU device that long after each start, and

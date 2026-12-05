@@ -383,7 +383,60 @@ Key → echo scan start, mean, unless noted:
   12-13 ms calls came right when the window was brought to the front.
 - **Cost:** CPU. The keep-alive now runs through most typing (~24 presents/s,
   ~1550 per 65 s run), about 2.5 ms of process CPU per present. Battery
-  drain not measured. Making a keep-alive present cheaper is open.
+  drain not measured. Making a keep-alive present cheaper is open. (Later:
+  most of that CPU was the present log's own threads; see below.)
+
+## What the keep-alive costs, and coming back to the front (2026-12-05)
+
+`tools/latency/kacost.ps1`: a test window in front, the keep-alive running
+without input (bench SVKEEPALIVE=always), ~25 s a variant. It reads, without
+admin, the app's CPU per thread (with the module each thread started in),
+CPU package power (`\Energy Meter(rapl_package0_pkg)\Power`, mW), GPU power
+(nvidia-smi) and, on battery, the system's (`\Power Meter(power meter (0))\Power`).
+
+- **The present log costs more than the keep-alive.** With SVPRESENTLOG set,
+  bench builds run a WaitForVBlank thread and, for DXGI, poll frame
+  statistics every 0.5 ms. Every CPU figure from vrrtype runs includes that.
+  Measure cost with the log off (kacost's default).
+- **Cost of a keep-alive running nonstop** (battery, 10 s, 2 rounds):
+  off 0-31 ms app CPU, CPU package 3.43 W, GPU 9.0 W at 185 MHz; on 484-531
+  ms (UI thread ~1 ms and NVIDIA's driver thread ~1.3 ms a present, as
+  GetThreadTimes charges whole 15.6 ms ticks), package 3.97-4.18 W, GPU
+  9.65 W at 231 MHz. So about +0.5-0.7 W CPU package and +0.6 W GPU. Without
+  the driver's threading (SVD3D11NOTHREADS=1) the work moves to the UI
+  thread at the same power. Comp idle: 0 ms, 3.48 W, 9.2-9.4 W.
+- **Per present there is little to trim:** a keep-alive draws no rows and
+  presents a 1x1 dirty rect, ~0.28 ms on our side (draw mark → present
+  done); the rest is the driver and the GPU waking up.
+- **Fewer presents:** the window stays direct at 64 ms between presents
+  (SVKEEPEVERY=60: 269/269 Hardware Composed) and is lost at ~81 ms (80: 274
+  of 318 composed; 100: demoted and promoted over and over; 150: all
+  composed). 48 vs 64 ms showed no power difference, so the 40 ms timer stays.
+- **Covered:** with the keep-alive running throughout (bench `always`), a
+  window under a full-size one stays on the overlay (2236/2236 presents
+  Hardware Composed) and is direct right after a 30 s cover.
+- **Minimized:** presents are composed, and promotion fails (then waits
+  30 s). Before: after a restore all 4 keys were composed, even after 3 s.
+
+So the keep-alive now also starts when the window comes back to the front
+(focus, or restored from minimized): the 10 s run restarts, and the window
+presents at the refresh rate until it is direct again, ignoring an earlier
+failed promotion; nothing is presented while minimized. Bench SVRETURN=0
+turns that off (`vrrtype.ps1 -Present dxgi, dxgi+noreturn -Covers 3, 10, 30
+[-Minimize]`). Mains, 2 rounds, 4 keys from 0.5 s after the return:
+
+| Away | Before | Now |
+|---|---|---|
+| covered 3 s / 10 s | direct | direct |
+| covered 30 s | all composed | 1st key composed, the rest direct |
+| minimized 3 s | 1st key composed | all direct |
+| minimized 10 s / 30 s | all composed | 1st key (once the 2nd) composed |
+
+Windows wants ~100 presents in a row before it promotes: after a 30 s cover
+the first key came after 95; after a restore the window was direct 330-560
+ms after it. Still open: presenting faster than the refresh rate to promote
+sooner (if Windows counts presents), or keeping the keep-alive going while
+covered (~1.2 W while it runs; the power test decides).
 
 ## What svanterm already does for latency
 
