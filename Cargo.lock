@@ -911,7 +911,7 @@ dependencies = [
 [[package]]
 name = "pageant"
 version = "0.2.5"
-source = "git+https://github.com/SvanT/russh?rev=b148af8a49d4214cfefb4ddb04b94a4d3e267bc9#b148af8a49d4214cfefb4ddb04b94a4d3e267bc9"
+source = "git+https://github.com/SvanT/russh?rev=5dac9157a54af850a2b3311c8559f2bcac64c7de#5dac9157a54af850a2b3311c8559f2bcac64c7de"
 dependencies = [
  "base16ct",
  "byteorder",
@@ -1170,7 +1170,7 @@ dependencies = [
 [[package]]
 name = "russh"
 version = "0.66.1"
-source = "git+https://github.com/SvanT/russh?rev=b148af8a49d4214cfefb4ddb04b94a4d3e267bc9#b148af8a49d4214cfefb4ddb04b94a4d3e267bc9"
+source = "git+https://github.com/SvanT/russh?rev=5dac9157a54af850a2b3311c8559f2bcac64c7de#5dac9157a54af850a2b3311c8559f2bcac64c7de"
 dependencies = [
  "aes",
  "bitflags",
@@ -1227,7 +1227,7 @@ dependencies = [
 [[package]]
 name = "russh-cryptovec"
 version = "0.66.0"
-source = "git+https://github.com/SvanT/russh?rev=b148af8a49d4214cfefb4ddb04b94a4d3e267bc9#b148af8a49d4214cfefb4ddb04b94a4d3e267bc9"
+source = "git+https://github.com/SvanT/russh?rev=5dac9157a54af850a2b3311c8559f2bcac64c7de#5dac9157a54af850a2b3311c8559f2bcac64c7de"
 dependencies = [
  "log",
  "nix",
@@ -1258,7 +1258,7 @@ dependencies = [
 [[package]]
 name = "russh-util"
 version = "0.66.0"
-source = "git+https://github.com/SvanT/russh?rev=b148af8a49d4214cfefb4ddb04b94a4d3e267bc9#b148af8a49d4214cfefb4ddb04b94a4d3e267bc9"
+source = "git+https://github.com/SvanT/russh?rev=5dac9157a54af850a2b3311c8559f2bcac64c7de#5dac9157a54af850a2b3311c8559f2bcac64c7de"
 dependencies = [
  "tokio",
  "wasm-bindgen",
