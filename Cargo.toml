@@ -68,11 +68,12 @@ opt-level = 3
 lto = "thin"
 codegen-units = 1
 
-# russh 0.66.1 plus two fixes (SvanT/russh, branch client-adjust-window,
-# sent upstream as Eugeny/russh#854; drop this once a release has them):
+# russh 0.66.1 plus one commit (SvanT/russh, branch client-adjust-window,
+# sent upstream as Eugeny/russh#854; drop this once a release has it):
 # the client stored Handler::adjust_window's target but kept granting
 # config.window_size, so the adaptive window (src/ssh.rs, Flow) had no
 # effect; and a rekey dropped the connection once more than twice
-# config.window_size arrived during it, though the window had grown.
+# config.window_size arrived during it, though the window had grown (now
+# twice the largest window granted).
 [patch.crates-io]
-russh = { git = "https://github.com/SvanT/russh", rev = "a9b4667c9b92daf70c8e617faaeebd39b5c333de" }
+russh = { git = "https://github.com/SvanT/russh", rev = "fe3c5b9f4392569d5b4771ab0b3930c91a39cdcb" }
