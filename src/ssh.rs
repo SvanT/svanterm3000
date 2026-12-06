@@ -242,6 +242,13 @@ async fn connect(target: &Target, forwards: &Forwards, control: bool) -> Result<
             ..Default::default()
         },
         window_size: fixed.unwrap_or(start),
+        // Bench builds: SVREKEYMB=<MB> re-keys after that much is read
+        // (russh's default is 1 GiB), to test re-keying under a flood.
+        #[cfg(feature = "bench")]
+        limits: match std::env::var("SVREKEYMB").ok().and_then(|v| v.parse::<usize>().ok()) {
+            Some(mb) => russh::Limits { rekey_read_limit: (mb << 20).min(1 << 30), ..Default::default() },
+            None => Default::default(),
+        },
         ..Default::default()
     });
     let handler = Handler { target: target.clone(), remote_ports: forwards.remote.clone(), problem: problem.clone(), flow: flow.clone() };
