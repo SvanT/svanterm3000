@@ -38,7 +38,8 @@ Run `build.cmd`. It:
 
 1. fetches libghostty-vt (the official Windows build, checked against a
    pinned SHA-256) into `vendor\` if it's missing;
-2. builds the release binary;
+2. builds the release binary with exactly the dependency versions in
+   `Cargo.lock` (`--locked`) and the Rust version in `rust-toolchain.toml`;
 3. stages it with `ghostty-vt.dll` and your `config.json`;
 4. runs `svanterm3000.exe --startup-check` (config, fonts, libghostty-vt; no
    window, no connection);
@@ -50,9 +51,24 @@ installed copy is never stopped, and the build refuses instead. The two
 previous builds are kept under `bin\previous-build-*`; older ones are
 removed.
 
+## Dependencies
+
+- `Cargo.toml` lists the direct dependencies as version ranges (`"1"`: any
+  1.x; `"0.66.1"`: 0.66.1 up to, not including, 0.67). `Cargo.lock`, committed,
+  pins every crate in the tree to an exact version and SHA-256. Builds use it
+  as it is (`--locked`); `cargo update` moves versions on purpose (Renovate
+  opens pull requests for that).
+- `rust-toolchain.toml` pins the compiler; rustup installs that version on
+  first use.
+- libghostty-vt comes from `scripts\fetch-ghostty-vt.ps1`: a pinned version
+  and SHA-256.
+- The R&D probes in `tools\gpuprobe` and `tools\text2d` are separate crates
+  with their own `Cargo.lock`, still on `windows` 0.58 (text2d's Skia needs
+  0.62); the app moved to 0.101 on 2026-12-06.
+
 ## Test
 
-`test.cmd` (or `cargo test --release`) runs the unit tests: known_hosts
+`test.cmd` (or `cargo test --release --locked`) runs the unit tests: known_hosts
 matching, URL detection, box drawing geometry and the worker pool.
 
 For trying a build against the server without touching a real tmux session:

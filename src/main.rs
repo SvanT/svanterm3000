@@ -257,7 +257,7 @@ impl Shared {
         if !self.toggled {
             return self.title.clone();
         }
-        HSTRING::from(format!("{} ({})", self.title, if self.control { "control" } else { "normal" }))
+        HSTRING::from(format!("{} ({})", self.title.display(), if self.control { "control" } else { "normal" }))
     }
 }
 
@@ -364,7 +364,7 @@ impl App {
         // A big frame (a full redraw: 31.5 MB at 4K) leaves a big buffer:
         // give it back after a second without one, restarting the timer.
         if self.renderer.holds_big_buffer() {
-            unsafe { SetTimer(self.hwnd, TRIM_TIMER, TRIM_AFTER_MS, None) };
+            unsafe { SetTimer(Some(self.hwnd), TRIM_TIMER, TRIM_AFTER_MS, None) };
         }
     }
 
@@ -425,7 +425,7 @@ impl App {
             self.renderer.fonts_changed();
             self.draw(true);
             self.prewarm = 0;
-            unsafe { SetTimer(self.hwnd, PREWARM_TIMER, PREWARM_FIRST_MS, None) };
+            unsafe { SetTimer(Some(self.hwnd), PREWARM_TIMER, PREWARM_FIRST_MS, None) };
             #[cfg(feature = "bench")]
             crate::presentlog::mark("fonts-rebuilt");
         }
@@ -538,12 +538,12 @@ impl App {
         if vk == b'M' as u16 && ctrl && shift {
             // Every window switches, outside this handler (see toggle_mode).
             unsafe {
-                let _ = PostMessageW(self.hwnd, WM_APP_TOGGLE_MODE, WPARAM(0), LPARAM(0));
+                let _ = PostMessageW(Some(self.hwnd), WM_APP_TOGGLE_MODE, WPARAM(0), LPARAM(0));
             }
         } else if vk == b'N' as u16 && ctrl && shift {
             // A new window, created outside this handler (see WM_APP_NEW_WINDOW).
             unsafe {
-                let _ = PostMessageW(self.hwnd, WM_APP_NEW_WINDOW, WPARAM(0), LPARAM(0));
+                let _ = PostMessageW(Some(self.hwnd), WM_APP_NEW_WINDOW, WPARAM(0), LPARAM(0));
             }
         } else if vk == b'V' as u16 && ctrl && shift {
             self.panes.text("\x16", false); // literal ^V
@@ -899,10 +899,10 @@ impl App {
     fn copy_timer(&mut self) {
         match self.panes.copy_tick() {
             Some(t) => unsafe {
-                SetTimer(self.hwnd, COPY_TIMER, (t.saturating_duration_since(Instant::now()).as_millis() as u32).max(1), None);
+                SetTimer(Some(self.hwnd), COPY_TIMER, (t.saturating_duration_since(Instant::now()).as_millis() as u32).max(1), None);
             },
             None => unsafe {
-                let _ = KillTimer(self.hwnd, COPY_TIMER);
+                let _ = KillTimer(Some(self.hwnd), COPY_TIMER);
             },
         }
     }
@@ -1085,7 +1085,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                         None => IDC_IBEAM,
                     };
                 });
-                SetCursor(LoadCursorW(None, cursor).unwrap_or_default());
+                SetCursor(Some(LoadCursorW(None, cursor).unwrap_or_default()));
                 LRESULT(1)
             }
             WM_MOUSEMOVE => {
@@ -1111,7 +1111,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 with_app(&mut |app| {
                     // Control mode: a pane held too long is drawn anyway.
                     if app.panes.held_panes() {
-                        let _ = KillTimer(hwnd, HOLD_TIMER);
+                        let _ = KillTimer(Some(hwnd), HOLD_TIMER);
                         app.draw(false);
                         return;
                     }
@@ -1119,18 +1119,18 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                     let left = app.hold_since.get().filter(|_| app.held.get()).map(|t| std::time::Duration::from_millis(HOLD_TIMEOUT_MS as u64).saturating_sub(t.elapsed()));
                     match left {
                         Some(left) if !left.is_zero() => {
-                            SetTimer(hwnd, HOLD_TIMER, (left.as_millis() as u32).max(1), None);
+                            SetTimer(Some(hwnd), HOLD_TIMER, (left.as_millis() as u32).max(1), None);
                         }
                         // The hold lasted the whole timeout: draw anyway.
                         Some(_) => {
-                            let _ = KillTimer(hwnd, HOLD_TIMER);
+                            let _ = KillTimer(Some(hwnd), HOLD_TIMER);
                             app.hold_armed.set(false);
                             app.held.set(false);
                             app.hold_since.set(None);
                             app.draw(false);
                         }
                         None => {
-                            let _ = KillTimer(hwnd, HOLD_TIMER);
+                            let _ = KillTimer(Some(hwnd), HOLD_TIMER);
                             app.hold_armed.set(false);
                         }
                     }
@@ -1163,15 +1163,15 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                     if app.prewarm >= PREWARM_GLYPHS {
                         #[cfg(feature = "bench")]
                         crate::presentlog::mark("prewarm-done");
-                        let _ = KillTimer(hwnd, PREWARM_TIMER);
+                        let _ = KillTimer(Some(hwnd), PREWARM_TIMER);
                     } else {
-                        SetTimer(hwnd, PREWARM_TIMER, PREWARM_EVERY_MS, None);
+                        SetTimer(Some(hwnd), PREWARM_TIMER, PREWARM_EVERY_MS, None);
                     }
                 });
                 LRESULT(0)
             }
             WM_TIMER if wp.0 == TRIM_TIMER => {
-                let _ = KillTimer(hwnd, TRIM_TIMER);
+                let _ = KillTimer(Some(hwnd), TRIM_TIMER);
                 with_app(&mut |app| app.renderer.trim());
                 LRESULT(0)
             }
@@ -1324,7 +1324,7 @@ pub unsafe fn create_window(class: PCWSTR, title: PCWSTR, hinst: HINSTANCE) -> R
                 r = RECT { left: r.right - w, top: r.top, right: r.right, bottom: r.top + h };
             }
             let style = if whole.is_some() { WS_POPUP } else { WS_OVERLAPPEDWINDOW };
-            let hwnd = CreateWindowExW(ex, class, title, style, r.left, r.top, r.right - r.left, r.bottom - r.top, None, None, hinst, None)?;
+            let hwnd = CreateWindowExW(ex, class, title, style, r.left, r.top, r.right - r.left, r.bottom - r.top, None, None, Some(hinst), None)?;
             before_showing(hwnd);
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             if whole.as_deref() == Some("mark") {
@@ -1344,7 +1344,7 @@ pub unsafe fn create_window(class: PCWSTR, title: PCWSTR, hinst: HINSTANCE) -> R
         let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
         let _ = GetMonitorInfoW(MonitorFromWindow(GetForegroundWindow(), MONITOR_DEFAULTTOPRIMARY), &mut mi);
         let r = mi.rcWork;
-        let hwnd = CreateWindowExW(ex, class, title, WS_OVERLAPPEDWINDOW | WS_MAXIMIZE, r.left, r.top, r.right - r.left, r.bottom - r.top, None, None, hinst, None)?;
+        let hwnd = CreateWindowExW(ex, class, title, WS_OVERLAPPEDWINDOW | WS_MAXIMIZE, r.left, r.top, r.right - r.left, r.bottom - r.top, None, None, Some(hinst), None)?;
         before_showing(hwnd);
         let _ = ShowWindow(hwnd, SW_SHOWMAXIMIZED);
         let mut wp = WINDOWPLACEMENT { length: std::mem::size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
@@ -1378,7 +1378,7 @@ fn uncloak(hwnd: HWND) {
     let off = BOOL(0);
     unsafe {
         let _ = DwmSetWindowAttribute(hwnd, DWMWA_CLOAK, &off as *const BOOL as *const _, std::mem::size_of::<BOOL>() as u32);
-        let _ = KillTimer(hwnd, UNCLOAK_TIMER);
+        let _ = KillTimer(Some(hwnd), UNCLOAK_TIMER);
     }
 }
 
@@ -1438,7 +1438,7 @@ unsafe fn attach(ssh: &ssh::Ssh, id: ssh::WindowId, h: isize, control: bool, exe
             if wake_flag.swap(true, Ordering::AcqRel) {
                 return;
             }
-            let _ = unsafe { PostMessageW(HWND(h as *mut _), WM_APP_OUTPUT, WPARAM(0), LPARAM(0)) };
+            let _ = unsafe { PostMessageW(Some(HWND(h as *mut _)), WM_APP_OUTPUT, WPARAM(0), LPARAM(0)) };
         }),
     });
     let reply_ssh = ssh.clone();
@@ -1450,7 +1450,7 @@ unsafe fn attach(ssh: &ssh::Ssh, id: ssh::WindowId, h: isize, control: bool, exe
     let panes: Box<dyn panes::Panes> = if control {
         let on_hold: Rc<dyn Fn(bool)> = Rc::new(move |on: bool| {
             if on {
-                unsafe { SetTimer(HWND(h as *mut _), HOLD_TIMER, HOLD_TIMEOUT_MS, None) };
+                unsafe { SetTimer(Some(HWND(h as *mut _)), HOLD_TIMER, HOLD_TIMEOUT_MS, None) };
             }
         });
         Box::new(tmux::Client::new(h, cols, rows, cell, on_hold))
@@ -1466,7 +1466,7 @@ unsafe fn attach(ssh: &ssh::Ssh, id: ssh::WindowId, h: isize, control: bool, exe
                     held_cb.set(on);
                     since_cb.set(on.then(Instant::now));
                     if on && !armed_cb.replace(true) {
-                        unsafe { SetTimer(HWND(h as *mut _), HOLD_TIMER, HOLD_TIMEOUT_MS, None) };
+                        unsafe { SetTimer(Some(HWND(h as *mut _)), HOLD_TIMER, HOLD_TIMEOUT_MS, None) };
                     }
                 }),
                 // tmux shows titles in its own pane borders.
@@ -1553,9 +1553,9 @@ fn open_window() -> bool {
                 },
             )
         });
-        let _ = InvalidateRect(hwnd, None, false);
-        SetTimer(hwnd, PREWARM_TIMER, PREWARM_FIRST_MS, None);
-        SetTimer(hwnd, UNCLOAK_TIMER, UNCLOAK_AFTER_MS, None);
+        let _ = InvalidateRect(Some(hwnd), None, false);
+        SetTimer(Some(hwnd), PREWARM_TIMER, PREWARM_FIRST_MS, None);
+        SetTimer(Some(hwnd), UNCLOAK_TIMER, UNCLOAK_AFTER_MS, None);
     }
     true
 }
@@ -1650,7 +1650,7 @@ fn main() {
         // The icon linked in by build.rs (resource 1), at the sizes Windows
         // asks for: title bar and taskbar.
         let icon = |metric_w, metric_h| {
-            LoadImageW(hinst, PCWSTR(1 as *const u16), IMAGE_ICON, GetSystemMetrics(metric_w), GetSystemMetrics(metric_h), LR_DEFAULTCOLOR)
+            LoadImageW(Some(hinst), PCWSTR(1 as *const u16), IMAGE_ICON, GetSystemMetrics(metric_w), GetSystemMetrics(metric_h), LR_DEFAULTCOLOR)
                 .map(|h| HICON(h.0))
                 .unwrap_or_default()
         };
@@ -1712,8 +1712,8 @@ fn main() {
             // letters it should delete, while the app is busy).
             if matches!(msg.message, WM_KEYDOWN | WM_SYSKEYDOWN) {
                 let mut ch = MSG::default();
-                while PeekMessageW(&mut ch, msg.hwnd, WM_CHAR, WM_DEADCHAR, PM_REMOVE).as_bool()
-                    || PeekMessageW(&mut ch, msg.hwnd, WM_SYSCHAR, WM_SYSDEADCHAR, PM_REMOVE).as_bool()
+                while PeekMessageW(&mut ch, Some(msg.hwnd), WM_CHAR, WM_DEADCHAR, PM_REMOVE).as_bool()
+                    || PeekMessageW(&mut ch, Some(msg.hwnd), WM_SYSCHAR, WM_SYSDEADCHAR, PM_REMOVE).as_bool()
                 {
                     DispatchMessageW(&ch);
                 }

@@ -218,7 +218,7 @@ impl Grid {
         if let Some(d) = d3d11::Device::shared_for(hwnd) {
             crate::presentlog::mark("device-shared");
             unsafe {
-                let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(hwnd, READY, windows::Win32::Foundation::WPARAM(0), windows::Win32::Foundation::LPARAM(0));
+                let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(Some(hwnd), READY, windows::Win32::Foundation::WPARAM(0), windows::Win32::Foundation::LPARAM(0));
             }
             return Pending::Here(hwnd, std::cell::Cell::new(Some(d)), name);
         }
@@ -241,7 +241,7 @@ impl Grid {
             }
             let _ = tx.send(made.map(Made));
             unsafe {
-                let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(hwnd, READY, windows::Win32::Foundation::WPARAM(0), windows::Win32::Foundation::LPARAM(0));
+                let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(Some(hwnd), READY, windows::Win32::Foundation::WPARAM(0), windows::Win32::Foundation::LPARAM(0));
             }
         });
         Pending::Thread(rx)

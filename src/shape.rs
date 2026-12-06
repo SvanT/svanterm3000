@@ -2,7 +2,7 @@
 // an emoji ZWJ sequence, a skin tone, a flag) the way the old app's browser
 // did: DirectWrite's system font fallback picks the font, its shaper turns
 // the codepoints into positioned glyphs. Single codepoints don't come here.
-use std::cell::Cell;
+use std::sync::Mutex;
 use windows::Win32::Graphics::DirectWrite::*;
 use windows::core::*;
 
@@ -12,7 +12,9 @@ use windows::core::*;
 struct Analysis {
     text: Vec<u16>,
     locale: Vec<u16>,
-    script: Cell<Option<DWRITE_SCRIPT_ANALYSIS>>,
+    // A Mutex, not a Cell: windows-rs wants COM objects Send + Sync (only
+    // ever used on one thread here).
+    script: Mutex<Option<DWRITE_SCRIPT_ANALYSIS>>,
 }
 
 impl IDWriteTextAnalysisSource_Impl for Analysis_Impl {
@@ -56,19 +58,19 @@ impl IDWriteTextAnalysisSource_Impl for Analysis_Impl {
         Ok(())
     }
 
-    fn GetNumberSubstitution(&self, pos: u32, len: *mut u32, sub: *mut Option<IDWriteNumberSubstitution>) -> Result<()> {
+    fn GetNumberSubstitution(&self, pos: u32, len: *mut u32, sub: OutRef<'_, IDWriteNumberSubstitution>) -> Result<()> {
         unsafe {
             *len = (self.text.len() as u32).saturating_sub(pos);
-            *sub = None;
         }
-        Ok(())
+        sub.write(None)
     }
 }
 
 impl IDWriteTextAnalysisSink_Impl for Analysis_Impl {
     fn SetScriptAnalysis(&self, _pos: u32, _len: u32, analysis: *const DWRITE_SCRIPT_ANALYSIS) -> Result<()> {
-        if self.script.get().is_none() {
-            self.script.set(Some(unsafe { *analysis }));
+        let mut script = self.script.lock().unwrap();
+        if script.is_none() {
+            *script = Some(unsafe { *analysis });
         }
         Ok(())
     }
@@ -78,7 +80,7 @@ impl IDWriteTextAnalysisSink_Impl for Analysis_Impl {
     fn SetBidiLevel(&self, _: u32, _: u32, _: u8, _: u8) -> Result<()> {
         Ok(())
     }
-    fn SetNumberSubstitution(&self, _: u32, _: u32, _: Option<&IDWriteNumberSubstitution>) -> Result<()> {
+    fn SetNumberSubstitution(&self, _: u32, _: u32, _: InRef<'_, IDWriteNumberSubstitution>) -> Result<()> {
         Ok(())
     }
 }
@@ -118,14 +120,14 @@ impl Shaper {
     pub fn shape(&self, cps: &[u32], bold: bool, em: f32) -> Result<Vec<Shaped>> {
         let text: Vec<u16> = cps.iter().filter_map(|&c| char::from_u32(c)).collect::<String>().encode_utf16().collect();
         let len = text.len() as u32;
-        let analysis = Analysis { text: text.clone(), locale: "en-us\0".encode_utf16().collect(), script: Cell::new(None) };
+        let analysis = Analysis { text: text.clone(), locale: "en-us\0".encode_utf16().collect(), script: Mutex::new(None) };
         let source: IDWriteTextAnalysisSource = analysis.into();
         let sink: IDWriteTextAnalysisSink = source.cast()?;
         let mut out = Vec::new();
         unsafe {
             self.analyzer.AnalyzeScript(&source, 0, len, &sink)?;
             // The Analysis object behind `source` collected the script.
-            let script = source.as_impl().script.get().unwrap_or_default();
+            let script = source.as_impl().script.lock().unwrap().unwrap_or_default();
             let weight = DWRITE_FONT_WEIGHT(if bold { 700 } else { 400 });
             let mut pos = 0u32;
             while pos < len {

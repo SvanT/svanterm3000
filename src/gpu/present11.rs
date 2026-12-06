@@ -95,9 +95,7 @@ impl Comp {
     /// Windows): then GDI draws the window.
     pub(super) fn new(dev: &ID3D11Device, hwnd: HWND) -> Option<Comp> {
         unsafe {
-            let mut ptr = std::ptr::null_mut();
-            CreatePresentationFactory(dev, &IPresentationFactory::IID, &mut ptr).ok()?;
-            let factory = IPresentationFactory::from_raw(ptr);
+            let factory: IPresentationFactory = CreatePresentationFactory(dev).ok()?;
             if factory.IsPresentationSupportedWithIndependentFlip() == 0 {
                 return None;
             }

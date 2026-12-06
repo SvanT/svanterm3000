@@ -26,7 +26,9 @@ if (-not (Test-Path -LiteralPath $config)) { throw 'No config.json at the repo r
 Assert-TerminalStopped
 & (Join-Path $root 'scripts\fetch-ghostty-vt.ps1')
 Push-Location $root
-try { & cargo build --release } finally { Pop-Location }
+# --locked: exactly the versions in Cargo.lock; fails instead of updating it
+# (like npm ci). Update on purpose with `cargo update`.
+try { & cargo build --release --locked } finally { Pop-Location }
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 $built = Join-Path $root 'target\release'

@@ -228,19 +228,19 @@ pub fn run(out: &str) {
 fn read_window(hwnd: HWND, w: i32, h: i32) -> Vec<u32> {
     use windows::Win32::Graphics::Gdi::*;
     unsafe {
-        let dc = GetDC(hwnd);
-        let mem = CreateCompatibleDC(dc);
+        let dc = GetDC(Some(hwnd));
+        let mem = CreateCompatibleDC(Some(dc));
         let bmi = BITMAPINFO { bmiHeader: BITMAPINFOHEADER { biSize: 40, biWidth: w, biHeight: -h, biPlanes: 1, biBitCount: 32, ..Default::default() }, ..Default::default() };
         let mut bits = std::ptr::null_mut();
-        let bmp = CreateDIBSection(mem, &bmi, DIB_RGB_COLORS, &mut bits, None, 0).unwrap();
-        let old = SelectObject(mem, bmp);
-        let _ = BitBlt(mem, 0, 0, w, h, dc, 0, 0, SRCCOPY);
+        let bmp = CreateDIBSection(Some(mem), &bmi, DIB_RGB_COLORS, &mut bits, None, 0).unwrap();
+        let old = SelectObject(mem, bmp.into());
+        let _ = BitBlt(mem, 0, 0, w, h, Some(dc), 0, 0, SRCCOPY);
         let _ = GdiFlush();
         let v = std::slice::from_raw_parts(bits as *const u32, (w * h) as usize).to_vec();
         SelectObject(mem, old);
-        let _ = DeleteObject(bmp);
+        let _ = DeleteObject(bmp.into());
         let _ = DeleteDC(mem);
-        ReleaseDC(hwnd, dc);
+        ReleaseDC(Some(hwnd), dc);
         v
     }
 }
@@ -262,12 +262,12 @@ pub fn present(out: &str) {
         let mut rc = RECT::default();
         let _ = GetClientRect(hwnd, &mut rc);
         let (w, h) = (rc.right, rc.bottom);
-        let dc = GetDC(hwnd);
-        let mem = CreateCompatibleDC(dc);
+        let dc = GetDC(Some(hwnd));
+        let mem = CreateCompatibleDC(Some(dc));
         let bmi = BITMAPINFO { bmiHeader: BITMAPINFOHEADER { biSize: 40, biWidth: w, biHeight: -h, biPlanes: 1, biBitCount: 32, ..Default::default() }, ..Default::default() };
         let mut bits = std::ptr::null_mut();
-        let bmp = CreateDIBSection(mem, &bmi, DIB_RGB_COLORS, &mut bits, None, 0).unwrap();
-        SelectObject(mem, bmp);
+        let bmp = CreateDIBSection(Some(mem), &bmi, DIB_RGB_COLORS, &mut bits, None, 0).unwrap();
+        SelectObject(mem, bmp.into());
         let px = std::slice::from_raw_parts_mut(bits as *mut u32, (w * h) as usize);
         for (i, p) in px.iter_mut().enumerate() {
             *p = (i as u32).wrapping_mul(2654435761) & 0x3f3f3f;
@@ -288,12 +288,12 @@ pub fn present(out: &str) {
             let _ = writeln!(report, "{:<52} {:>6} / {:<6}", name, pct(&mut v, 50), pct(&mut v, 90));
         };
         time("BitBlt full frame (cached DC)", &mut |_| {
-            let _ = BitBlt(dc, 0, 0, w, h, mem, 0, 0, SRCCOPY);
+            let _ = BitBlt(dc, 0, 0, w, h, Some(mem), 0, 0, SRCCOPY);
         });
         time("GetDC + BitBlt full + ReleaseDC", &mut |_| {
-            let d = GetDC(hwnd);
-            let _ = BitBlt(d, 0, 0, w, h, mem, 0, 0, SRCCOPY);
-            ReleaseDC(hwnd, d);
+            let d = GetDC(Some(hwnd));
+            let _ = BitBlt(d, 0, 0, w, h, Some(mem), 0, 0, SRCCOPY);
+            ReleaseDC(Some(hwnd), d);
         });
         time("SetDIBitsToDevice full frame", &mut |_| {
             SetDIBitsToDevice(dc, 0, 0, w as u32, h as u32, 0, 0, 0, h as u32, bits, &bmi, DIB_RGB_COLORS);
@@ -309,12 +309,12 @@ pub fn present(out: &str) {
                         let bmi = bmi;
                         sc.spawn(move || {
                             let hwnd = HWND(hw as *mut _);
-                            let d = GetDC(hwnd);
+                            let d = GetDC(Some(hwnd));
                             let top = t * band;
                             let hh = band.min(h - top);
                             // Each thread copies its band straight from the DIB bits.
                             SetDIBitsToDevice(d, 0, top, w as u32, hh as u32, 0, 0, top as u32, hh as u32, bits_addr as *const std::ffi::c_void, &bmi, DIB_RGB_COLORS);
-                            ReleaseDC(hwnd, d);
+                            ReleaseDC(Some(hwnd), d);
                         });
                     }
                 });
@@ -328,13 +328,13 @@ pub fn present(out: &str) {
             });
         });
         time("BitBlt half frame", &mut |_| {
-            let _ = BitBlt(dc, 0, 0, w, h / 2, mem, 0, 0, SRCCOPY);
+            let _ = BitBlt(dc, 0, 0, w, h / 2, Some(mem), 0, 0, SRCCOPY);
         });
         time("BitBlt one row", &mut |_| {
-            let _ = BitBlt(dc, 0, h - row_h, w, row_h, mem, 0, h - row_h, SRCCOPY);
+            let _ = BitBlt(dc, 0, h - row_h, w, row_h, Some(mem), 0, h - row_h, SRCCOPY);
         });
         time("BitBlt full + GdiFlush", &mut |_| {
-            let _ = BitBlt(dc, 0, 0, w, h, mem, 0, 0, SRCCOPY);
+            let _ = BitBlt(dc, 0, 0, w, h, Some(mem), 0, 0, SRCCOPY);
             let _ = GdiFlush();
         });
         time("memmove DIB up one row (all rows)", &mut |_| {
@@ -352,19 +352,19 @@ pub fn present(out: &str) {
         time("ScrollDC + BitBlt new row", &mut |_| {
             let r = RECT { left: 0, top: 0, right: w, bottom: h };
             let _ = ScrollDC(dc, 0, -row_h, Some(&r), Some(&r), None, None);
-            let _ = BitBlt(dc, 0, h - row_h, w, row_h, mem, 0, h - row_h, SRCCOPY);
+            let _ = BitBlt(dc, 0, h - row_h, w, row_h, Some(mem), 0, h - row_h, SRCCOPY);
         });
         time("BitBlt window-to-window up one row (full)", &mut |_| {
-            let _ = BitBlt(dc, 0, 0, w, h - row_h, dc, 0, row_h, SRCCOPY);
+            let _ = BitBlt(dc, 0, 0, w, h - row_h, Some(dc), 0, row_h, SRCCOPY);
         });
         time("ScrollWindowEx up one row (full)", &mut |_| {
             let _ = ScrollWindowEx(hwnd, 0, -row_h, None, None, None, None, SCROLL_WINDOW_FLAGS(0));
-            let _ = ValidateRect(hwnd, None);
+            let _ = ValidateRect(Some(hwnd), None);
         });
         time("fill full frame (memset)", &mut |i| {
             px.fill(i as u32 & 0x3f);
         });
-        ReleaseDC(hwnd, dc);
+        ReleaseDC(Some(hwnd), dc);
         let _ = DestroyWindow(hwnd);
         let _ = std::fs::write(out, report);
     }

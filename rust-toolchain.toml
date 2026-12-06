@@ -1,0 +1,8 @@
+# The Rust compiler every build here uses (rustup installs it on first use),
+# like a pinned Node version. Bump it on purpose: change the version, build,
+# run the checks in README, commit.
+[toolchain]
+channel = "1.100.1"
+profile = "minimal"
+components = ["clippy", "rustfmt"]
+targets = ["x86_64-pc-windows-msvc"]

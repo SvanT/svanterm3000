@@ -7,7 +7,7 @@ use windows::Win32::System::Ole::CF_UNICODETEXT;
 // Another program can hold the clipboard open for a moment; retry briefly.
 fn open(hwnd: HWND) -> bool {
     for _ in 0..10 {
-        if unsafe { OpenClipboard(hwnd) }.is_ok() {
+        if unsafe { OpenClipboard(Some(hwnd)) }.is_ok() {
             return true;
         }
         std::thread::sleep(std::time::Duration::from_millis(5));
@@ -49,8 +49,8 @@ pub fn set_text(hwnd: HWND, text: &str) {
                 std::ptr::copy_nonoverlapping(wide.as_ptr(), p, wide.len());
                 let _ = GlobalUnlock(mem);
                 // On success the clipboard owns the memory.
-                if SetClipboardData(CF_UNICODETEXT.0 as u32, HANDLE(mem.0)).is_err() {
-                    let _ = GlobalFree(mem);
+                if SetClipboardData(CF_UNICODETEXT.0 as u32, Some(HANDLE(mem.0))).is_err() {
+                    let _ = GlobalFree(Some(mem));
                 }
             }
         }
@@ -190,4 +190,29 @@ fn dib_to_png(dib: &[u8]) -> Option<Vec<u8>> {
         enc.write_header().ok()?.write_image_data(&rgba).ok()?;
     }
     Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::dib_to_png;
+
+    // A 2x2 bottom-up 32 bpp DIB with alpha left at 0 (opaque): rows come
+    // out top first, BGR becomes RGB, alpha 255.
+    #[test]
+    fn dib_to_png_round_trip() {
+        let mut dib = vec![0u8; 40];
+        dib[0..4].copy_from_slice(&40u32.to_le_bytes());
+        dib[4..8].copy_from_slice(&2i32.to_le_bytes());
+        dib[8..12].copy_from_slice(&2i32.to_le_bytes());
+        dib[12..14].copy_from_slice(&1u16.to_le_bytes());
+        dib[14..16].copy_from_slice(&32u16.to_le_bytes());
+        // Bottom row first: blue, green; then the top row: red, white (BGRA).
+        dib.extend_from_slice(&[255, 0, 0, 0, 0, 255, 0, 0, 0, 0, 255, 0, 255, 255, 255, 0]);
+        let png = dib_to_png(&dib).unwrap();
+        let mut reader = png::Decoder::new(std::io::Cursor::new(png)).read_info().unwrap();
+        let mut buf = vec![0; reader.output_buffer_size().unwrap()];
+        let info = reader.next_frame(&mut buf).unwrap();
+        assert_eq!((info.width, info.height, info.color_type), (2, 2, png::ColorType::Rgba));
+        assert_eq!(&buf[..16], &[255, 0, 0, 255, 255, 255, 255, 255, 0, 0, 255, 255, 0, 255, 0, 255]);
+    }
 }

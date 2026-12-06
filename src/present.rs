@@ -47,9 +47,9 @@ impl Target {
         match self {
             Target::Gdi(hwnd) => unsafe {
                 let r = RECT { left: 0, top, right: w, bottom };
-                let dc = GetDC(*hwnd);
+                let dc = GetDC(Some(*hwnd));
                 let _ = ScrollDC(dc, 0, dy, Some(&r), Some(&r), None, None);
-                ReleaseDC(*hwnd, dc);
+                ReleaseDC(Some(*hwnd), dc);
                 let _ = GdiFlush();
             },
             #[cfg(feature = "bench")]
@@ -67,7 +67,7 @@ impl Target {
     pub fn copy(&mut self, w: i32, runs: &[Lines]) {
         match self {
             Target::Gdi(hwnd) => unsafe {
-                let dc = GetDC(*hwnd);
+                let dc = GetDC(Some(*hwnd));
                 for r in runs {
                     let bmi = BITMAPINFO {
                         bmiHeader: BITMAPINFOHEADER { biSize: 40, biWidth: w, biHeight: -r.h, biPlanes: 1, biBitCount: 32, ..Default::default() },
@@ -75,7 +75,7 @@ impl Target {
                     };
                     SetDIBitsToDevice(dc, 0, r.top, w as u32, r.h as u32, 0, 0, 0, r.h as u32, r.bits as *const _, &bmi, DIB_RGB_COLORS);
                 }
-                ReleaseDC(*hwnd, dc);
+                ReleaseDC(Some(*hwnd), dc);
                 let _ = GdiFlush();
             },
             #[cfg(feature = "bench")]
