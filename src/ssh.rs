@@ -14,6 +14,7 @@ use russh::client;
 use russh::keys::{PrivateKeyWithHashAlg, PublicKeyOrCertificate, load_secret_key};
 use russh::{Channel, ChannelMsg};
 use std::collections::HashMap;
+use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
@@ -26,9 +27,10 @@ pub enum Command {
     /// client). `control`: the command is a tmux control client (no pty;
     /// Started/Ended instead of messages in the output).
     Open { id: WindowId, size: (u16, u16), control: bool, exec: Option<String>, events: std::sync::mpsc::Sender<Event>, wake: Box<dyn Fn() + Send + Sync> },
-    /// Close the connection and make the next one with this channel window
-    /// (see WINDOW): switching modes, after closing every window's shell.
-    Reconnect(u32),
+    /// Close the connection and make the next one for this mode (true:
+    /// tmux control mode; see Flow): switching modes, after closing every
+    /// window's shell.
+    Reconnect(bool),
     Data(WindowId, Vec<u8>),
     Resize(WindowId, u16, u16),
     /// Upload (file name, contents) pairs to /tmp/upload-XXXXXXXX/.
@@ -88,6 +90,7 @@ pub struct Handler {
     target: Target,
     remote_ports: Vec<u16>,
     problem: Arc<Mutex<Option<String>>>,
+    flow: Arc<Flow>,
 }
 
 impl client::Handler for Handler {
@@ -113,6 +116,22 @@ impl client::Handler for Handler {
         let ok = problem.is_none();
         *self.problem.lock().unwrap() = problem;
         Ok(ok)
+    }
+
+    // The window russh grants the server next (vendor/russh's fix makes it
+    // count; see Flow).
+    fn adjust_window(&mut self, _channel: russh::ChannelId, _window: u32) -> u32 {
+        self.flow.window.load(Relaxed)
+    }
+
+    async fn data(&mut self, _channel: russh::ChannelId, data: &[u8], _session: &mut client::Session) -> Result<(), Self::Error> {
+        self.flow.bytes.fetch_add(data.len() as u64, Relaxed);
+        Ok(())
+    }
+
+    async fn extended_data(&mut self, _channel: russh::ChannelId, _ext: u32, data: &[u8], _session: &mut client::Session) -> Result<(), Self::Error> {
+        self.flow.bytes.fetch_add(data.len() as u64, Relaxed);
+        Ok(())
     }
 
     // -R: the server opens a channel for each connection to a forwarded port;
@@ -147,7 +166,7 @@ impl client::Handler for Handler {
 struct Connection {
     target: Target,
     forwards: Forwards,
-    window: std::sync::atomic::AtomicU32,
+    control: std::sync::atomic::AtomicBool,
     current: Mutex<Option<Arc<Handle>>>,
     connecting: tokio::sync::Mutex<()>,
 }
@@ -162,8 +181,10 @@ impl Connection {
         if let Some(h) = self.current() {
             return Ok(h);
         }
-        let window = self.window.load(std::sync::atomic::Ordering::Relaxed);
-        let h = Arc::new(connect(&self.target, &self.forwards, window).await?);
+        let control = self.control.load(Relaxed);
+        let (h, flow) = connect(&self.target, &self.forwards, control).await?;
+        let h = Arc::new(h);
+        tokio::spawn(tune(h.clone(), flow, control));
         // -R: ask the server to listen on "localhost", like OpenSSH without
         // a bind address. A port another client already holds fails quietly.
         for &port in &self.forwards.remote {
@@ -177,8 +198,16 @@ impl Connection {
 /// Why a server without post-quantum key exchange is refused.
 const PQ_REFUSED: &str = "offers no post-quantum key exchange (mlkem768x25519 needs OpenSSH 9.9, sntrup761x25519 8.5). Refusing to connect";
 
-async fn connect(target: &Target, forwards: &Forwards, window: u32) -> Result<Handle, String> {
+// The connection and its Flow.
+async fn connect(target: &Target, forwards: &Forwards, control: bool) -> Result<(Handle, Arc<Flow>), String> {
     let problem = Arc::new(Mutex::new(None));
+    let start = if control { WINDOW_CONTROL } else { WINDOW };
+    // Bench builds: SVWINDOW=<bytes> fixes the window there.
+    #[cfg(feature = "bench")]
+    let fixed: Option<u32> = std::env::var("SVWINDOW").ok().and_then(|v| v.parse().ok());
+    #[cfg(not(feature = "bench"))]
+    let fixed: Option<u32> = None;
+    let flow = Arc::new(Flow { window: fixed.unwrap_or(start).into(), bytes: 0.into(), fixed: fixed.is_some() });
     let config = Arc::new(client::Config {
         // The old app's ServerAliveInterval=1, ServerAliveCountMax=2: a dead
         // connection is noticed within ~3s.
@@ -212,14 +241,10 @@ async fn connect(target: &Target, forwards: &Forwards, window: u32) -> Result<Ha
             ]),
             ..Default::default()
         },
-        // Bench builds: SVWINDOW=<bytes> overrides the channels' window.
-        #[cfg(feature = "bench")]
-        window_size: std::env::var("SVWINDOW").ok().and_then(|v| v.parse().ok()).unwrap_or(window),
-        #[cfg(not(feature = "bench"))]
-        window_size: window,
+        window_size: fixed.unwrap_or(start),
         ..Default::default()
     });
-    let handler = Handler { target: target.clone(), remote_ports: forwards.remote.clone(), problem: problem.clone() };
+    let handler = Handler { target: target.clone(), remote_ports: forwards.remote.clone(), problem: problem.clone(), flow: flow.clone() };
     let connect = async {
         // Bench builds: SVCONNECT=<addr:port> connects there instead (a test
         // relay), still checking the real host's key.
@@ -256,7 +281,7 @@ async fn connect(target: &Target, forwards: &Forwards, window: u32) -> Result<Ha
         let hash = session.best_supported_rsa_hash().await.ok().flatten().flatten();
         if let Ok(r) = session.authenticate_publickey(&target.user, PrivateKeyWithHashAlg::new(Arc::new(key), hash)).await {
             if r.success() {
-                return Ok(session);
+                return Ok((session, flow));
             }
         }
     }
@@ -274,18 +299,120 @@ impl Ssh {
     }
 }
 
-/// The channels' window (how much the server may send ahead): russh's 2 MB
-/// for normal windows. A control-mode client gets every byte a flooding
-/// pane writes (~70 MB/s here), and up to a window of it queued ahead of
-/// another pane's echo, plus as much again in sshd; with 2 MB, echoes beside
-/// a flood took up to 360-625 ms in half the runs, with 512 KB never over
-/// 23 ms (p50 10-12 ms, the flood ~50 MB/s). Normal mode needs the big
-/// window: with 512 KB tmux fell behind (echo p50 60-127 ms).
-pub const WINDOW: u32 = 2 * 1024 * 1024;
-pub const WINDOW_CONTROL: u32 = 512 * 1024;
+/// The channels' window: how much the server may send before the app grants
+/// more. Output beyond what the link holds waits in a queue (sshd, the
+/// network) that a keystroke's echo waits behind, so the right window is
+/// the link's: its bandwidth times its round trip, plus a little.
+///
+/// Fixed windows were right for one link only. At home (~60 MB/s, ~4 ms)
+/// control mode's echoes beside a flood took up to 360-625 ms with 2 MB and
+/// never over 23 ms with 512 KB; on a 12 MB/s link 512 KB gave p50 137 ms
+/// and 128 KB 24 ms; at 40 ms round trip 512 KB caps output at ~13 MB/s.
+/// Normal mode needs headroom: below 2 MB at home tmux fell behind and
+/// dropped output (echo p50 60-127 ms with 512 KB).
+///
+/// So the window adapts (`tune`): while output flows the app pings the
+/// server (its reply queues behind the output already sent, so its round
+/// trip is the base one plus the queue an echo would wait in) and counts
+/// what arrives meanwhile. Over TARGET_QUEUE of queue: the window becomes
+/// bandwidth (the most of the last RATE_SAMPLES) × (base round trip +
+/// TARGET_QUEUE). Under half that, with the window used up: it doubles;
+/// with tmux's output late instead (OUTPUT_AGE), it grows up to 1.5 times
+/// that. Bounded by the mode's floor and MAX_WINDOW.
+///
+/// Measured 2026-12-06, control mode, echo beside a base64 flood (p50 /
+/// p90 ms, the flood's MB/s), against the old fixed 512 KB, links made
+/// with tools/latency/shaper.ps1: home 12 / 17-21, 55-59 MB/s (512 KB:
+/// 12 / 13-17, 48); +40 ms 54 / 62, 65-69 MB/s (512 KB: 72-80 / 133-183,
+/// 6.3); 12 MB/s 38 / 79 (512 KB: 46-83 / 112-125). A 10 ms target had
+/// a worse tail at home (p90 up to 54 ms); 5 ms gives about the best fixed
+/// window found for each link (512 KB at home, 128 KB at 12 MB/s).
+struct Flow {
+    window: std::sync::atomic::AtomicU32,
+    // Channel data received, every channel.
+    bytes: std::sync::atomic::AtomicU64,
+    // Bench builds with SVWINDOW: measured (SVFLOWLOG) but kept.
+    fixed: bool,
+}
 
-/// Start the connection thread; `window`: see WINDOW.
-pub fn spawn(target: Target, forwards: Forwards, window: u32) -> Ssh {
+/// Normal mode: the starting window and the floor.
+const WINDOW: u32 = 2 * 1024 * 1024;
+/// Control mode's starting window, and its floor.
+const WINDOW_CONTROL: u32 = 256 * 1024;
+const MIN_WINDOW: u32 = 64 * 1024;
+const MAX_WINDOW: u32 = 16 * 1024 * 1024;
+const TARGET_QUEUE: f64 = 0.005;
+/// Control mode: the latest output's age in tmux (ms, %extended-output),
+/// the most since tune last looked; output this late grows the window.
+pub static OUTPUT_AGE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+const GROW_AGE_MS: u32 = 20;
+const RATE_SAMPLES: usize = 16;
+
+// Adapt the connection's window while it lasts (see Flow).
+async fn tune(h: Arc<Handle>, flow: Arc<Flow>, control: bool) {
+    let floor = if control { MIN_WINDOW } else { WINDOW };
+    // The lowest round trip seen: the link's own, with no queue.
+    let mut base = f64::INFINITY;
+    // Bytes a second over the last pings that saw output; the most of them
+    // is the bandwidth (one ping's can be low: a paused pane, a lull).
+    let mut rates: std::collections::VecDeque<f64> = std::collections::VecDeque::new();
+    #[cfg(feature = "bench")]
+    let log = std::env::var("SVFLOWLOG").ok();
+    #[cfg(feature = "bench")]
+    let t_start = std::time::Instant::now();
+    while !h.is_closed() {
+        let b0 = flow.bytes.load(Relaxed);
+        let t0 = std::time::Instant::now();
+        if !matches!(tokio::time::timeout(Duration::from_secs(3), h.send_ping()).await, Ok(Ok(()))) {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            continue;
+        }
+        let rtt = t0.elapsed().as_secs_f64();
+        let got = flow.bytes.load(Relaxed) - b0;
+        base = base.min(rtt);
+        let queue = rtt - base;
+        let w = flow.window.load(Relaxed);
+        let age = OUTPUT_AGE.swap(0, Relaxed);
+        if got > 0 {
+            if rates.len() == RATE_SAMPLES {
+                rates.pop_front();
+            }
+            rates.push_back(got as f64 / rtt);
+        }
+        let bandwidth = rates.iter().copied().fold(0.0, f64::max);
+        // The link's worth: full, plus TARGET_QUEUE queued.
+        let fits = (bandwidth * (base + TARGET_QUEUE)) as u32;
+        let mut next = w;
+        if queue > TARGET_QUEUE && got >= w as u64 / 4 {
+            next = fits;
+        } else if queue < TARGET_QUEUE / 2.0 && got >= w as u64 / 2 {
+            // The window is the limit: it was used up.
+            next = w.saturating_mul(2);
+        } else if queue < TARGET_QUEUE / 2.0 && age >= GROW_AGE_MS {
+            // Output waits in tmux while the network holds no queue: maybe
+            // the window (a pane paused for being late sends little, so it
+            // isn't used up), maybe tmux itself. Grow, but no further than
+            // half again what the link has shown it carries (while the
+            // window is the limit that's well over twice it).
+            next = w.saturating_mul(2).min(fits + fits / 2).max(w);
+        }
+        let next = if flow.fixed { w } else { next.clamp(floor, MAX_WINDOW) };
+        flow.window.store(next, Relaxed);
+        #[cfg(feature = "bench")]
+        if let Some(path) = &log {
+            use std::io::Write;
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+                let _ = writeln!(f, "{:.3} rtt {:.1} base {:.1} got {} rate {:.1} MB/s age {} window {} -> {}", t_start.elapsed().as_secs_f64(), rtt * 1e3, base * 1e3, got, got as f64 / rtt / 1e6, age, w, next);
+            }
+        }
+        // Often while output flows, rarely when idle (the window doesn't
+        // matter then; a ping a second keeps the base round trip fresh).
+        tokio::time::sleep(if got > 0 { Duration::from_millis(20) } else { Duration::from_secs(1) }).await;
+    }
+}
+
+/// Start the connection thread; `control`: tmux control mode (see Flow).
+pub fn spawn(target: Target, forwards: Forwards, control: bool) -> Ssh {
     let (tx, mut rx) = mpsc::unbounded_channel::<Command>();
     std::thread::Builder::new()
         .name("ssh".into())
@@ -294,7 +421,7 @@ pub fn spawn(target: Target, forwards: Forwards, window: u32) -> Ssh {
             crate::sampler::register_current_thread("ssh");
             let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
             rt.block_on(async move {
-                let conn = Arc::new(Connection { target, forwards: forwards.clone(), window: window.into(), current: Mutex::new(None), connecting: tokio::sync::Mutex::new(()) });
+                let conn = Arc::new(Connection { target, forwards: forwards.clone(), control: control.into(), current: Mutex::new(None), connecting: tokio::sync::Mutex::new(()) });
                 for &port in &forwards.local {
                     listen_local(port, conn.clone());
                 }
@@ -306,8 +433,8 @@ pub fn spawn(target: Target, forwards: Forwards, window: u32) -> Ssh {
                             windows.insert(id, wtx);
                             tokio::spawn(window_task(conn.clone(), exec, control, size, wrx, events, Arc::from(wake)));
                         }
-                        Command::Reconnect(window) => {
-                            conn.window.store(window, std::sync::atomic::Ordering::Relaxed);
+                        Command::Reconnect(control) => {
+                            conn.control.store(control, Relaxed);
                             let old = conn.current.lock().unwrap().take();
                             if let Some(h) = old {
                                 tokio::spawn(async move {

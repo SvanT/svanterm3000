@@ -267,7 +267,7 @@ impl Shared {
 }
 
 // Ctrl+Shift+M: switch every window to the other mode. The connection is
-// made again with the mode's channel window (see ssh::WINDOW) and each
+// made again with the mode's channel window (see ssh::Flow) and each
 // window attaches to the same tmux session the other way; tmux keeps all
 // the state, so this is like a reconnect.
 fn toggle_mode() {
@@ -289,7 +289,7 @@ fn toggle_mode() {
         for app in a.values() {
             ssh.send(ssh::Command::Close(app.id));
         }
-        ssh.send(ssh::Command::Reconnect(if control { ssh::WINDOW_CONTROL } else { ssh::WINDOW }));
+        ssh.send(ssh::Command::Reconnect(control));
         for app in a.values_mut() {
             app.switch_mode(control, exec.clone(), &title);
         }
@@ -1685,7 +1685,7 @@ fn main() {
         });
         // Connecting starts with the first window's Open, right below.
         // One connection for all windows, so its window suits the mode.
-        let ssh = ssh::spawn(target, forwards, if control { ssh::WINDOW_CONTROL } else { ssh::WINDOW });
+        let ssh = ssh::spawn(target, forwards, control);
         SHARED.with(|s| *s.borrow_mut() = Some(Shared { ssh, title, next_id: 0, control, execs, exec, toggled: false }));
         if !open_window() {
             fatal("could not open a window");

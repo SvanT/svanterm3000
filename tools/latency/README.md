@@ -36,6 +36,18 @@ What the probe can and can't tell:
 `probe.ps1 -Title <title>` probes a window that's already showing an echo
 pane.
 
+`-Windows 0, 131072, 524288` (with `-Modes`, a bench build) runs each mode
+once per SSH channel window (`SVWINDOW`, bytes; 0: the app's own adaptive
+one). `-FlowLog <dir>` has each run log the window's pings there
+(`SVFLOWLOG`) and prints the flood's rate, the window and the ping's round
+trip. `-AddRtt 40 -RateMBps 12` connects through `shaper.ps1`, a local relay
+that adds round-trip time and caps the rate both ways (a slow or far link,
+from home; nothing changes on the server). For example:
+
+```
+.\ab.ps1 -Exe ..\..\target\release\svanterm3000.exe -Scenario flood -Modes control -Windows 0, 524288 -AddRtt 40 -FlowLog $env:TEMP\flow -Post
+```
+
 `-Modes normal, control` runs one build both ways in each scenario: attached
 to tmux normally, and as a control-mode client (`--control`, the scenario
 script started with `-C`). `-Post` posts the characters to the window

@@ -67,3 +67,10 @@ features = [
 opt-level = 3
 lto = "thin"
 codegen-units = 1
+
+# russh 0.66.1 plus one fix (SvanT/russh, branch client-adjust-window):
+# the client stored Handler::adjust_window's target but kept granting
+# config.window_size, so the adaptive window (src/ssh.rs, Flow) had no
+# effect. Sent upstream; drop this once a release has it.
+[patch.crates-io]
+russh = { git = "https://github.com/SvanT/russh", rev = "874a1a9533b66370f2e1ac2ef8ab278d2ef48b91" }

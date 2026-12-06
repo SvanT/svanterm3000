@@ -76,6 +76,10 @@ pub struct Pane {
     last_search: Option<String>,
     // Copy mode, if the pane is in it.
     copy: Option<Box<Copy>>,
+    // Output lately (bytes, halved every LAG_DECAY), and whether a pause
+    // was asked for and its %pause isn't back yet (see Client::lagging).
+    recent: u64,
+    pausing: bool,
 }
 
 // A pane in copy mode: tmux's copy mode state, the rows read from the
@@ -102,6 +106,11 @@ struct Copy {
 }
 
 const PENDING_MAX: usize = 8 << 20;
+// Output this late (ms, as tmux counts it) pauses the pane writing the
+// most, if it wrote at least LAG_MIN_BYTES lately (see Client::lagging).
+const LAG_MS: u32 = 50;
+const LAG_MIN_BYTES: u64 = 64 * 1024;
+const LAG_DECAY: Duration = Duration::from_millis(250);
 
 impl Drop for Pane {
     fn drop(&mut self) {
@@ -198,6 +207,8 @@ struct CopyStyles {
 
 pub struct Client {
     hwnd: isize,
+    // When the panes' `recent` were last halved.
+    decayed: Instant,
     lines: proto::Lines,
     // The reply block being read: its number, whether it answers this
     // client, its lines.
@@ -311,6 +322,7 @@ impl Client {
             status_top: false,
             status: String::new(),
             message: Some("connecting...".into()),
+            decayed: Instant::now(),
             prompt: None,
             bindings: HashMap::new(),
             session: None,
@@ -417,7 +429,13 @@ impl Client {
         }
         match proto::parse(l) {
             Line::Begin { number, ours } => self.block = Some((number, ours, Vec::new())),
-            Line::Output { pane, data } => self.output(pane, &data),
+            Line::Output { pane, age, data } => {
+                self.output(pane, &data);
+                if let Some(age) = age {
+                    crate::ssh::OUTPUT_AGE.fetch_max(age, std::sync::atomic::Ordering::Relaxed);
+                    self.lagging(age);
+                }
+            }
             Line::Notice { name, args } => {
                 let (name, args) = (name.to_string(), args.to_string());
                 self.notice(&name, &args);
@@ -426,8 +444,39 @@ impl Client {
         }
     }
 
+    // tmux sends every pane's output in one queue, in order: behind a pane
+    // that writes faster than the link carries, the others' output (an
+    // echo) waits, up to pause-after's second before tmux pauses it.
+    // Measured through a 12 MB/s, +40 ms relay: echoes p50 400-850 ms while
+    // pings (the network's own queue) took 44-53 ms. So output older than
+    // LAG_MS pauses the pane writing the most, as pause-after would later
+    // (its screen is captured again when it continues): its output is
+    // skipped, as a normal tmux client's is when it falls behind.
+    fn lagging(&mut self, age: u32) {
+        if age < LAG_MS {
+            return;
+        }
+        let top = self.panes.iter().filter(|(_, p)| !p.pausing).max_by_key(|(_, p)| p.recent).map(|(&id, p)| (id, p.recent));
+        if let Some((id, recent)) = top {
+            if recent >= LAG_MIN_BYTES {
+                self.send(&format!("refresh-client -A '%{id}:pause'"), Req::Ignore);
+                if let Some(p) = self.panes.get_mut(&id) {
+                    p.pausing = true;
+                }
+            }
+        }
+    }
+
     fn output(&mut self, pane: u32, data: &[u8]) {
+        let now = Instant::now();
+        if now.duration_since(self.decayed) >= LAG_DECAY {
+            self.decayed = now;
+            for p in self.panes.values_mut() {
+                p.recent /= 2;
+            }
+        }
         if let Some(p) = self.panes.get_mut(&pane) {
+            p.recent += data.len() as u64;
             if let Some(c) = p.copy.as_mut() {
                 // Copy mode shows the pane as it was: the output waits.
                 if p.seeding == 0 && !c.overflow {
@@ -548,6 +597,9 @@ impl Client {
             }
             "pause" => {
                 if let Some(p) = words.next().and_then(proto::pane_id) {
+                    if let Some(pane) = self.panes.get_mut(&p) {
+                        pane.pausing = false;
+                    }
                     self.send(&format!("refresh-client -A '%{p}:continue'"), Req::Ignore);
                     self.seed(p);
                 }

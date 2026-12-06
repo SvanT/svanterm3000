@@ -83,6 +83,8 @@ impl Client {
             rs: RenderState::new(),
             size,
             seeding: 0,
+            recent: 0,
+            pausing: false,
             seed: Seed::default(),
             held,
             title: String::new(),

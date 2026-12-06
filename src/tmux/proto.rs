@@ -10,8 +10,9 @@ pub enum Line<'a> {
     Begin { number: u64, ours: bool },
     /// %end / %error with the same number as its %begin.
     End { number: u64, error: bool },
-    /// %output %<pane> <data> (or %extended-output %<pane> <age> ... : <data>).
-    Output { pane: u32, data: Vec<u8> },
+    /// %output %<pane> <data>, or %extended-output %<pane> <age> ... : <data>
+    /// with how long (ms) tmux held the output before sending it.
+    Output { pane: u32, age: Option<u32>, data: Vec<u8> },
     /// Any other notification: its name (without %) and the rest of the line.
     Notice { name: &'a str, args: &'a str },
     /// Not a % line: the body of a reply block.
@@ -31,15 +32,17 @@ pub fn parse(line: &[u8]) -> Line<'_> {
             None => (args, &b""[..]), // output of nothing
         };
         return match std::str::from_utf8(p).ok().and_then(pane_id) {
-            Some(pane) => Line::Output { pane, data: unescape(data) },
+            Some(pane) => Line::Output { pane, age: None, data: unescape(data) },
             None => Line::Text(line),
         };
     }
     if let Some(args) = line.strip_prefix(b"%extended-output ") {
-        let p = args.split(|&b| b == b' ').next().unwrap_or(b"");
+        let mut words = args.split(|&b| b == b' ');
+        let p = words.next().unwrap_or(b"");
+        let age = words.next().and_then(|a| std::str::from_utf8(a).ok()).and_then(|a| a.parse().ok());
         let data = args.windows(3).position(|w| w == b" : ").map_or(&b""[..], |n| &args[n + 3..]);
         return match std::str::from_utf8(p).ok().and_then(pane_id) {
-            Some(pane) => Line::Output { pane, data: unescape(data) },
+            Some(pane) => Line::Output { pane, age, data: unescape(data) },
             None => Line::Text(line),
         };
     }
@@ -203,12 +206,12 @@ mod tests {
     fn output() {
         assert_eq!(
             parse(br"%output %2 ;#$'~{\134a-^^A\015\012$ "),
-            Line::Output { pane: 2, data: b";#$'~{\\a-^^A\r\n$ ".to_vec() }
+            Line::Output { pane: 2, age: None, data: b";#$'~{\\a-^^A\r\n$ ".to_vec() }
         );
-        assert_eq!(parse(b"%extended-output %7 12 : hi\\033[0m"), Line::Output { pane: 7, data: b"hi\x1b[0m".to_vec() });
+        assert_eq!(parse(b"%extended-output %7 12 : hi\\033[0m"), Line::Output { pane: 7, age: Some(12), data: b"hi\x1b[0m".to_vec() });
         // UTF-8 passes through.
-        assert_eq!(parse("%output %0 å✓".as_bytes()), Line::Output { pane: 0, data: "å✓".as_bytes().to_vec() });
-        assert_eq!(parse(b"%output %3"), Line::Output { pane: 3, data: Vec::new() });
+        assert_eq!(parse("%output %0 å✓".as_bytes()), Line::Output { pane: 0, age: None, data: "å✓".as_bytes().to_vec() });
+        assert_eq!(parse(b"%output %3"), Line::Output { pane: 3, age: None, data: Vec::new() });
         assert_eq!(parse(b"%output x y"), Line::Text(b"%output x y"));
     }
 
@@ -225,7 +228,7 @@ mod tests {
                 let mut line = b"%output %4 ".to_vec();
                 line.extend_from_slice(half);
                 match parse(&line) {
-                    Line::Output { pane: 4, data } => got.extend(data),
+                    Line::Output { pane: 4, data, .. } => got.extend(data),
                     other => panic!("cut {cut}, half {n}: {other:?}"),
                 }
                 let mut line = b"%extended-output %4 7 : ".to_vec();
