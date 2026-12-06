@@ -155,7 +155,7 @@ draws what tmux describes, with nothing of our own design yet.
   at the bottom of a pane (a diff, say) get a full-width background in
   the app and not in tmux.
 
-Not yet: dragging borders, tmux's right-click menus and middle-click
+Not yet: tmux's right-click menus and middle-click
 paste, multi-line status, regular-expression search, and phase 2.
 
 Checked live (mouse input posted to the window, a throwaway tmux server):
