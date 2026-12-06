@@ -36,14 +36,13 @@ Without it the terminal falls back to Cascadia Mono, then Consolas.
 
 Run `build.cmd`. It:
 
-1. fetches libghostty-vt (the official Windows build, checked against a
-   pinned SHA-256) into `vendor\` if it's missing;
-2. builds the release binary with exactly the dependency versions in
-   `Cargo.lock` (`--locked`) and the Rust version in `rust-toolchain.toml`;
-3. stages it with `ghostty-vt.dll` and your `config.json`;
-4. runs `svanterm3000.exe --startup-check` (config, fonts, libghostty-vt; no
+1. builds the release binary with exactly the dependency versions in
+   `Cargo.lock` (`--locked`) and the Rust version in `rust-toolchain.toml`
+   (the first build also downloads libghostty-vt, see Dependencies);
+2. stages it with `ghostty-vt.dll` and your `config.json`;
+3. runs `svanterm3000.exe --startup-check` (config, fonts, libghostty-vt; no
    window, no connection);
-5. only then installs it at `bin\release\svanterm3000.exe`.
+4. only then installs it at `bin\release\svanterm3000.exe`.
 
 That is the copy to use day to day (pin it to the taskbar). Experiments run
 from `target\` and never touch it. Close svanterm3000 before building: a running
@@ -60,8 +59,12 @@ removed.
   opens pull requests for that).
 - `rust-toolchain.toml` pins the compiler; rustup installs that version on
   first use.
-- libghostty-vt comes from `scripts\fetch-ghostty-vt.ps1`: a pinned version
-  and SHA-256.
+- libghostty-vt is the official Windows build of a pinned version
+  (`VT_VERSION` in `build.rs`). Any build (`cargo build`, `test.cmd`,
+  `build.cmd`) downloads it into `vendor\` the first time, with Windows' own
+  `curl.exe`, checks it against the pinned SHA-256 (`VT_SHA256`) and links
+  against it; `ghostty-vt.dll` goes next to the exe. To move to a new
+  version, change both and delete `vendor\`.
 - The R&D probes in `tools\gpuprobe` and `tools\text2d` are separate crates
   with their own `Cargo.lock`, also on `windows` 0.101 (text2d also pulls in
   0.62, the version skia-safe's D3D types use).

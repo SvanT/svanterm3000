@@ -1,17 +1,23 @@
-// Link against the pinned libghostty-vt build in vendor/ (fetched and
-// checksum-verified by scripts/fetch-ghostty-vt.ps1) and put its DLL next to
-// the executable.
-use std::path::PathBuf;
+// Link against the pinned libghostty-vt build in vendor/ (downloaded here the
+// first time, checked against its SHA-256) and put its DLL next to the
+// executable.
+use std::path::{Path, PathBuf};
+
+// The official Windows build. The checksum matches
+// https://release.files.ghostty.org/libghostty-vt/1.0.2/SHA256SUMS (which
+// is minisign-signed with the Ghostty release key
+// RWQlAjJC23149WL2sEpT/l0QKy7hMIFhYdQOFy0Z7z7PbneUgvlsnYcV).
+const VT_VERSION: &str = "1.0.2";
+const VT_SHA256: &str = "f16ec4c167631e7feb24b9793d1f4b8e9b922e959c900dee984b111bb94a8fa8";
 
 fn main() {
     let root = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
-    let vt = root.join("vendor").join("ghostty-vt-1.0.2-x86_64-windows-gnu");
+    let name = format!("ghostty-vt-{VT_VERSION}-x86_64-windows-gnu");
+    let vendor = root.join("vendor");
+    let vt = vendor.join(&name);
     let dll = vt.join("bin").join("ghostty-vt.dll");
     if !dll.exists() {
-        panic!(
-            "libghostty-vt is missing: run `pwsh scripts/fetch-ghostty-vt.ps1` first (expected {})",
-            dll.display()
-        );
+        fetch_vt(&vendor, &name);
     }
     println!("cargo:rustc-link-search=native={}", vt.join("lib").display());
     println!("cargo:rerun-if-changed={}", dll.display());
@@ -25,6 +31,47 @@ fn main() {
 
     resources(&root, &out);
     shaders(&root, &out);
+}
+
+// Downloads libghostty-vt's zip into vendor/, checks it against VT_SHA256
+// and unpacks it to vendor/<name>. Windows' own curl.exe and tar.exe
+// (System32, since Windows 10 1803), not whichever comes first on PATH: Git
+// Bash's tar can't read a zip. It's unpacked beside and moved into place
+// last, so an interrupted build leaves no half folder behind.
+fn fetch_vt(vendor: &Path, name: &str) {
+    use sha2::{Digest, Sha256};
+    let system32 = PathBuf::from(std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into())).join("System32");
+    let url = format!("https://release.files.ghostty.org/libghostty-vt/{VT_VERSION}/{name}.zip");
+    // (Not a cargo:warning: cargo would repeat it on every build after.)
+    eprintln!("downloading libghostty-vt {VT_VERSION} from {url}");
+    std::fs::create_dir_all(vendor).expect("create vendor/");
+    let tag = std::process::id();
+    let zip = vendor.join(format!("{name}.{tag}.zip"));
+    let unpack = vendor.join(format!(".unpack-{tag}"));
+    let run = |what: &str, cmd: &mut std::process::Command| {
+        let ok = cmd.status().is_ok_and(|s| s.success());
+        if !ok {
+            let _ = std::fs::remove_file(&zip);
+            let _ = std::fs::remove_dir_all(&unpack);
+            panic!("{what} failed: {cmd:?}");
+        }
+    };
+    run("downloading libghostty-vt", std::process::Command::new(system32.join("curl.exe")).args(["-fsSL", "--retry", "3", "-o"]).arg(&zip).arg(&url));
+    let bytes = std::fs::read(&zip).expect("read the downloaded zip");
+    let actual: String = Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect();
+    if actual != VT_SHA256 {
+        let _ = std::fs::remove_file(&zip);
+        panic!("libghostty-vt checksum mismatch for {url}: expected {VT_SHA256}, got {actual}");
+    }
+    std::fs::create_dir_all(&unpack).expect("create the unpack folder");
+    run("unpacking libghostty-vt", std::process::Command::new(system32.join("tar.exe")).arg("-xf").arg(&zip).arg("-C").arg(&unpack));
+    let dest = vendor.join(name);
+    if dest.exists() {
+        std::fs::remove_dir_all(&dest).expect("remove an incomplete libghostty-vt folder");
+    }
+    std::fs::rename(unpack.join(name), &dest).expect("move libghostty-vt into vendor/");
+    let _ = std::fs::remove_dir_all(&unpack);
+    let _ = std::fs::remove_file(&zip);
 }
 
 // The GPU renderer's shaders (src/gpu/grid.hlsl), compiled with the Windows

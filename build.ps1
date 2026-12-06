@@ -24,7 +24,6 @@ $config = Join-Path $root 'config.json'
 if (-not (Test-Path -LiteralPath $config)) { throw 'No config.json at the repo root (it needs at least {"sshHost": "user@host"}).' }
 
 Assert-TerminalStopped
-& (Join-Path $root 'scripts\fetch-ghostty-vt.ps1')
 Push-Location $root
 # --locked: exactly the versions in Cargo.lock; fails instead of updating it
 # (like npm ci). Update on purpose with `cargo update`.

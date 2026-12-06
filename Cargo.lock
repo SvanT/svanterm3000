@@ -1569,6 +1569,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha1",
+ "sha2",
  "tokio",
  "windows 0.101.0",
  "windows-core 0.101.0",

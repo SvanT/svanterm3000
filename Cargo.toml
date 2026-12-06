@@ -27,6 +27,10 @@ sha1 = "0.11"
 tokio = { version = "1", features = ["rt", "macros", "time", "net", "sync", "io-util"] }
 windows-core = "0.101" # for #[implement] (DirectWrite text analysis callbacks)
 
+[build-dependencies]
+# build.rs checks the downloaded libghostty-vt zip against its pinned SHA-256.
+sha2 = "0.11"
+
 [features]
 # Per-stage render timing and the --bench-render mode (src/bench.rs):
 # cargo build --release --features bench. Not in the installed build.
