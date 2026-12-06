@@ -76,4 +76,4 @@ codegen-units = 1
 # config.window_size arrived during it, though the window had grown (now
 # twice the largest window granted).
 [patch.crates-io]
-russh = { git = "https://github.com/SvanT/russh", rev = "fe3c5b9f4392569d5b4771ab0b3930c91a39cdcb" }
+russh = { git = "https://github.com/SvanT/russh", rev = "b148af8a49d4214cfefb4ddb04b94a4d3e267bc9" }
