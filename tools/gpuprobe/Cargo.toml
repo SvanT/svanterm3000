@@ -8,7 +8,7 @@ description = "Times graphics API startup, memory and first frame (see README.md
 ash = { version = "0.38", default-features = false, features = ["loaded", "debug", "std"] }
 
 [dependencies.windows]
-version = "0.58"
+version = "0.101"
 features = [
   "Foundation_Numerics",
   "Wdk_Graphics_Direct3D",
