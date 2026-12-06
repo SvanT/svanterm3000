@@ -96,7 +96,7 @@ fn window(monitor: Option<&str>) -> (HWND, u32, u32) {
         }
         RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(proc), hInstance: hinst, lpszClassName: w!("gpuprobe"), style: CS_OWNDC, ..Default::default() });
         let r = monitor.and_then(monitor_work_area).unwrap_or(RECT { left: 0, top: 0, right: 1600, bottom: 1000 });
-        let hwnd = CreateWindowExW(WINDOW_EX_STYLE(0), w!("gpuprobe"), w!("SVTEST-gpuprobe"), WS_OVERLAPPEDWINDOW, r.left, r.top, r.right - r.left, r.bottom - r.top, None, None, hinst, None).unwrap();
+        let hwnd = CreateWindowExW(WINDOW_EX_STYLE(0), w!("gpuprobe"), w!("SVTEST-gpuprobe"), WS_OVERLAPPEDWINDOW, r.left, r.top, r.right - r.left, r.bottom - r.top, None, None, Some(hinst), None).unwrap();
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         pump();
         let mut rc = RECT::default();
@@ -289,7 +289,7 @@ fn d3d12(hwnd: HWND, w: u32, h: u32, which: &str) -> (Times, String) {
 
 fn gl(hwnd: HWND) -> (Times, String) {
     unsafe {
-        let hdc = GetDC(hwnd);
+        let hdc = GetDC(Some(hwnd));
         let pfd = PIXELFORMATDESCRIPTOR {
             nSize: std::mem::size_of::<PIXELFORMATDESCRIPTOR>() as u16,
             nVersion: 1,
@@ -415,9 +415,9 @@ fn gdi(hwnd: HWND, w: u32, h: u32) -> (Times, String) {
             bmiHeader: BITMAPINFOHEADER { biSize: 40, biWidth: w as i32, biHeight: -(h as i32), biPlanes: 1, biBitCount: 32, ..Default::default() },
             ..Default::default()
         };
-        let dc = GetDC(hwnd);
+        let dc = GetDC(Some(hwnd));
         SetDIBitsToDevice(dc, 0, 0, w, h, 0, 0, 0, h, bits.as_ptr() as *const _, &bmi, DIB_RGB_COLORS);
-        ReleaseDC(hwnd, dc);
+        ReleaseDC(Some(hwnd), dc);
         let _ = GdiFlush();
         (Times { device, swap, frame: since_start() }, "GDI".into())
     }

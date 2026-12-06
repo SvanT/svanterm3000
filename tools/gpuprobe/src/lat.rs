@@ -68,8 +68,8 @@ pub fn scantrace(monitor: &str, seconds: f64, path: &str) {
             // Keep blanking changes (exact to a poll, ~15 us) and otherwise a
             // reading every 0.25 ms, to bound the file over minutes.
             let t = (t0 + t1) / 2;
-            if v.last().is_none_or(|&(lt, _, b)| b != s.InVerticalBlank.0 || (t - lt) as f64 > f as f64 / 4000.0) {
-                v.push(((t0 + t1) / 2, s.ScanLine, s.InVerticalBlank.0));
+            if v.last().is_none_or(|&(lt, _, b)| b != s.InVerticalBlank || (t - lt) as f64 > f as f64 / 4000.0) {
+                v.push(((t0 + t1) / 2, s.ScanLine, s.InVerticalBlank));
             }
         }
         use std::io::Write;
@@ -190,9 +190,9 @@ impl Grab {
     unsafe fn new(hwnd: HWND) -> Self {
         unsafe {
             let screen = GetDC(None);
-            let mem = CreateCompatibleDC(screen);
+            let mem = CreateCompatibleDC(Some(screen));
             let bmp = CreateCompatibleBitmap(screen, 1, 1);
-            SelectObject(mem, bmp);
+            SelectObject(mem, bmp.into());
             let mut p = POINT { x: BLOCK / 2, y: BLOCK / 2 };
             let _ = ClientToScreen(hwnd, &mut p);
             Grab { screen, mem, x: p.x, y: p.y }
@@ -201,7 +201,7 @@ impl Grab {
 
     fn gray(&self) -> u32 {
         unsafe {
-            let _ = BitBlt(self.mem, 0, 0, 1, 1, self.screen, self.x, self.y, SRCCOPY);
+            let _ = BitBlt(self.mem, 0, 0, 1, 1, Some(self.screen), self.x, self.y, SRCCOPY);
             GetPixel(self.mem, 0, 0).0 & 0xff
         }
     }
@@ -237,9 +237,9 @@ impl Show {
                         },
                         ..Default::default()
                     };
-                    let dc = GetDC(*hwnd);
+                    let dc = GetDC(Some(*hwnd));
                     SetDIBitsToDevice(dc, 0, 0, BLOCK as u32, BLOCK as u32, 0, 0, 0, BLOCK as u32, px.as_ptr() as *const _, &bi, DIB_RGB_COLORS);
-                    ReleaseDC(*hwnd, dc);
+                    ReleaseDC(Some(*hwnd), dc);
                 }
                 Show::Swap { ctx, rtv, sc, seq, tear, .. } => {
                     let c = g as f32 / 255.0;
@@ -330,7 +330,7 @@ unsafe fn setup(variant: &str, monitor: &str) -> (HWND, Show, IDXGIOutput) {
         // noact: maximized but not brought to the foreground (G-SYNC follows
         // the foreground window: measured 2026-12-04).
         let style = if has("noact") { style | WS_MAXIMIZE } else { style };
-        let hwnd = CreateWindowExW(ex, w!("gpuprobe-lat"), w!("SVTEST-gpuprobe-lat"), style, r.left, r.top, r.right - r.left, r.bottom - r.top, None, None, hinst, None).unwrap();
+        let hwnd = CreateWindowExW(ex, w!("gpuprobe-lat"), w!("SVTEST-gpuprobe-lat"), style, r.left, r.top, r.right - r.left, r.bottom - r.top, None, None, Some(hinst), None).unwrap();
         // max: a real maximized window, which ShowWindow also brings to the
         // foreground; act: brought to the foreground (Windows treats only a
         // foreground window covering the monitor as fullscreen, and may put
@@ -350,7 +350,7 @@ unsafe fn setup(variant: &str, monitor: &str) -> (HWND, Show, IDXGIOutput) {
         // tbtop: put the taskbar back on top (it is a topmost window).
         if has("tbtop") {
             if let Ok(tray) = FindWindowW(w!("Shell_TrayWnd"), None) {
-                let _ = SetWindowPos(tray, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                let _ = SetWindowPos(tray, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
             }
         }
         for _ in 0..30 {
@@ -670,13 +670,13 @@ pub fn promote(monitor: &str, phases: &str, variant: &str) {
                 let occ = occluder(monitor);
                 let until = qpc() + (count / qpc_ms(1)) as i64;
                 while qpc() < until {
-                    let _ = InvalidateRect(occ, None, true);
+                    let _ = InvalidateRect(Some(occ), None, true);
                     for _ in 0..10 {
                         pump();
                         std::thread::sleep(std::time::Duration::from_millis(10));
                     }
                 }
-                let _ = SetWindowPos(hwnd, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                let _ = SetWindowPos(hwnd, Some(HWND_TOP), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
                 pump();
                 println!("  covered {count} ms, then back on top: {}", taskbar(hwnd));
                 continue;
@@ -824,7 +824,7 @@ pub(crate) fn comp_window(monitor: &str, variant: &str) -> Comp {
         let (whole, work) = monitor_rects(monitor);
         let fs = variant.contains("fs");
         let r = if fs { whole } else { work };
-        let hwnd = CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP, w!("gpuprobe-cs"), w!("SVTEST-gpuprobe-compswap"), if fs { WS_POPUP } else { WS_OVERLAPPEDWINDOW }, r.left, r.top, r.right - r.left, r.bottom - r.top, None, None, hinst, None).unwrap();
+        let hwnd = CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP, w!("gpuprobe-cs"), w!("SVTEST-gpuprobe-compswap"), if fs { WS_POPUP } else { WS_OVERLAPPEDWINDOW }, r.left, r.top, r.right - r.left, r.bottom - r.top, None, None, Some(hinst), None).unwrap();
         let _ = ShowWindow(hwnd, if fs { SW_SHOWNOACTIVATE } else { SW_SHOWMAXIMIZED });
         if variant.contains("mark") {
             let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
@@ -843,9 +843,7 @@ pub(crate) fn comp_window(monitor: &str, variant: &str) -> Comp {
         D3D11CreateDevice(&adapter, D3D_DRIVER_TYPE_UNKNOWN, HMODULE::default(), D3D11_CREATE_DEVICE_BGRA_SUPPORT, None, D3D11_SDK_VERSION, Some(&mut dev), None, Some(&mut ctx)).unwrap();
         let dev: ID3D11Device = dev.unwrap();
         let ctx: ID3D11DeviceContext = ctx.unwrap();
-        let mut ptr = std::ptr::null_mut();
-        CreatePresentationFactory(&dev, &IPresentationFactory::IID, &mut ptr).unwrap();
-        let factory = IPresentationFactory::from_raw(ptr);
+        let factory: IPresentationFactory = CreatePresentationFactory(&dev).unwrap();
         println!("  presentation supported {}, with independent flip {}", factory.IsPresentationSupported(), factory.IsPresentationSupportedWithIndependentFlip());
         let mgr = factory.CreatePresentationManager().unwrap();
         let handle = DCompositionCreateSurfaceHandle(3, None).unwrap(); // COMPOSITIONOBJECT_ALL_ACCESS
@@ -909,13 +907,13 @@ unsafe fn compswap_phases(monitor: &str, phases: &str, hwnd: HWND, present: &mut
                 let until = qpc() + (count / qpc_ms(1)) as i64;
                 while qpc() < until {
                     if let Some(o) = occ {
-                        let _ = InvalidateRect(o, None, true);
+                        let _ = InvalidateRect(Some(o), None, true);
                     }
                     pump();
                     std::thread::sleep(std::time::Duration::from_millis(10));
                 }
                 if occ.is_some() {
-                    let _ = SetWindowPos(hwnd, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                    let _ = SetWindowPos(hwnd, Some(HWND_TOP), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
                     pump();
                 }
                 drain(seen);
@@ -954,10 +952,8 @@ pub fn cs12(monitor: &str) {
         let dev = dev.unwrap();
         let queue: ID3D12CommandQueue = dev.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() }).unwrap();
         for (name, unk) in [("device", windows::core::IUnknown::from(dev.clone())), ("command queue", windows::core::IUnknown::from(queue.clone()))] {
-            let mut ptr = std::ptr::null_mut();
-            match CreatePresentationFactory(&unk, &IPresentationFactory::IID, &mut ptr) {
-                Ok(()) => {
-                    let f = IPresentationFactory::from_raw(ptr);
+            match CreatePresentationFactory::<_, IPresentationFactory>(&unk) {
+                Ok(f) => {
                     println!("D3D12 {name}: factory made, supported {}, with independent flip {}", f.IsPresentationSupported(), f.IsPresentationSupportedWithIndependentFlip());
                     let mgr = f.CreatePresentationManager();
                     println!("  manager: {:?}", mgr.as_ref().map(|_| "ok"));
@@ -991,7 +987,7 @@ pub fn occlude(monitor: &str, ms: u64) {
         println!("{}", occ.0 as isize);
         let until = std::time::Instant::now() + std::time::Duration::from_millis(ms);
         while std::time::Instant::now() < until {
-            let _ = InvalidateRect(occ, None, true);
+            let _ = InvalidateRect(Some(occ), None, true);
             for _ in 0..10 {
                 pump();
                 std::thread::sleep(std::time::Duration::from_millis(10));
@@ -1016,7 +1012,7 @@ unsafe fn occluder(monitor: &str) -> HWND {
                         let dc = BeginPaint(h, &mut ps);
                         let b = CreateSolidBrush(COLORREF(0x202020 + (n % 8) * 0x080808));
                         FillRect(dc, &ps.rcPaint, b);
-                        let _ = DeleteObject(b);
+                        let _ = DeleteObject(b.into());
                         let _ = EndPaint(h, &ps);
                         return LRESULT(0);
                     }
@@ -1026,11 +1022,11 @@ unsafe fn occluder(monitor: &str) -> HWND {
             let hinst: HINSTANCE = GetModuleHandleW(None).unwrap().into();
             RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(proc), hInstance: hinst, lpszClassName: w!("gpuprobe-occluder"), ..Default::default() });
             let (_, work) = monitor_rects(monitor);
-            h = CreateWindowExW(WINDOW_EX_STYLE(0), w!("gpuprobe-occluder"), w!("SVTEST-gpuprobe-occluder"), WS_OVERLAPPEDWINDOW, work.left, work.top, work.right - work.left, work.bottom - work.top, None, None, hinst, None).unwrap();
+            h = CreateWindowExW(WINDOW_EX_STYLE(0), w!("gpuprobe-occluder"), w!("SVTEST-gpuprobe-occluder"), WS_OVERLAPPEDWINDOW, work.left, work.top, work.right - work.left, work.bottom - work.top, None, None, Some(hinst), None).unwrap();
             OCC.store(h.0 as isize, std::sync::atomic::Ordering::Relaxed);
         }
         let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
-        let _ = SetWindowPos(h, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        let _ = SetWindowPos(h, Some(HWND_TOP), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         h
     }
 }
@@ -1079,7 +1075,7 @@ pub fn handoff2(monitor: &str) {
         }
         RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(proc), hInstance: hinst, lpszClassName: w!("gpuprobe-handoff2"), ..Default::default() });
         let r = work;
-        let hwnd = CreateWindowExW(WINDOW_EX_STYLE(0), w!("gpuprobe-handoff2"), w!("SVTEST-gpuprobe-handoff2"), WS_OVERLAPPEDWINDOW, r.left, r.top, r.right - r.left, r.bottom - r.top, None, None, hinst, None).unwrap();
+        let hwnd = CreateWindowExW(WINDOW_EX_STYLE(0), w!("gpuprobe-handoff2"), w!("SVTEST-gpuprobe-handoff2"), WS_OVERLAPPEDWINDOW, r.left, r.top, r.right - r.left, r.bottom - r.top, None, None, Some(hinst), None).unwrap();
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         for _ in 0..50 {
             pump();
@@ -1107,9 +1103,7 @@ pub fn handoff2(monitor: &str) {
         let (mut dev, mut ctx) = (None, None);
         D3D11CreateDevice(&adapter, D3D_DRIVER_TYPE_UNKNOWN, HMODULE::default(), D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_SINGLETHREADED | D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS, None, D3D11_SDK_VERSION, Some(&mut dev), None, Some(&mut ctx)).unwrap();
         let (dev, ctx): (ID3D11Device, ID3D11DeviceContext) = (dev.unwrap(), ctx.unwrap());
-        let mut ptr = std::ptr::null_mut();
-        CreatePresentationFactory(&dev, &IPresentationFactory::IID, &mut ptr).unwrap();
-        let factory = IPresentationFactory::from_raw(ptr);
+        let factory: IPresentationFactory = CreatePresentationFactory(&dev).unwrap();
         let mgr = factory.CreatePresentationManager().unwrap();
         let handle = DCompositionCreateSurfaceHandle(3, None).unwrap();
         let surf = mgr.CreatePresentationSurface(handle).unwrap();
@@ -1178,7 +1172,7 @@ pub fn handoff(monitor: &str) {
         let _ = whole;
         let hinst: HINSTANCE = GetModuleHandleW(None).unwrap().into();
         let r = work;
-        let hwnd = CreateWindowExW(WINDOW_EX_STYLE(0), w!("gpuprobe-lat"), w!("SVTEST-gpuprobe-handoff"), WS_OVERLAPPEDWINDOW, r.left, r.top, r.right - r.left, r.bottom - r.top, None, None, hinst, None).unwrap();
+        let hwnd = CreateWindowExW(WINDOW_EX_STYLE(0), w!("gpuprobe-lat"), w!("SVTEST-gpuprobe-handoff"), WS_OVERLAPPEDWINDOW, r.left, r.top, r.right - r.left, r.bottom - r.top, None, None, Some(hinst), None).unwrap();
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         // Past the window's show animation.
         for _ in 0..50 {
@@ -1235,7 +1229,7 @@ pub fn handoff(monitor: &str) {
         gdi.draw(0x90);
         step("6. ... again, 0.5 s later", 0x90);
         use windows::Win32::Graphics::Gdi::{RDW_ERASE, RDW_FRAME, RDW_INVALIDATE, RDW_UPDATENOW, RedrawWindow};
-        let _ = RedrawWindow(hwnd, None, None, RDW_INVALIDATE | RDW_FRAME | RDW_ERASE | RDW_UPDATENOW);
+        let _ = RedrawWindow(Some(hwnd), None, None, RDW_INVALIDATE | RDW_FRAME | RDW_ERASE | RDW_UPDATENOW);
         gdi.draw(0xA0);
         step("7. ... after RedrawWindow (frame, erase)", 0xA0);
         let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
@@ -1309,7 +1303,7 @@ pub fn tearscan(monitor: &str, variant: &str, samples: usize) {
                 let t0 = qpc();
                 let _ = D3DKMTGetScanLine(&mut s);
                 let t1 = qpc();
-                v.push(((t0 + t1) / 2, s.ScanLine, s.InVerticalBlank.0));
+                v.push(((t0 + t1) / 2, s.ScanLine, s.InVerticalBlank));
                 let until = t1 + 100; // ~10 µs
                 while qpc() < until {
                     std::hint::spin_loop();
@@ -1425,7 +1419,7 @@ pub fn vrrrun(monitor: &str, variant: &str, seconds: f64, how: &str) {
                 let t0 = qpc();
                 let _ = D3DKMTGetScanLine(&mut s);
                 let t1 = qpc();
-                let vb = s.InVerticalBlank.0;
+                let vb = s.InVerticalBlank;
                 if was == 1 && vb == 0 {
                     starts.push((t0 + t1) / 2);
                 }

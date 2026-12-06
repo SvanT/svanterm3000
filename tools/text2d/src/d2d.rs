@@ -148,7 +148,7 @@ impl Lib for D2d {
                         isSideways: false.into(),
                         bidiLevel: 0,
                     };
-                    let at = D2D_POINT_2F { x: run.col as f32 * CW, y: y as f32 * CH + s.baseline };
+                    let at = windows_numerics::Vector2 { x: run.col as f32 * CW, y: y as f32 * CH + s.baseline };
                     self.ctx.DrawGlyphRun(at, &g, None, &self.fg[run.color], DWRITE_MEASURING_MODE_NATURAL);
                     drop(ManuallyDrop::into_inner(g.fontFace));
                 }

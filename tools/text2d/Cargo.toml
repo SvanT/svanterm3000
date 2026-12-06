@@ -8,9 +8,11 @@ description = "Times 2D libraries drawing a terminal's screen of text (see src/m
 pollster = "1.0"
 skia-safe = { version = "0.158", features = ["d3d"] }
 vello = "0.12"
+# D2D points are windows_numerics::Vector2 since windows 0.62.
+windows-numerics = "0.101"
 
 [dependencies.windows]
-version = "0.58"
+version = "0.101"
 features = [
   "Foundation_Numerics",
   "Win32_Foundation",

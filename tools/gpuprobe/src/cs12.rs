@@ -67,7 +67,7 @@ pub fn present(monitor: &str, mode: &str, copies: u32, frames: u32, interval_ms:
         }
         RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(proc), hInstance: hinst, lpszClassName: w!("gpuprobe-cs12"), ..Default::default() });
         let (_, work) = monitor_rects(monitor);
-        let hwnd = CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP, w!("gpuprobe-cs12"), w!("SVTEST-gpuprobe-cs12"), WS_OVERLAPPEDWINDOW, work.left, work.top, work.right - work.left, work.bottom - work.top, None, None, hinst, None).unwrap();
+        let hwnd = CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP, w!("gpuprobe-cs12"), w!("SVTEST-gpuprobe-cs12"), WS_OVERLAPPEDWINDOW, work.left, work.top, work.right - work.left, work.bottom - work.top, None, None, Some(hinst), None).unwrap();
         let _ = ShowWindow(hwnd, SW_SHOWMAXIMIZED);
         for _ in 0..30 {
             pump();
@@ -92,9 +92,7 @@ pub fn present(monitor: &str, mode: &str, copies: u32, frames: u32, interval_ms:
         let c11: ID3D11DeviceContext = c11.unwrap();
 
         let factory_dev: windows::core::IUnknown = if mode == "a" { d12.cast().unwrap() } else { d11.cast().unwrap() };
-        let mut ptr = std::ptr::null_mut();
-        CreatePresentationFactory(&factory_dev, &IPresentationFactory::IID, &mut ptr).unwrap();
-        let factory = IPresentationFactory::from_raw(ptr);
+        let factory: IPresentationFactory = CreatePresentationFactory(&factory_dev).unwrap();
         println!("mode {mode}: presentation supported {}, with independent flip {}; {w}x{h}, {copies} copies a frame", factory.IsPresentationSupported(), factory.IsPresentationSupportedWithIndependentFlip());
         let mgr = factory.CreatePresentationManager().unwrap();
         let handle = DCompositionCreateSurfaceHandle(3, None).unwrap();
@@ -394,14 +392,13 @@ impl CompWin {
                 unsafe { DefWindowProcW(h, m, w, l) }
             }
             RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(proc), hInstance: hinst, lpszClassName: w!("gpuprobe-csmulti"), ..Default::default() });
-            let hwnd = CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP, w!("gpuprobe-csmulti"), w!("SVTEST-gpuprobe-csmulti"), WS_OVERLAPPEDWINDOW, r.left, r.top, r.right - r.left, r.bottom - r.top, None, None, hinst, None).unwrap();
+            let hwnd = CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP, w!("gpuprobe-csmulti"), w!("SVTEST-gpuprobe-csmulti"), WS_OVERLAPPEDWINDOW, r.left, r.top, r.right - r.left, r.bottom - r.top, None, None, Some(hinst), None).unwrap();
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             let (mut dev, mut ctx) = (None, None);
             D3D11CreateDevice(adapter, D3D_DRIVER_TYPE_UNKNOWN, HMODULE::default(), D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_SINGLETHREADED | D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS, None, D3D11_SDK_VERSION, Some(&mut dev), None, Some(&mut ctx)).unwrap();
             let (dev, ctx): (ID3D11Device, ID3D11DeviceContext) = (dev.unwrap(), ctx.unwrap());
-            let mut ptr = std::ptr::null_mut();
-            CreatePresentationFactory(&dev, &IPresentationFactory::IID, &mut ptr).unwrap();
-            let mgr = IPresentationFactory::from_raw(ptr).CreatePresentationManager().unwrap();
+            let factory: IPresentationFactory = CreatePresentationFactory(&dev).unwrap();
+            let mgr = factory.CreatePresentationManager().unwrap();
             mgr.EnablePresentStatisticsKind(PresentStatisticsKind_IndependentFlipFrame, 1).unwrap();
             mgr.EnablePresentStatisticsKind(PresentStatisticsKind_CompositionFrame, 1).unwrap();
             let handle = DCompositionCreateSurfaceHandle(3, None).unwrap();

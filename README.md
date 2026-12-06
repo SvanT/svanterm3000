@@ -63,8 +63,10 @@ removed.
 - libghostty-vt comes from `scripts\fetch-ghostty-vt.ps1`: a pinned version
   and SHA-256.
 - The R&D probes in `tools\gpuprobe` and `tools\text2d` are separate crates
-  with their own `Cargo.lock`, still on `windows` 0.58 (text2d's Skia needs
-  0.62); the app moved to 0.101 on 2026-12-06.
+  with their own `Cargo.lock`, also on `windows` 0.101 (text2d also pulls in
+  0.62, the version skia-safe's D3D types use).
+- russh pins `ssh-key`, `ssh-encoding` and `ssh-cipher` to exact release
+  candidates (`=0.7.0-rc.13` etc.), so those move only when russh does.
 
 ## Test
 
