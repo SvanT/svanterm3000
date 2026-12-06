@@ -134,6 +134,27 @@ draws what tmux describes, with nothing of our own design yet.
   `tools/copymode/diff.py` (160 cases the same). See the README's Copy
   mode.
 
+- **Checked against tmux** (2026-12-06, `tools/ctlcheck`, see the
+  README): three panes of a throwaway server run the same scenarios at
+  once, written in random chunk sizes; the app's screens (text, every
+  character's style, cursor, alternate screen) are compared with
+  `capture-pane -e -N`. Its first run found the garbled fast output
+  (`%output` lines that split a UTF-8 character were dropped, fixed in
+  2034d54). Every difference since came from libghostty-vt and tmux
+  reading the same bytes differently (`--replay` gives the same without
+  the window), each an edge case with a KNOWN scenario of its own:
+  empty SGR parameters, the background of a line scrolled in by an
+  autowrap, DECSTBM in origin mode, IL/DL's cursor and outside the scroll
+  region, CHT/HPR/VPR/mode 1048 (not in tmux), REP past the line's end
+  or after a control, mixed or repeated alternate-screen modes, the saved
+  cursor (per screen and with a pending wrap in libghostty-vt), extra
+  parameters, and one tmux quirk (a line-drawing cell rewritten with only
+  a new underline colour keeps the old one; another puts a combining mark
+  in the last column, autowrap off, on the cell before). Of these, the wrapped
+  line's background is the one likely to show: coloured lines wrapping
+  at the bottom of a pane (a diff, say) get a full-width background in
+  the app and not in tmux.
+
 Not yet: dragging borders, tmux's right-click menus and middle-click
 paste, multi-line status, regular-expression search, and phase 2.
 

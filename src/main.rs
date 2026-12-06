@@ -27,6 +27,8 @@ mod ghostty;
 mod known_hosts;
 mod links;
 mod panes;
+#[cfg(feature = "bench")]
+mod panedump;
 mod pool;
 mod present;
 mod render;
@@ -60,6 +62,9 @@ const WM_APP_OUTPUT: u32 = WM_APP + 1;
 const WM_APP_NEW_WINDOW: u32 = WM_APP + 2;
 // Ctrl+Shift+M: every window to the other mode (normal / tmux control).
 const WM_APP_TOGGLE_MODE: u32 = WM_APP + 4;
+// Bench builds: the shown panes' screens to SVPANEDUMP (tools/ctlcheck).
+#[cfg(feature = "bench")]
+const WM_APP_DUMP_PANES: u32 = WM_APP + 5;
 // Not in the windows crate's WindowsAndMessaging module.
 const WM_MOUSELEAVE: u32 = 0x02A3;
 // Fires if a program holds the screen (synchronized output) for too long.
@@ -1183,6 +1188,13 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 toggle_mode();
                 LRESULT(0)
             }
+            #[cfg(feature = "bench")]
+            WM_APP_DUMP_PANES => {
+                if let Ok(path) = std::env::var("SVPANEDUMP") {
+                    with_app(&mut |app| panedump::write(app.panes.as_ref(), &path));
+                }
+                LRESULT(0)
+            }
             // The GPU renderer, made on another thread, takes over from GDI.
             gpu::READY => {
                 with_app(&mut |app| {
@@ -1613,6 +1625,12 @@ fn main() {
     #[cfg(feature = "bench")]
     if args.iter().any(|a| a == "--bench-fonts") {
         bench::fonts(&arg("--bench-fonts").unwrap_or_else(|| "fonts.txt".into()));
+        return;
+    }
+    #[cfg(feature = "bench")]
+    if let Some(i) = args.iter().position(|a| a == "--bench-vt") {
+        let at = |n: usize| args.get(i + n).map_or("", |s| s.as_str());
+        panedump::replay(at(1), at(2), at(3));
         return;
     }
     #[cfg(feature = "bench")]

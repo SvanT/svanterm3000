@@ -121,6 +121,68 @@ commands):
 The cursor shows what a drag will do: a hand on tabs, resize arrows on
 borders, four arrows on titles.
 
+### Checking the panes against tmux
+
+`tools/ctlcheck/check.py` checks that control mode's panes end up showing
+what tmux's own copy of them shows. It needs a bench build (`cargo build
+--release --locked --features bench`) and ssh to the server; it starts a
+throwaway tmux server (`svbench-ctl*`, `-f /dev/null`) with three panes,
+attaches a window to it (`SVTEST-ctl*`, on DISPLAY1), runs a scenario in
+every pane at once (`gen.py`: tables, SGR, wide and combining characters,
+cursor movement, scroll regions, the alternate screen, a flood, a fuzz of
+all of them, written in random chunk sizes so `%output` lines split
+anywhere), then compares the app's screens (dumped as JSON on
+`WM_APP+5`, bench builds only) with `capture-pane -e -N`: text, every
+character's style, the cursor and the alternate screen. Where a pane
+isn't as tmux has it, the same output goes straight into a pane terminal
+of the app's (`--bench-vt`, no window or connection): if the app shows
+exactly that, control mode delivered everything in order and only the two
+terminals read it differently (KNOWN for the scenarios below, TMUX for
+anything else, neither counted); otherwise it's a DIFF, a real fault.
+
+```
+python -I tools\ctlcheck\check.py                      # every scenario, ~5 min
+python -I tools\ctlcheck\check.py --scenarios fuzz --seeds 3
+python -I tools\ctlcheck\check.py --replay             # no window: tmux and libghostty-vt only
+python -I tools\ctlcheck\check.py --bisect "fuzz 0 97 53"
+python -I tools\ctlcheck\check.py --probe "ab\r\x1b[3bX" --size 12x3
+```
+
+`--replay` feeds each scenario's bytes straight into a tmux pane and into
+a pane terminal made as control mode makes them (`--bench-vt`, no window
+or connection): whether the two terminals mean the same by them. A live
+difference that replays the same came from the way the output arrived (as
+the dropped `%output` lines that split a UTF-8 character did). `--bisect`
+finds the first byte after which they disagree, `--probe` tries a few
+bytes. The report is `tools/ctlcheck/out/report.txt`.
+
+Where tmux and libghostty-vt read the same bytes differently, a scenario
+of its own shows it and the others steer clear of it, so that they stay
+a check against tmux too (the fuzz still finds more now and then: TMUX).
+Each is an edge case programs avoid:
+
+- an empty SGR parameter (`CSI 1;;4m`): tmux reads 0, libghostty-vt skips it;
+- a line scrolled in by an autowrap gets the current background in
+  libghostty-vt, the default one in tmux (the one most likely to be seen:
+  coloured lines wrapping at the bottom);
+- DECSTBM in origin mode homes the cursor to the region in libghostty-vt,
+  to the screen in tmux;
+- IL/DL move the cursor to column 1 in libghostty-vt, and do nothing with
+  it outside the scroll region; tmux leaves it, and acts down to the bottom;
+- CHT, HPR, VPR and mode 1048 aren't in tmux;
+- REP past the line's end wraps in libghostty-vt, and repeats a character
+  even after a control, a sequence or a string in between; tmux doesn't;
+- the alternate screen left with another of 47/1047/1049 than it was
+  entered with, or 1049 set again while set: tmux has one switch;
+- the saved cursor: libghostty-vt keeps one per screen and saves a pending
+  wrap with it (as xterm), tmux one for both and without;
+- a sequence given more parameters than it takes (`CSI 1;2A`):
+  libghostty-vt ignores it, tmux uses the first;
+- a combining mark after a character in the last column with autowrap off
+  goes on the cell before in tmux;
+- a line-drawing character written over itself with only a new underline
+  colour keeps the old cell in tmux (a tmux quirk).
+
 ## Copy mode (control mode)
 
 tmux doesn't show a control client its copy mode, so the app has its own:

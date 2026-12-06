@@ -1,0 +1,575 @@
+"""Does control mode show what tmux has? Runs scenarios (gen.py) in the
+panes of a throwaway tmux server on dev.svant.se, shown by a bench build of
+the app in control mode on DISPLAY1, then compares every pane's screen as
+the app has it (WM_APP_DUMP_PANES -> SVPANEDUMP) with tmux's own copy
+(capture-pane -e): text, colours and attributes, cursor, size, alternate
+screen.
+
+    python tools/ctlcheck/check.py [--exe PATH] [--scenarios a,b] [--seeds N]
+
+Writes a report and each difference's details to tools/ctlcheck/out/ (not
+in git). No window takes focus; nothing touches tmux session main or the
+user's tmux config (the server runs with -f /dev/null)."""
+
+import argparse
+import ctypes
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+from ctypes import wintypes
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(os.path.dirname(HERE))
+SSH = r"C:\Windows\System32\OpenSSH\ssh.exe"
+SCP = r"C:\Windows\System32\OpenSSH\scp.exe"
+HOST = "dev.svant.se"
+SCENARIOS = ["table", "sgr", "sgrempty", "ilcolumn", "wrapbg", "originmargin", "notintmux", "repwrap", "repcontrol", "altmix", "acsuc", "nowrapcombine", "altagain", "scwrap", "scscreen", "extraparams", "iloutside", "wide", "cursor", "alt", "flood", "fuzz"]
+# Differences that are libghostty-vt's reading of the output, not the app
+# losing or misplacing it: reported as KNOWN, not counted.
+KNOWN = {
+    "notintmux": "CHT (CSI n I), HPR (CSI n a), VPR (CSI n e) and mode 1048 (save and restore the cursor): tmux doesn't implement them; libghostty-vt does",
+    "repwrap": "REP (CSI n b) past the line's end: tmux stops at the last column; libghostty-vt wraps on, like any text",
+    "repcontrol": "REP (CSI n b) after a control character, a sequence or a string: tmux has forgotten the character by then and does nothing; libghostty-vt repeats it",
+    "altmix": "the alternate screen entered with one of modes 47, 1047, 1049 and left with another: tmux has one switch for all three and leaves; libghostty-vt keeps them apart and stays",
+    "acsuc": "a line-drawing character written again over itself with only the underline colour changed: tmux keeps the old cell (it doesn't count the underline colour as a change there); libghostty-vt takes the new one",
+    "nowrapcombine": "autowrap off and a character in the last column: tmux puts a combining mark that follows on the cell before it; libghostty-vt on the character (as xterm)",
+    "altagain": "mode 1049 set while set, or reset while reset: libghostty-vt clears the screen or restores the cursor again (as xterm), tmux does nothing",
+    "scwrap": "the cursor saved (DECSC) with a wrap pending at the line's end: libghostty-vt saves the pending wrap too (as xterm), so the next character after the restore wraps; tmux doesn't, and it overwrites the last column",
+    "scscreen": "the cursor saved on one screen (main or alternate) and restored on the other: libghostty-vt keeps one saved cursor per screen (as xterm), tmux one for both",
+    "extraparams": "a sequence that takes one parameter given two (CSI 1;2 A and most others): libghostty-vt ignores it, tmux uses the first",
+    "iloutside": "IL/DL with the cursor outside the scroll region: libghostty-vt does nothing (as xterm); tmux inserts or deletes from the cursor to the screen's bottom",
+    "sgrempty": "libghostty-vt skips an empty SGR parameter; tmux (and ECMA-48) read it as 0, a reset",
+    "wrapbg": "a line scrolled in by an autowrap: libghostty-vt fills it with the current background, tmux with the default one",
+    "originmargin": "a scroll region set in origin mode: libghostty-vt homes the cursor to the region's top (as xterm does), tmux to the screen's",
+    "ilcolumn":"IL/DL: libghostty-vt moves the cursor to column 1 (as the VT510 manual has it); tmux leaves it where it was",
+}
+WM_CLOSE = 0x0010
+WM_APP_DUMP_PANES = 0x8000 + 5
+
+user32 = ctypes.WinDLL("user32", use_last_error=True)
+user32.FindWindowW.restype = wintypes.HWND
+user32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
+user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+
+
+def remote(cmd, check=True):
+    # No stdin (an inherited one can keep ssh open after the command ends),
+    # and a limit, so a dropped connection fails the run instead of hanging.
+    p = subprocess.run([SSH, "-n", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", HOST, cmd], capture_output=True, timeout=300)
+    if check and p.returncode != 0:
+        raise RuntimeError(f"ssh {cmd!r}: {p.stderr.decode(errors='replace')}")
+    return p.stdout.decode("utf-8", "surrogateescape")
+
+
+def scp(*paths):
+    subprocess.run([SCP, "-q", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", *paths], check=True, stdin=subprocess.DEVNULL, timeout=300)
+
+
+# --- tmux's capture-pane -e, as cells -----------------------------------
+
+BASIC = {**{30 + i: f"p{i}" for i in range(8)}, **{90 + i: f"p{8 + i}" for i in range(8)}}
+FLAGS = {1: "bold", 2: "dim", 3: "italic", 5: "blink", 7: "reverse", 8: "hidden", 9: "strike", 53: "overline"}
+OFF = {22: ("bold", "dim"), 23: ("italic",), 25: ("blink",), 27: ("reverse",), 28: ("hidden",), 29: ("strike",), 55: ("overline",)}
+ORDER = ["bold", "italic", "dim", "blink", "reverse", "hidden", "strike", "overline"]
+# The DEC special graphics set (ESC ( 0), as xterm draws it.
+DEC_GRAPHICS = dict(zip("`abcdefghijklmnopqrstuvwxyz{|}~", "◆▒␉␌␍␊°±␤␋┘┐┌└┼⎺⎻─⎼⎽├┤┴┬│≤≥π≠£·"))
+
+
+class Pen:
+    def __init__(self):
+        self.fg = self.bg = self.uc = None
+        self.flags = set()
+        self.us = 0
+
+    def key(self):
+        w = []
+        if self.fg:
+            w.append(f"fg={self.fg}")
+        if self.bg:
+            w.append(f"bg={self.bg}")
+        w += [f for f in ORDER if f in self.flags]
+        if self.us:
+            w.append(f"us={self.us}")
+        if self.uc:
+            w.append(f"uc={self.uc}")
+        return " ".join(w)
+
+    def sgr(self, params):
+        # params: a list of lists (colon sub-parameters).
+        if not params:
+            params = [[0]]
+        i = 0
+
+        def colour(j):
+            # 38;5;n / 38;2;r;g;b, or with colons: 38:5:n / 38:2::r:g:b.
+            p = params[j]
+            if len(p) > 1:
+                sub = p[1:]
+                if sub[0] == 5 and len(sub) >= 2:
+                    return f"p{sub[1]}", 0
+                if sub[0] == 2 and len(sub) >= 4:
+                    rgb = sub[-3:]
+                    return "#%02x%02x%02x" % tuple(rgb), 0
+                return None, 0
+            if j + 1 < len(params) and params[j + 1][0] == 5 and j + 2 < len(params):
+                return f"p{params[j + 2][0]}", 2
+            if j + 1 < len(params) and params[j + 1][0] == 2 and j + 4 < len(params):
+                return "#%02x%02x%02x" % (params[j + 2][0], params[j + 3][0], params[j + 4][0]), 4
+            return None, 0
+
+        while i < len(params):
+            p = params[i]
+            n = p[0]
+            if n == 0:
+                self.__init__()
+            elif n == 5 and p[1:] == [3]:
+                # tmux's capture-pane writes overline (53) as 5:3.
+                self.flags.add("overline")
+            elif n in FLAGS:
+                self.flags.add(FLAGS[n])
+            elif n in OFF:
+                self.flags.difference_update(OFF[n])
+            elif n == 4:
+                self.us = p[1] if len(p) > 1 else 1
+            elif n == 21:
+                self.us = 2
+            elif n == 24:
+                self.us = 0
+            elif n in BASIC:
+                self.fg = BASIC[n]
+            elif 40 <= n <= 47 or 100 <= n <= 107:
+                self.bg = BASIC[n - 10]
+            elif n == 39:
+                self.fg = None
+            elif n == 49:
+                self.bg = None
+            elif n == 59:
+                self.uc = None
+            elif n in (38, 48, 58):
+                c, skip = colour(i)
+                if n == 38:
+                    self.fg = c
+                elif n == 48:
+                    self.bg = c
+                else:
+                    self.uc = c
+                i += skip
+            i += 1
+
+
+def parse_capture(text, h):
+    """Rows of (codepoint, style) from capture-pane -p -e -N output. Its
+    SGR runs on from line to line: a line starts with the pen the last one
+    left."""
+    rows = []
+    pen = Pen()
+    acs = False
+    for line in text.split("\n")[:h]:
+        row = []
+        i = 0
+        while i < len(line):
+            c = line[i]
+            if c in "\x0e\x0f":
+                # Line drawing: tmux keeps such cells as the ASCII they were
+                # written as, and capture-pane -e brackets them in SO/SI.
+                acs = c == "\x0e"
+                i += 1
+            elif c == "\x1b" and i + 1 < len(line) and line[i + 1] == "[":
+                j = i + 2
+                while j < len(line) and not ("\x40" <= line[j] <= "\x7e"):
+                    j += 1
+                if j < len(line) and line[j] == "m":
+                    body = line[i + 2 : j]
+                    params = [[int(x) if x.isdigit() else 0 for x in part.split(":")] for part in body.split(";")] if body else []
+                    pen.sgr(params)
+                i = j + 1
+            elif c == "\x1b" and i + 1 < len(line) and line[i + 1] == "]":
+                # OSC (hyperlinks): up to BEL or ST.
+                j = i + 2
+                while j < len(line) and line[j] != "\x07" and not (line[j] == "\x1b" and j + 1 < len(line) and line[j + 1] == "\\"):
+                    j += 1
+                i = j + (1 if j < len(line) and line[j] == "\x07" else 2)
+            else:
+                row.append((DEC_GRAPHICS.get(c, c) if acs else c, pen.key()))
+                i += 1
+        rows.append(row)
+    while len(rows) < h:
+        rows.append([])
+    return rows
+
+
+def app_rows(pane):
+    """The app's rows as (codepoint, style): a cell's text, codepoint by
+    codepoint, the right halves of wide characters left out (tmux's capture
+    leaves them out too)."""
+    rows = []
+    for row in pane["rows"]:
+        out = []
+        for text, style in row:
+            for c in text:
+                out.append((c, style))
+        rows.append(out)
+    return rows
+
+
+def app_cols(pane):
+    """Each of app_rows()'s codepoints' column."""
+    return [[x for x, (text, _) in enumerate(row) for _ in text] for row in pane["rows"]]
+
+
+def expand_tabs(t, cols, w):
+    """tmux keeps the blank cells a tab moved over as one tab, and its
+    capture prints a \\t: as the blank cells, up to the next tab stop
+    (every 8 columns: the scenarios set no others), from the column the
+    app has there."""
+    out = []
+    for c, s in t:
+        if c == "\t":
+            i = len(out)
+            col = cols[i] if i < len(cols) else (cols[-1] + 1 if cols else 0)
+            out += [(" ", "")] * max(1, min((col // 8 + 1) * 8, w - 1) - col)
+        else:
+            out.append((c, s))
+    return out
+
+
+def show(row):
+    return "".join(c for c, _ in row)
+
+
+def compare(tm, app):
+    """Differences between tmux's pane and the app's, as text lines."""
+    diffs = []
+    if (tm["w"], tm["h"]) != (app["w"], app["h"]):
+        diffs.append(f"size: tmux {tm['w']}x{tm['h']}, app {app['w']}x{app['h']}")
+    # With a wrap pending (the last column just written) tmux has the
+    # cursor one past the edge; libghostty-vt keeps it on the last column.
+    cursor = [min(tm["cursor"][0], tm["w"] - 1), tm["cursor"][1]]
+    if cursor != app["cursor"]:
+        diffs.append(f"cursor: tmux {tm['cursor']}, app {app['cursor']}")
+    if tm["alt"] != app["alt"]:
+        diffs.append(f"alternate screen: tmux {tm['alt']}, app {app['alt']}")
+    t_rows = parse_capture(tm["capture"], tm["h"])
+    a_rows, a_cols = app_rows(app), app_cols(app)
+    text_rows = style_rows = 0
+    for y, (t, a) in enumerate(zip(t_rows, a_rows)):
+        t = expand_tabs(t, a_cols[y], tm["w"])
+        # tmux leaves trailing default cells out at times; compare to the
+        # last cell either shows.
+        def trim(row):
+            n = len(row)
+            while n and row[n - 1] == (" ", ""):
+                n -= 1
+            return row[:n]
+
+        t, a = trim(t), trim(a)
+        if show(t) != show(a):
+            text_rows += 1
+            if text_rows <= 8:
+                diffs.append(f"row {y} text:\n    tmux {show(t)!r}\n    app  {show(a)!r}")
+            continue
+        bad = [(x, tc, ts, as_) for x, ((tc, ts), (_, as_)) in enumerate(zip(t, a)) if ts != as_]
+        if bad:
+            style_rows += 1
+            if style_rows <= 8:
+                x, c, ts, as_ = bad[0]
+                diffs.append(f"row {y} style ({len(bad)} chars), first at char {x} {c!r}:\n    tmux {ts!r}\n    app  {as_!r}")
+    if text_rows > 8:
+        diffs.append(f"... {text_rows} rows with different text in all")
+    if style_rows > 8:
+        diffs.append(f"... {style_rows} rows with different styles in all")
+    return diffs
+
+
+def compare_vt(want, app):
+    """Differences between two of the app's pane dumps: what libghostty-vt
+    makes of the output given straight to it, and what the app shows."""
+    diffs = []
+    for what in ("w", "h", "cursor", "alt"):
+        if want[what] != app[what]:
+            diffs.append(f"{what}: libghostty-vt {want[what]}, app {app[what]}")
+    rows = 0
+    for y, (w, a) in enumerate(zip(want["rows"], app["rows"])):
+        if w != a:
+            rows += 1
+            if rows <= 8:
+                x = next(x for x, (c, d) in enumerate(zip(w, a)) if c != d)
+                diffs.append(f"row {y}, first at column {x}: libghostty-vt {w[x]}, app {a[x]}\n    libghostty-vt {show(w)!r}\n    app           {show(a)!r}")
+    if rows > 8:
+        diffs.append(f"... {rows} rows differ in all")
+    return diffs
+
+
+# --- replaying output without the window -----------------------------------
+
+
+def vt(exe, data, cols, rows, work):
+    """The app's pane terminal (made as control mode makes them) given the
+    bytes straight, no window or connection: its screen as the app dumps
+    it."""
+    # The pane's tty turns \n into \r\n (onlcr) before tmux, and so the
+    # app, gets it.
+    tty = os.path.join(work, "in-tty")
+    with open(tty, "wb") as f:
+        f.write(data.replace(b"\n", b"\r\n"))
+    out = os.path.join(work, "app.json")
+    if os.path.exists(out):
+        os.remove(out)
+    subprocess.run([exe, "--bench-vt", tty, f"{cols}x{rows}", out], check=True, stdin=subprocess.DEVNULL, timeout=60)
+    with open(out, encoding="utf-8") as f:
+        return json.load(f)[0]
+
+
+class Replay:
+    """The same bytes into a fresh tmux pane (on the server) and into the
+    app's pane terminal (--bench-vt, no window or connection)."""
+
+    def __init__(self, exe, cols, rows):
+        self.exe, self.cols, self.rows = exe, cols, rows
+        # (Its own directory: two runs at once mustn't share files.)
+        self.work = os.path.join(HERE, "out", "replay", str(os.getpid()))
+        os.makedirs(self.work, exist_ok=True)
+        self.name = f"svbench-ctlb{os.getpid()}"
+        self.rdir = f"/tmp/svanterm-bench/{self.name}"
+        remote(f"mkdir -p {self.rdir}")
+        scp(os.path.join(HERE, "cap.py"), f"{HOST}:{self.rdir}/")
+
+    def run(self, data):
+        """(differences, tmux's pane, the app's pane)."""
+        r, name = self.rdir, self.name
+        path = os.path.join(self.work, "in")
+        with open(path, "wb") as f:
+            f.write(data)
+        scp(path, f"{HOST}:{r}/in")
+        # (A session no client is attached to has no status line: the pane
+        # is the whole -x by -y.)
+        tm = next(iter(json.loads(remote(
+            f"rm -f {r}/done; tmux -L {name} kill-server 2>/dev/null; "
+            f"tmux -L {name} -f /dev/null new-session -d -s cc -x {self.cols} -y {self.rows} 'cat {r}/in; touch {r}/done; exec sleep 1000000'; "
+            f"while [ ! -f {r}/done ]; do sleep 0.05; done; sleep 0.2; python3 {r}/cap.py {name}; tmux -L {name} kill-server"
+        )).values()))
+        app = vt(self.exe, data, self.cols, self.rows, self.work)
+        return compare(tm, app), tm, app
+
+    def close(self):
+        remote(f"tmux -L {self.name} kill-server 2>/dev/null; rm -rf {self.rdir}", check=False)
+        shutil.rmtree(self.work, ignore_errors=True)
+
+
+def bisect(exe, spec):
+    """The first byte of a scenario's output after which tmux and
+    libghostty-vt disagree."""
+    scen, seed, cols, rows = spec.split()
+    data = subprocess.run([sys.executable, "-I", os.path.join(HERE, "gen.py"), scen, seed, cols, rows], capture_output=True, check=True).stdout
+    rp = Replay(exe, cols, rows)
+    cache = {}
+
+    def differs(n):
+        if n not in cache:
+            cache[n] = rp.run(data[:n])[0]
+            print(f"  {n:8} bytes: {'differ' if cache[n] else 'same'}", flush=True)
+        return cache[n]
+
+    try:
+        if differs(0):
+            print("with no output at all they differ already: " + "; ".join(differs(0)))
+            return
+        if not differs(len(data)):
+            print("replayed whole, tmux and the app agree: the live difference came from the way the output arrived")
+            return
+        lo, hi = 0, len(data)
+        while hi - lo > 1:
+            mid = (lo + hi) // 2
+            if differs(mid):
+                hi = mid
+            else:
+                lo = mid
+        print(f"\nfirst difference after byte {hi} of {len(data)}; the bytes before and the one that tips it:")
+        print(f"  {data[max(0, hi - 160):hi - 1]!r}")
+        print(f"  >>> {data[hi - 1:hi]!r} <<<  then {data[hi:hi + 40]!r}")
+        print("\n  " + "\n  ".join(differs(hi)))
+    finally:
+        rp.close()
+
+
+def probe(exe, text, size):
+    """Bytes (a Python string literal's escapes: \\x1b[3g) into both; what
+    each makes of them."""
+    cols, rows = size.split("x")
+    data = text.encode("latin-1", "backslashreplace").decode("unicode_escape").encode("utf-8")
+    rp = Replay(exe, cols, rows)
+    try:
+        diffs, tm, app = rp.run(data)
+        print(f"tmux cursor {tm['cursor']} alt {tm['alt']}; app cursor {app['cursor']} alt {app['alt']}")
+        t_rows, a_rows = parse_capture(tm["capture"], tm["h"]), app_rows(app)
+        for y in range(min(int(rows), 6)):
+            print(f"  row {y}: tmux {show(t_rows[y])!r}\n         app  {show(a_rows[y])!r}")
+        print("same" if not diffs else "differ:\n  " + "\n  ".join(diffs))
+    finally:
+        rp.close()
+
+
+# --- running it ----------------------------------------------------------
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--exe", default=os.path.join(ROOT, "target", "release", "svanterm3000.exe"))
+    ap.add_argument("--scenarios", default=",".join(SCENARIOS))
+    ap.add_argument("--seeds", type=int, default=1, help="runs of each scenario, each with new random output")
+    ap.add_argument("--keep", action="store_true", help="leave the window and server when done")
+    ap.add_argument("--recheck", action="store_true", help="compare the saved differences in out/ again (after changing this script)")
+    ap.add_argument("--replay", action="store_true", help="the scenarios straight into tmux and libghostty-vt, no window: do they mean the same?")
+    ap.add_argument("--probe", metavar="BYTES", help="what tmux and the app each make of these bytes (escapes as in Python: \x1b[3g)")
+    ap.add_argument("--size", default="40x6", help="the pane for --probe, COLSxROWS")
+    ap.add_argument("--bisect", metavar="'SCENARIO SEED COLS ROWS'", help="find the byte where a difference starts (a DIFF line gives these)")
+    args = ap.parse_args()
+    sys.stdout.reconfigure(encoding="utf-8", errors="backslashreplace")
+    if args.recheck:
+        import glob
+
+        for path in sorted(glob.glob(os.path.join(HERE, "out", "*-*-*.json"))):
+            with open(path, encoding="utf-8") as f:
+                d = json.load(f)
+            diffs = compare(d["tmux"], d["app"]) if d["app"] else ["the app doesn't show this pane"]
+            print(f"{'DIFF' if diffs else 'same'} {os.path.basename(path)}" + "".join("\n  " + x for x in diffs))
+        return
+    # A build without the bench feature would take neither --bench-vt nor
+    # SVMONITOR, and start a normal session on the configured host.
+    with open(args.exe, "rb") as f:
+        if b"SVMONITOR" not in f.read():
+            sys.exit("not a bench build (cargo build --release --features bench): refusing to launch")
+    if args.bisect:
+        bisect(args.exe, args.bisect)
+        return
+    if args.probe:
+        probe(args.exe, args.probe, args.size)
+        return
+    if args.replay:
+        # Each scenario whole, at the live run's pane sizes, with no window:
+        # whether tmux and libghostty-vt agree on what it means.
+        for scen in args.scenarios.split(","):
+            for seed, (cols, rows) in enumerate([(97, 53), (97, 27), (97, 25)]):
+                data = subprocess.run([sys.executable, "-I", os.path.join(HERE, "gen.py"), scen, str(seed), str(cols), str(rows)], capture_output=True, check=True).stdout
+                rp = Replay(args.exe, cols, rows)
+                try:
+                    diffs = rp.run(data)[0]
+                finally:
+                    rp.close()
+                state = "same" if not diffs else "KNOWN" if scen in KNOWN else "DIFF"
+                print(f"{state} {scen} {seed} {cols}x{rows}" + ("".join("\n  " + d for d in diffs[:4]) if state == "DIFF" else ""), flush=True)
+        return
+    out = os.path.join(HERE, "out")
+    os.makedirs(out, exist_ok=True)
+    for f in os.listdir(out):
+        if os.path.isfile(os.path.join(out, f)):
+            os.remove(os.path.join(out, f))
+    name = f"svbench-ctl{os.getpid()}"
+    rdir = f"/tmp/svanterm-bench/{name}"
+    dump = os.path.join(out, "panes.json")
+    work = os.path.join(out, "vt")
+    os.makedirs(work, exist_ok=True)
+
+    remote(f"mkdir -p {rdir}")
+    scp(os.path.join(HERE, "gen.py"), os.path.join(HERE, "cap.py"), f"{HOST}:{rdir}/")
+    # Three panes: one wide on the left, two on the right.
+    remote(
+        f"tmux -L {name} -f /dev/null new-session -d -s cc -x 200 -y 50 'exec sleep 1000000' && "
+        f"tmux -L {name} split-window -h -t cc 'exec sleep 1000000' && "
+        f"tmux -L {name} split-window -v -t cc 'exec sleep 1000000'"
+    )
+    title = f"SVTEST-ctl{os.getpid()}"
+    env = dict(os.environ, SVMONITOR="DISPLAY1", SVPANEDUMP=dump, SVNOCLIPBOARD="1")
+    app = subprocess.Popen([args.exe, "--exec", f"tmux -L {name} -C attach -t cc", "--control", "--title", title], env=env, cwd=ROOT)
+    report = []
+    failed = 0
+    try:
+        hwnd = None
+        for _ in range(100):
+            hwnd = user32.FindWindowW("svanterm", title)
+            if hwnd:
+                break
+            time.sleep(0.1)
+        if not hwnd:
+            raise RuntimeError("no window")
+        time.sleep(3)  # attach, resize, seed
+
+        def app_dump():
+            if os.path.exists(dump):
+                os.remove(dump)
+            user32.PostMessageW(hwnd, WM_APP_DUMP_PANES, 0, 0)
+            for _ in range(100):
+                if os.path.exists(dump):
+                    with open(dump, encoding="utf-8") as f:
+                        return {str(p["id"]): p for p in json.load(f)}
+                time.sleep(0.05)
+            raise RuntimeError("no dump from the app")
+
+        for scen in args.scenarios.split(","):
+            for seed in range(args.seeds):
+                panes = [l.split() for l in remote(f"tmux -L {name} list-panes -t cc -F '#{{pane_id}} #{{pane_width}} #{{pane_height}}'").split("\n") if l]
+                remote(f"rm -f {rdir}/done-*")
+                gens = {pid[1:]: f"{scen} {seed * 10 + k} {w} {h}" for k, (pid, w, h) in enumerate(panes)}
+                for k, (pid, w, h) in enumerate(panes):
+                    cmd = f"python3 {rdir}/gen.py {scen} {seed * 10 + k} {w} {h}; touch {rdir}/done-{pid[1:]}; exec sleep 1000000"
+                    remote(f"tmux -L {name} respawn-pane -k -t {pid} {json.dumps(cmd)}")
+                t0 = time.time()
+                while len([l for l in remote(f"ls {rdir} | grep '^done-' || true").split("\n") if l]) < len(panes):
+                    if time.time() - t0 > 180:
+                        raise RuntimeError(f"{scen}: scenario didn't finish")
+                    time.sleep(0.5)
+                ran = time.time() - t0
+                # The app has it all once two dumps a second apart agree.
+                prev = app_dump()
+                for _ in range(30):
+                    time.sleep(1)
+                    cur = app_dump()
+                    if cur == prev:
+                        break
+                    prev = cur
+                tm = json.loads(remote(f"python3 {rdir}/cap.py {name}"))
+                for pid, t in sorted(tm.items(), key=lambda kv: int(kv[0])):
+                    a = cur.get(pid)
+                    diffs = ["the app doesn't show this pane"] if a is None else compare(t, a)
+                    tag = f"{scen} seed {seed} pane %{pid} ({t['w']}x{t['h']})"
+                    vdiffs = None
+                    if diffs and a is not None and pid in gens:
+                        # Not as tmux has it: is it what libghostty-vt makes
+                        # of the same output given straight? Then control
+                        # mode delivered it all, in order, and the two
+                        # terminals just read it differently.
+                        g = gens[pid].split()
+                        data = subprocess.run([sys.executable, "-I", os.path.join(HERE, "gen.py"), *g], capture_output=True, check=True).stdout
+                        vdiffs = compare_vt(vt(args.exe, data, int(g[2]), int(g[3]), work), a)
+                    if not diffs:
+                        report.append(f"same {tag}")
+                    elif vdiffs == []:
+                        report.append(f"KNOWN {tag}: {KNOWN[scen]}" if scen in KNOWN else f"TMUX {tag}: the app shows what libghostty-vt makes of the output; tmux reads it differently (--bisect '{gens[pid]}'):\n  " + "\n  ".join(diffs[:3]))
+                    else:
+                        failed += 1
+                        report.append(f"DIFF {tag} (--bisect '{gens.get(pid, '?')}'):\n  " + "\n  ".join(diffs) + ("\n against libghostty-vt given the output straight:\n  " + "\n  ".join(vdiffs) if vdiffs else ""))
+                        with open(os.path.join(out, f"{scen}-{seed}-{pid}.json"), "w", encoding="utf-8") as f:
+                            json.dump({"tmux": t, "app": a}, f, ensure_ascii=False)
+                    print(report[-1], flush=True)
+                print(f"  ({scen} seed {seed}: output took {ran:.1f} s)", flush=True)
+    finally:
+        with open(os.path.join(out, "report.txt"), "w", encoding="utf-8") as f:
+            f.write("\n".join(report) + "\n")
+        if not args.keep:
+            hwnd = user32.FindWindowW("svanterm", title)
+            if hwnd:
+                user32.PostMessageW(hwnd, WM_CLOSE, 0, 0)
+            try:
+                app.wait(5)
+            except subprocess.TimeoutExpired:
+                app.kill()
+            remote(f"tmux -L {name} kill-server; rm -rf {rdir}", check=False)
+    print(f"{failed} pane(s) differ" if failed else "all panes the same")
+    sys.exit(1 if failed else 0)
+
+
+if __name__ == "__main__":
+    main()
