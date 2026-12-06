@@ -46,12 +46,13 @@ draws what tmux describes, with nothing of our own design yet.
   (`pane-border-status` top or bottom) the panes on that edge give a row
   to the title, as tmux does. Control clients get the classic layout
   string; in tmux 3.8 a normal client's `#{window_layout}` is JSON.
-- **Panes** (`mod.rs`): a libghostty terminal per pane, replies off,
+- **Panes** (`pane.rs`): a libghostty terminal per pane, replies off,
   seeded in one command line (both screens with `capture-pane -e -N`,
   then the cursor and `#{pane_private_modes}`: mouse, focus, bracketed
   paste, cursor keys) on attach, on resize and after a `%pause`
   (`pause-after=1`, continued at once).
-- **Drawing** (`render.rs` `draw_scene`): the panes at their places with
+- **Drawing** (`render.rs` `draw_scene`; what's around the panes is laid
+  out in `decor.rs`): the panes at their places with
   `window-style`/`window-active-style` backgrounds; borders with tmux 3.8's
   joins (checked against what tmux draws for a normal client, for titles
   off, top and bottom); pane titles from `#{T:pane-border-format}`; the
@@ -59,7 +60,8 @@ draws what tmux describes, with nothing of our own design yet.
   `status`/`status-position`) with the style markup laid out like tmux's
   `format_draw`. Options are subscribed (`refresh-client -B`), so a
   `source-file` or `set` shows within tmux's one-second check.
-- **Keys**: by tmux name with `send-keys -K`, so every binding runs as
+- **Keys** (`keys.rs`, prompts in `prompt.rs`, copy mode's glue in
+  `copy.rs`): by tmux name with `send-keys -K`, so every binding runs as
   if typed; checked live: `C-hjkl` (the `if-shell` vim check),
   `M-h`/`M-l`, `M-+`/`M--`, prefix `M-b` + `c`. `command-prompt` and
   `confirm-before` bindings open a local prompt in the status line
