@@ -12,7 +12,7 @@ path = "src/main.rs"
 [dependencies]
 base64 = "0.22"
 hmac = "0.12"
-png = "0.17"
+png = "0.18"
 # Since 0.66 algorithms are crate features; with default-features off
 # (ring as the crypto backend) only what src/ssh.rs offers: the
 # post-quantum key exchanges, AES-GCM and AES-CTR (ChaCha20-Poly1305 is
