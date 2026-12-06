@@ -22,9 +22,30 @@ pub fn parse(line: &[u8]) -> Line<'_> {
     if line.first() != Some(&b'%') {
         return Line::Text(line);
     }
+    // %output's data is the pane's bytes as tmux read them, cut wherever a
+    // read ended: one line can end inside a UTF-8 character and the next one
+    // start there. So only the header has to be text, never the data.
+    if let Some(args) = line.strip_prefix(b"%output ") {
+        let (p, data) = match args.iter().position(|&b| b == b' ') {
+            Some(n) => (&args[..n], &args[n + 1..]),
+            None => (args, &b""[..]), // output of nothing
+        };
+        return match std::str::from_utf8(p).ok().and_then(pane_id) {
+            Some(pane) => Line::Output { pane, data: unescape(data) },
+            None => Line::Text(line),
+        };
+    }
+    if let Some(args) = line.strip_prefix(b"%extended-output ") {
+        let p = args.split(|&b| b == b' ').next().unwrap_or(b"");
+        let data = args.windows(3).position(|w| w == b" : ").map_or(&b""[..], |n| &args[n + 3..]);
+        return match std::str::from_utf8(p).ok().and_then(pane_id) {
+            Some(pane) => Line::Output { pane, data: unescape(data) },
+            None => Line::Text(line),
+        };
+    }
     let Ok(text) = std::str::from_utf8(line) else {
-        // Notifications are ASCII up to their data; %output's data is
-        // escaped. A body line can be anything.
+        // Notifications are ASCII up to their arguments. A body line can be
+        // anything.
         return Line::Text(line);
     };
     let (name, args) = text[1..].split_once(' ').unwrap_or((&text[1..], ""));
@@ -44,25 +65,6 @@ pub fn parse(line: &[u8]) -> Line<'_> {
             Some((number, _)) => Line::End { number, error: name == "error" },
             None => Line::Text(line),
         },
-        "output" => match args.split_once(' ') {
-            Some((p, data)) => match pane_id(p) {
-                Some(pane) => Line::Output { pane, data: unescape(data.as_bytes()) },
-                None => Line::Text(line),
-            },
-            // Output of nothing.
-            None => match pane_id(args) {
-                Some(pane) => Line::Output { pane, data: Vec::new() },
-                None => Line::Text(line),
-            },
-        },
-        "extended-output" => {
-            let pane = args.split(' ').next().and_then(pane_id);
-            match (pane, args.split_once(" : ")) {
-                (Some(pane), Some((_, data))) => Line::Output { pane, data: unescape(data.as_bytes()) },
-                (Some(pane), None) => Line::Output { pane, data: Vec::new() },
-                _ => Line::Text(line),
-            }
-        }
         _ => Line::Notice { name, args },
     }
 }
@@ -206,6 +208,32 @@ mod tests {
         assert_eq!(parse(b"%extended-output %7 12 : hi\\033[0m"), Line::Output { pane: 7, data: b"hi\x1b[0m".to_vec() });
         // UTF-8 passes through.
         assert_eq!(parse("%output %0 å✓".as_bytes()), Line::Output { pane: 0, data: "å✓".as_bytes().to_vec() });
+        assert_eq!(parse(b"%output %3"), Line::Output { pane: 3, data: Vec::new() });
+        assert_eq!(parse(b"%output x y"), Line::Text(b"%output x y"));
+    }
+
+    #[test]
+    fn output_split_inside_a_character() {
+        // tmux cuts %output wherever its read of the pane ended, so a line
+        // can end inside a UTF-8 character and the next start there. Those
+        // halves were taken for reply text and dropped: a fast table lost
+        // whole stretches (newlines included) until a redraw.
+        let row = "│ 12 │ ───┼─── │ å ✓ │".as_bytes();
+        for cut in 0..=row.len() {
+            let mut got = Vec::new();
+            for (n, half) in [&row[..cut], &row[cut..]].into_iter().enumerate() {
+                let mut line = b"%output %4 ".to_vec();
+                line.extend_from_slice(half);
+                match parse(&line) {
+                    Line::Output { pane: 4, data } => got.extend(data),
+                    other => panic!("cut {cut}, half {n}: {other:?}"),
+                }
+                let mut line = b"%extended-output %4 7 : ".to_vec();
+                line.extend_from_slice(half);
+                assert!(matches!(parse(&line), Line::Output { pane: 4, .. }), "extended, cut {cut}");
+            }
+            assert_eq!(got, row, "cut {cut}");
+        }
     }
 
     #[test]
