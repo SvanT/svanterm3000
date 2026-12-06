@@ -500,7 +500,7 @@ measured on this machine; the rest is from documentation (sources at the end).
   AMD would mean a cross-adapter copy, ~+145 ms swap chain creation and no
   G-SYNC.
 
-## DXGI + 10 s keep-alive as the default (2026-12-05)
+## DXGI + 10 s keep-alive as the default (2026-12-05; removed 2026-12-06)
 
 With the Dell leaving, the plan is the panel (and later the 4K screen) at
 240 Hz with G-SYNC on, so the presenter only VRR reaches became the default:
@@ -691,11 +691,39 @@ Claude app's Chromium). B is the terminal, behind it or switched to.
   win every switch and leave the Claude app composed all the time.
   Maximized, as today, the two take turns.
 
+## Back to the composition swapchain; DXGI removed (2026-12-06)
+
+The 10 s keep-alive was there for the battery: on the 103 Hz grid a direct
+echo waited 15-37 ms for the panel to switch to VRR once presents had
+stopped. With the decoder held (src/videohold.rs, above) the panel stays at
+240 Hz on battery, and that reason is gone. Measured with the decoder held,
+G-SYNC on, battery: the panel follows a 143 fps app; echo presented -> scan
+mean 1.17 ms (p50 0.77) through DXGI vs 2.17 ms through the composition
+swapchain, so DXGI's lead under G-SYNC is ~1 ms, as on mains. Without its
+keep-alive DXGI falls off the direct path after ~80 ms idle and is never
+better than the composition swapchain; with it, it needs keep-alive presents,
+promotion bursts, promotion on coming back to the front and a GPU wake per
+key. So the composition swapchain is the only presenter again, and the DXGI
+presenter was removed with all of those aids (bench knobs SVPRESENTER,
+SVKEEPALIVE, SVKEEPEVERY, SVKEEPFOR, SVKEEPBEHIND, SVPROMOTE*, SVRETURN,
+SVKICK, SVBENCHKICK, SVD3D11NOTHREADS; tools kacost.ps1 and frontback.ps1),
+and with them the WARP renderer, which could only present through DXGI
+(the composition swapchain on WARP: E_NOTIMPL). They're in git history
+before that commit. Where the composition swapchain can't show a window
+directly, and after three GPU losses in a row, GDI draws.
+Checked after the removal: `--bench-features` 0 comparisons differ; SVLOSE
+(lost every 3 s): made again twice, GDI on the third, the window kept
+changing throughout; `ab.ps1 -Post`, 3 rounds x 40 keys, the commit before
+with SVPRESENTER=comp vs after: mean 14.2 / 14.0 / 13.5 vs 14.7 / 14.9 /
+12.8 ms key -> captured echo (the probe captures every ~5 ms), 1-2% of a
+core either way.
+
 ## What svanterm already does for latency
 
-D3D11 + DXGI flip swap chain on an overlay plane with VRR (keep-alive 10 s
-after input; before 2026-12-05 the composition swapchain, no keep-alive),
-echo drawn as soon as it arrives (the frame cap at the mode's refresh rate only
+D3D11 + the composition swapchain on an overlay plane (independent flip;
+no VRR: G-SYNC only reaches DXGI swap chains here; from 2026-12-05 to
+2026-12-06 a DXGI swap chain with keep-alive, see above), the panel held at
+240 Hz on battery by a video decoder, echo drawn as soon as it arrives (the frame cap at the mode's refresh rate only
 applies to floods), partial redraw, GPU init off the UI thread. Earlier measurements on the
 panel at 240 Hz: keypress->screen mean ~8.7 ms, frame->screen ~2.3-2.6 ms;
 4K GPU frames 0.4 ms typing, ~1.9 ms dense, so 240 Hz at 4K has headroom.
@@ -712,8 +740,8 @@ Don't use `gpuprobe vblank` (synthetic under VRR) or `vrrprobe.ps1`
 1. **G-SYNC is on as the daily setting** (decided 2026-12-04, also for the
    video player): watch for OLED flicker in apps that get VRR (VS Code,
    Brave, games).
-2. **A VRR presenter for svanterm:** the existing DXGI presenter
-   (SVPRESENTER=dxgi); the window must be in front (it is while typing). Measured
+2. **A VRR presenter for svanterm:** the DXGI presenter (SVPRESENTER=dxgi;
+   removed 2026-12-06, see above); the window must be in front (it is while typing). Measured
    above: it gets VRR for keys seconds apart (~2.5 ms sooner than today) but
    not while typing, because keep-alive presents put the panel into frame
    doubling. Tried (2026-12-04, table above): keep-alive only until direct

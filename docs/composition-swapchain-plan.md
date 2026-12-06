@@ -304,6 +304,14 @@ for it (a DXGI window is composed again when idle), the same cost both GPU
 paths pay while typing. Process CPU typing 10 s: GDI 47-109 ms, DXGI
 281-578, composition 47-141.
 
+### The only presenter (2026-12-06)
+
+A DXGI swap chain was the default on 2026-12-05 for G-SYNC's variable
+refresh, then removed on 2026-12-06 with its keep-alive and promotion aids
+and the WARP renderer (docs/240hz-vrr-notes.md, "Back to the composition
+swapchain"). `Backend::gdi_can_return` went with it: after a composition
+swapchain GDI can always draw the window again.
+
 ## Not in this plan
 
 - Present target times (the API can show a frame at a chosen time; could

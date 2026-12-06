@@ -2,27 +2,30 @@
 # needed, but the window is brought to the front: G-SYNC follows the
 # foreground window) while gpuprobe records the monitor's
 # scanline, then joins keypresses, the app's present log (SVPRESENTLOG) and
-# the scanline trace (vrrtype.py). DXGI's frame statistics and PresentMon
-# sit on the nominal refresh grid under VRR, so the scanline is the clock:
-# an echo is on screen when the first scan after its present starts.
-# Two patterns per window: "typing" (a key every 120-250 ms, so keep-alive
-# presents run between keys) and "isolated" (a key every 4-5 s, or
-# -IsolatedGap min, max seconds, after keep-alive has stopped). Bench build; G-SYNC state is whatever is set.
+# the scanline trace (vrrtype.py). Present statistics and PresentMon sit on
+# the nominal refresh grid under VRR, so the scanline is the clock: an echo
+# is on screen when the first scan after its present starts.
+# Two patterns per window: "typing" (a key every 120-250 ms) and "isolated"
+# (a key every 4-5 s, or -IsolatedGap min, max seconds). Bench build;
+# G-SYNC state is whatever is set. (Written to compare the composition
+# swapchain with a DXGI swap chain under G-SYNC; DXGI was removed
+# 2026-12-06, see docs/240hz-vrr-notes.md.)
 # -Covers 3, 10, 30: then, per value, another window (gpuprobe occlude: full
 # size, repainting) is brought to the front for that many seconds, this one
 # is switched back to, and 4 keys follow ("switch-first", then "switch").
 # -Minimize: minimize the window instead (then restore it).
 # -Scenario flood: a tmux pane floods below the echo pane; the echo is then
 # the first present after the app's echo mark.
-#   .\vrrtype.ps1 -Exe ..\..\target\release\svanterm3000.exe -Present comp, dxgi
+#   .\vrrtype.ps1 -Exe ..\..\target\release\svanterm3000.exe -Present comp, comp+bufs2
 #   .\vrrtype.ps1 -Exe ... -Typing 0 -Isolated 0 -Covers 3, 10, 30
 param(
     [string]$Exe,
-    [string[]]$Present = @('comp', 'dxgi'),
+    # Variants: "comp", "comp+bufs2" (2 buffers instead of 3, SVCOMPBUFS).
+    [string[]]$Present = @('comp'),
     [int]$Rounds = 2,
     [int]$Typing = 60,
     [int]$Isolated = 12,
-    # Seconds between isolated keys, min and max (e.g. 20, 40: past the 10 s keep-alive).
+    # Seconds between isolated keys, min and max.
     [int[]]$IsolatedGap = @(4, 5),
     [int[]]$Covers = @(),
     [ValidateSet('idle', 'flood', 'silent')][string]$Scenario = 'idle',
@@ -31,7 +34,7 @@ param(
     [string]$Monitor = 'DISPLAY1',
     # Also log present modes (PresentMon 2.x; no admin needed with a session name).
     [string]$PresentMon,
-    # Diagnostics for refused promotions: PresentMon logs every process, and
+    # Diagnostics for composed frames: PresentMon logs every process, and
     # after each switch back the visible windows above this one that overlap
     # it are written to <base>.above.
     [switch]$Diag
@@ -97,32 +100,10 @@ function Measure-Run([string]$presenter, [int]$round) {
     $title = "SVTEST-vrr-$([guid]::NewGuid().ToString('N').Substring(0, 8))"
     $base = Join-Path $out "$presenter-$round"
     Remove-Item "$base.*" -ErrorAction SilentlyContinue
-    # "dxgi+nokeep": without keep-alive presents (SVKEEPALIVE=0, bench builds).
-    $which, $opt = $presenter -split '\+'
-    if ($opt -eq 'nokeep') { $env:SVKEEPALIVE = '0' }
-    # "dxgi+promote": keep-alive presents only until the window is direct.
-    if ($opt -eq 'promote') { $env:SVKEEPALIVE = 'promote' }
-    # "dxgi+always": keep-alive presents never stop once started (bench
-    # SVKEEPALIVE=always), also while another window is in front.
-    if ($opt -eq 'always') { $env:SVKEEPALIVE = 'always' }
-    # "dxgi+noreturn": no promotion when the window comes back to the front
-    # (bench SVRETURN=0), as before 2026-12-05.
-    if ($opt -eq 'noreturn') { $env:SVRETURN = '0' }
-    # "dxgi+promgap<ms>": promotion presents at most every <ms> (SVPROMOTEGAP).
-    if ($opt -match '^promgap([\d.]+)$') { $env:SVPROMOTEGAP = $Matches[1] }
-    # "dxgi+keepbehind": keep-alive goes on while another window has the focus (SVKEEPBEHIND=1).
-    if ($opt -eq 'keepbehind') { $env:SVKEEPBEHIND = '1' }
-    # "dxgi+nosure": promotion on coming back stops as soon as direct() says so (SVPROMOTESURE=0).
-    if ($opt -eq 'nosure') { $env:SVPROMOTESURE = '0' }
-    # "dxgi+promn<n>": promotion gives up after <n> presents (SVPROMOTEN), not 150.
-    if ($opt -match '^promn(\d+)$') { $env:SVPROMOTEN = $Matches[1] }
-    # "dxgi+keep8": a keep-alive every 8 ms (SVKEEPEVERY), above the panel's VRR minimum.
-    if ($opt -match '^keep(\d+)$') { $env:SVKEEPEVERY = $Matches[1] }
-    # "dxgi+for10000": keep-alive presents for 10 s after activity (SVKEEPFOR),
-    # longer than the isolated keys' gaps.
-    if ($opt -match '^for(\d+)$') { $env:SVKEEPFOR = $Matches[1] }
-    $env:SVRENDERER = 'd3d11'; $env:SVPRESENTER = $which; $env:SVPRESENTLOG = "$base.present"; $env:SVNOCLIPBOARD = '1'
-    try { $p = Start-TestWindow $Exe $Scenarios[$Scenario] $title } finally { Remove-Item env:SVRENDERER, env:SVPRESENTER, env:SVPRESENTLOG, env:SVNOCLIPBOARD, env:SVKEEPALIVE, env:SVKEEPEVERY, env:SVKEEPFOR, env:SVRETURN, env:SVPROMOTEGAP, env:SVKEEPBEHIND, env:SVPROMOTESURE, env:SVPROMOTEN -ErrorAction SilentlyContinue }
+    $opt = ($presenter -split '\+')[1]
+    if ($opt -eq 'bufs2') { $env:SVCOMPBUFS = '2' }
+    $env:SVRENDERER = 'd3d11'; $env:SVPRESENTLOG = "$base.present"; $env:SVNOCLIPBOARD = '1'
+    try { $p = Start-TestWindow $Exe $Scenarios[$Scenario] $title } finally { Remove-Item env:SVRENDERER, env:SVPRESENTLOG, env:SVNOCLIPBOARD, env:SVCOMPBUFS -ErrorAction SilentlyContinue }
     try {
         Start-Sleep 8
         $p.Refresh(); $h = $p.MainWindowHandle
@@ -198,7 +179,7 @@ function Measure-Run([string]$presenter, [int]$round) {
         Stop-TestWindow $p
         Stop-RemoteTmux
     }
-    python -I (Join-Path $PSScriptRoot 'vrrtype.py') $base $which $Scenario
+    python -I (Join-Path $PSScriptRoot 'vrrtype.py') $base $presenter $Scenario
 }
 
 for ($r = 1; $r -le $Rounds; $r++) {

@@ -42,19 +42,17 @@ pub struct Renderer {
     band: Vec<u32>,
     // Where finished lines go: the window (GDI) or a swap chain.
     target: Target,
-    // The GPU renderer (D3D12 unless SVRENDERER says otherwise, src/gpu):
+    // The GPU renderer (D3D11 unless SVRENDERER says otherwise, src/gpu):
     // it draws the cells instead.
     gpu: Option<crate::gpu::Grid>,
     // The GPU renderer while it's made on another thread (GDI draws, unless
-    // a swap chain has drawn the window: then GDI can't any more).
+    // the GPU renderer has drawn the window: then it shows that last frame).
     pending: Option<crate::gpu::Pending>,
-    // The window, the GPU renderer asked for, whether a swap chain has
-    // drawn the window, and devices lost in a row (see recover).
+    // The window, the GPU renderer asked for, whether it has drawn the
+    // window, and devices lost in a row (see recover).
     hwnd: isize,
     backend: Option<String>,
     swapped: bool,
-    // GDI can draw the window again if the GPU renderer goes (see recover).
-    gdi_back: bool,
     losses: u32,
     gpu_since: Option<std::time::Instant>,
     // Bench: SVLOSE=<ms>, when to make the device go away.
@@ -174,7 +172,6 @@ impl Renderer {
                 hwnd: hwnd.0 as isize,
                 backend: crate::gpu::backend_name(),
                 swapped: false,
-                gdi_back: false,
                 losses: 0,
                 gpu_since: None,
                 #[cfg(feature = "bench")]
@@ -251,7 +248,6 @@ impl Renderer {
                 if self.w > 0 && self.h > 0 {
                     g.resize(self.w, self.h);
                 }
-                self.gdi_back = g.gdi_can_return();
                 self.gpu = Some(g);
                 self.swapped = true;
                 self.gpu_since = Some(std::time::Instant::now());
@@ -263,12 +259,11 @@ impl Renderer {
                     let wrong = self.gpu.as_mut().is_some_and(|g| g.wrong_gpu(hwnd));
                     let name = self.gpu.as_ref().map_or("", |g| g.name.as_str());
                     crate::presentlog::line(format_args!("G {} {name}", if wrong { "wrong-gpu" } else { "same-gpu" }));
-                    let warp = self.losses >= 3;
-                    self.lose_at = std::env::var("SVLOSE").ok().and_then(|v| v.parse().ok()).filter(|_| !warp).map(|ms| std::time::Instant::now() + std::time::Duration::from_millis(ms));
+                    self.lose_at = std::env::var("SVLOSE").ok().and_then(|v| v.parse().ok()).map(|ms| std::time::Instant::now() + std::time::Duration::from_millis(ms));
                 }
                 true
             }
-            // Before any swap chain GDI keeps drawing; after one, try again.
+            // Before the GPU renderer drew GDI keeps drawing; after, try again.
             Err(e) if self.swapped => {
                 eprintln!("GPU renderer unavailable: {e}");
                 #[cfg(feature = "bench")]
@@ -298,9 +293,9 @@ impl Renderer {
 
     /// The GPU device is gone: make the renderer again for this window, on
     /// another thread (~0.2 s; the window shows its last frame meanwhile).
-    /// After two devices lost or not made within 30 s of each other: GDI if
-    /// it can draw the window again (after a composition swapchain), else
-    /// D3D11 on the CPU (WARP).
+    /// After two devices lost or not made within 30 s of each other: GDI
+    /// (it can draw the window again once the composition swapchain's
+    /// visual is off it).
     fn recover(&mut self) {
         self.gpu = None;
         // Losses count when they come close together: a device that ran a
@@ -310,20 +305,14 @@ impl Renderer {
         }
         self.losses += 1;
         crate::presentlog::mark("gpu-lost");
-        // Lost again and again: GDI, where it can draw the window again
-        // (faster than D3D11 on the CPU, which is the last resort where it
-        // can't: measured 61-67 ms a full frame).
-        if self.losses >= 3 && self.gdi_back {
+        // Lost again and again: GDI.
+        if self.losses >= 3 {
             self.swapped = false;
             self.on_screen.clear();
             crate::presentlog::mark("gdi-back");
             return;
         }
-        let name = if self.losses >= 3 { "warp".to_string() } else { self.backend.clone().unwrap_or_else(|| "d3d11".into()) };
-        if self.losses > 3 {
-            eprintln!("GPU renderer: WARP failed too; the window can't be drawn");
-            return;
-        }
+        let name = self.backend.clone().unwrap_or_else(|| "d3d11".into());
         self.pending = Some(crate::gpu::Grid::start(HWND(self.hwnd as *mut _), name));
     }
 
@@ -348,40 +337,6 @@ impl Renderer {
     /// (GPU renderer; GDI always can).
     pub fn ready(&mut self) -> bool {
         self.gpu.as_mut().is_none_or(|g| g.ready())
-    }
-
-    /// GPU renderer: wake the GPU (on a keypress, before its echo arrives).
-    pub fn kick(&mut self) {
-        if let Some(g) = self.gpu.as_mut() {
-            g.kick();
-        }
-    }
-
-    /// GPU renderer: whether the last frame went straight to the screen
-    /// (see gpu::Backend::direct); None on the CPU renderer or when unknown.
-    pub fn direct(&mut self, frame: std::time::Duration) -> Option<bool> {
-        self.gpu.as_mut()?.direct(frame.as_secs_f64() * 1000.0)
-    }
-
-    /// GPU renderer: whether keep-alive presents and promotion bursts help
-    /// (see gpu::Backend::latency_aids); false on the CPU renderer.
-    pub fn latency_aids(&self) -> bool {
-        self.gpu.as_ref().is_some_and(|g| g.latency_aids())
-    }
-
-    /// GPU renderer: present the current frame again. Windows shows a swap
-    /// chain straight on the screen (a hardware overlay, a frame sooner than
-    /// composing it) only while it presents at least every ~80 ms; after 5 s
-    /// or more without presents it wants ~100 in a row first (measured with
-    /// gpuprobe promote). See KEEP_TIMER and PROMOTE_PRESENTS in main.rs.
-    pub fn keep_alive(&mut self) -> bool {
-        match self.gpu.as_mut() {
-            Some(g) => {
-                g.keep_alive(self.last_frame);
-                true
-            }
-            None => false,
-        }
     }
 
     /// Bench: keep a copy of each frame the GPU presents.
@@ -894,7 +849,7 @@ impl Renderer {
         if self.gpu.as_mut().is_some_and(|g| g.lost()) {
             self.recover();
         }
-        // A new GPU renderer is being made for a window GDI can't draw.
+        // A new GPU renderer is being made: the window keeps its last frame.
         !(self.gpu.is_none() && self.swapped)
     }
 

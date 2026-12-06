@@ -67,10 +67,6 @@ pub trait Backend {
     /// Draw the frame and present it. `changed`: the pixel lines
     /// [top, bottom) that changed since the last frame, or None for all.
     fn draw(&mut self, f: &Frame, changed: Option<&[(u32, u32)]>);
-    /// Wake the GPU with a tiny job, presenting nothing: an idle GPU takes
-    /// ~0.15 ms longer to finish a frame, and a keypress's echo arrives a few
-    /// ms after it (measured with gpuprobe lat ...-kickN).
-    fn kick(&mut self) {}
     /// The device is gone (a driver update or reset, the GPU removed): the
     /// renderer must be made again (see Renderer::draw).
     fn lost(&mut self) -> bool {
@@ -79,7 +75,8 @@ pub trait Backend {
     /// Offer this backend's device to windows made later (see
     /// d3d11::Device). Called on the windows' thread.
     fn share(&self) {}
-    /// The GPU the device runs on (None: unknown, or WARP).
+    /// The GPU the device runs on (None: unknown, or Microsoft's software
+    /// adapter).
     fn adapter(&mut self) -> Option<i64> {
         None
     }
@@ -90,30 +87,6 @@ pub trait Backend {
     /// A backend that says so keeps that buffer for the next present.
     fn ready(&mut self) -> bool {
         true
-    }
-    /// Present the frame again, unchanged (see Grid::keep_alive). A backend
-    /// whose Present can block may skip it rather than wait.
-    fn keep_alive(&mut self, f: &Frame) {
-        self.draw(f, Some(&[]));
-    }
-    /// Whether the last present went straight to the screen (a hardware
-    /// overlay) rather than through the compositor: Some(true) when DXGI
-    /// says it was scanned out within a frame of presenting, Some(false)
-    /// when it came later or not at all, None when it can't tell (yet).
-    fn direct(&mut self, _frame_ms: f64) -> Option<bool> {
-        None
-    }
-    /// Whether the window needs keep-alive presents and promotion bursts to
-    /// stay on the direct path (a DXGI swap chain does; the composition
-    /// swapchain doesn't: measured, plan step 2).
-    fn latency_aids(&self) -> bool {
-        true
-    }
-    /// Whether GDI can draw the window again once this renderer is gone (a
-    /// composition swapchain's visual can be taken off the window; after a
-    /// DXGI swap chain GDI never shows again: measured, gpuprobe handoff).
-    fn gdi_can_return(&self) -> bool {
-        false
     }
     // The rest is for the bench (--bench-render): checking and timing frames.
     /// Bench: keep a copy of each presented frame (see presented).
@@ -133,17 +106,15 @@ pub trait Backend {
 }
 
 /// The GPU renderer to use: SVRENDERER=d3d11 (the default: it presents
-/// through the composition swapchain, see present11.rs), warp (D3D11 on
-/// the CPU, as after lost devices) or gdi (none; also any value it doesn't
-/// know). None: GDI draws. Remote desktop sessions default
-/// to GDI: there's no local screen for a swap chain to reach directly, and
+/// through the composition swapchain, see present11.rs) or gdi (none; also
+/// any value it doesn't know). None: GDI draws. Remote desktop sessions
+/// default to GDI: there's no local screen to show frames on directly, and
 /// the GPU path is untested there.
 pub fn backend_name() -> Option<String> {
     let m = std::env::var("SVRENDERER").ok();
     let remote = || unsafe { windows::Win32::UI::WindowsAndMessaging::GetSystemMetrics(windows::Win32::UI::WindowsAndMessaging::SM_REMOTESESSION) != 0 };
     let m = m.unwrap_or_else(|| if remote() { "gdi" } else { "d3d11" }.into());
-    let known = matches!(m.as_str(), "d3d11" | "warp");
-    known.then_some(m)
+    (m == "d3d11").then_some(m)
 }
 
 pub struct Grid {
@@ -244,14 +215,12 @@ impl Grid {
     /// meanwhile). READY is posted to the window when it can take it.
     pub fn start(hwnd: windows::Win32::Foundation::HWND, name: String) -> Pending {
         crate::presentlog::mark("gpu-start");
-        if name != "warp" {
-            if let Some(d) = d3d11::Device::shared_for(hwnd) {
-                crate::presentlog::mark("device-shared");
-                unsafe {
-                    let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(hwnd, READY, windows::Win32::Foundation::WPARAM(0), windows::Win32::Foundation::LPARAM(0));
-                }
-                return Pending::Here(hwnd, std::cell::Cell::new(Some(d)), name);
+        if let Some(d) = d3d11::Device::shared_for(hwnd) {
+            crate::presentlog::mark("device-shared");
+            unsafe {
+                let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(hwnd, READY, windows::Win32::Foundation::WPARAM(0), windows::Win32::Foundation::LPARAM(0));
             }
+            return Pending::Here(hwnd, std::cell::Cell::new(Some(d)), name);
         }
         let (tx, rx) = std::sync::mpsc::channel();
         let h = hwnd.0 as isize;
@@ -278,11 +247,9 @@ impl Grid {
         Pending::Thread(rx)
     }
 
-    /// With a new device. "warp": D3D11 on the CPU, when no GPU device can
-    /// be made after one was lost and GDI can't draw the window any more (it
-    /// had a DXGI swap chain).
+    /// With a new device.
     pub fn new(hwnd: windows::Win32::Foundation::HWND, name: &str) -> windows::core::Result<Grid> {
-        let device = d3d11::Device::new(hwnd, name == "warp")?;
+        let device = d3d11::Device::new(hwnd)?;
         Self::on(hwnd, std::rc::Rc::new(device), name)
     }
 
@@ -510,10 +477,6 @@ impl Grid {
         self.backend.draw(&f, (!full).then_some(&spans[..]));
     }
 
-    pub fn kick(&mut self) {
-        self.backend.kick();
-    }
-
     pub fn lost(&mut self) -> bool {
         self.backend.lost()
     }
@@ -533,32 +496,6 @@ impl Grid {
 
     pub fn ready(&mut self) -> bool {
         self.backend.ready()
-    }
-
-    pub fn direct(&mut self, frame_ms: f64) -> Option<bool> {
-        self.backend.direct(frame_ms)
-    }
-
-    pub fn latency_aids(&self) -> bool {
-        self.backend.latency_aids()
-    }
-
-    pub fn gdi_can_return(&self) -> bool {
-        self.backend.gdi_can_return()
-    }
-
-    /// Present the frame again unchanged (see Renderer::keep_alive).
-    pub fn keep_alive(&mut self, f: Frame) {
-        if self.dirty.is_empty() {
-            let mut f = f;
-            (f.cols, f.rows, f.reach_left, f.reach_right) = (self.cols, self.rows, self.reach.0, self.reach.1);
-            crate::presentlog::keep_alive(true);
-            self.backend.keep_alive(&f);
-            crate::presentlog::keep_alive(false);
-        } else {
-            // A draw is owed: no keep-alive (the next draw presents).
-            crate::presentlog::mark("keep-dirty");
-        }
     }
 
     #[cfg(feature = "bench")]
@@ -581,40 +518,6 @@ impl Grid {
         (f.cols, f.rows, f.reach_left, f.reach_right) = (self.cols, self.rows, self.reach.0, self.reach.1);
         self.backend.read(&f)
     }
-}
-
-/// QPC ticks now, and as milliseconds.
-pub(super) fn qpc() -> i64 {
-    let mut t = 0;
-    unsafe {
-        let _ = windows::Win32::System::Performance::QueryPerformanceCounter(&mut t);
-    }
-    t
-}
-
-pub(super) fn qpc_ms(ticks: i64) -> f64 {
-    let mut f = 0;
-    unsafe {
-        let _ = windows::Win32::System::Performance::QueryPerformanceFrequency(&mut f);
-    }
-    ticks as f64 * 1000.0 / f.max(1) as f64
-}
-
-/// Backend::direct for a DXGI swap chain whose last present had `count`
-/// and happened at QPC `at`.
-pub(super) fn dxgi_direct(sc: &windows::Win32::Graphics::Dxgi::IDXGISwapChain, (count, at): (u32, i64), frame_ms: f64) -> Option<bool> {
-    // A present from a while ago says nothing about now: Windows takes a
-    // quiet window off the direct path after a few seconds.
-    if count == 0 || qpc_ms(qpc() - at) > 1000.0 {
-        return None;
-    }
-    let mut s = windows::Win32::Graphics::Dxgi::DXGI_FRAME_STATISTICS::default();
-    if unsafe { sc.GetFrameStatistics(&mut s) }.is_ok() && s.PresentCount == count {
-        // Direct: shown at the next vblank. Composed: a frame later.
-        return Some(qpc_ms(s.SyncQPCTime - at) < frame_ms + 1.0);
-    }
-    // DXGI doesn't keep a composed swap chain's statistics up.
-    (qpc_ms(qpc() - at) > 3.0 * frame_ms).then_some(false)
 }
 
 /// An adapter's LUID as one number.

@@ -1,7 +1,5 @@
-// The grid pass on D3D11, shown by a presenter (present11.rs): a DXGI swap
-// chain, or with SVPRESENTER=comp the composition swapchain API where the
-// system can show it directly. DXGI is the default since 2026-12-05: under
-// G-SYNC only it gets VRR (docs/240hz-vrr-notes.md).
+// The grid pass on D3D11, shown through the composition swapchain API
+// (present11.rs) where the system can show it directly; elsewhere GDI draws.
 //
 // One device for all windows on a GPU (Device, below): each window has its
 // own presenter, cells, atlas and blend tables on it. All windows run on one
@@ -11,7 +9,7 @@
 // presenter says how many frames ago the one to draw was drawn; a frame
 // draws the rows that changed since then (scissored) and tells the
 // presenter which rows changed in it.
-use super::present11::{Comp, Dxgi, Presenter};
+use super::present11::{Comp, Presenter};
 use super::{ATLAS, Backend, Frame, MAX_LAYERS, MAX_LUTS};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct3D::Fxc::*;
@@ -47,12 +45,8 @@ pub struct D3d11 {
     history: std::collections::VecDeque<Option<Vec<(u32, u32)>>>,
     capture: bool,
     captured: Option<Vec<u32>>,
-    // Present without waiting for a free buffer (keep-alive presents).
-    no_wait: bool,
     // The device is gone (see Backend::lost).
     lost: bool,
-    // A 1x1 target to clear in kick().
-    kick: Option<ID3D11RenderTargetView>,
     w: u32,
     h: u32,
 }
@@ -64,9 +58,7 @@ pub struct Device {
     vs: ID3D11VertexShader,
     ps: ID3D11PixelShader,
     raster: ID3D11RasterizerState,
-    // Its windows present through the composition swapchain (else DXGI).
-    comp: bool,
-    // The GPU (None: WARP, never shared).
+    // The GPU (None: Microsoft's software adapter, never shared).
     luid: Option<i64>,
     // Bench: lost on purpose (SVLOSE), for every window on it.
     gone: std::cell::Cell<bool>,
@@ -78,28 +70,20 @@ thread_local! {
 }
 
 impl Device {
-    /// On the GPU driving the window's monitor, or on the CPU (WARP). Takes
-    /// ~0.2 s: made on another thread (Grid::start).
-    pub fn new(hwnd: HWND, warp: bool) -> Result<Device> {
+    /// On the GPU driving the window's monitor. Takes ~0.2 s: made on
+    /// another thread (Grid::start). (D3D11 on the CPU, WARP, can't present
+    /// through the composition swapchain: E_NOTIMPL, measured 2026-12-06.)
+    pub fn new(hwnd: HWND) -> Result<Device> {
         unsafe {
-            let adapter = if warp { None } else { adapter_for(hwnd) };
-            let driver = match (warp, adapter.is_some()) {
-                (true, _) => D3D_DRIVER_TYPE_WARP,
-                (false, true) => D3D_DRIVER_TYPE_UNKNOWN,
-                (false, false) => D3D_DRIVER_TYPE_HARDWARE,
-            };
+            let adapter = adapter_for(hwnd);
+            let driver = if adapter.is_some() { D3D_DRIVER_TYPE_UNKNOWN } else { D3D_DRIVER_TYPE_HARDWARE };
             let (mut dev, mut ctx) = (None, None);
             // The composition swapchain API asks for a device without the
             // driver's internal threading (measured: frames reach the screen
-            // ~1 ms sooner, less CPU). Bench: SVD3D11NOTHREADS=1 for DXGI too.
-            let comp = !warp && std::env::var_os("SVPRESENTER").is_some_and(|v| v == "comp");
-            let mut flags = D3D11_CREATE_DEVICE_SINGLETHREADED;
-            if comp || (cfg!(feature = "bench") && std::env::var_os("SVD3D11NOTHREADS").is_some_and(|v| v == "1")) {
-                flags |= D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS;
-            }
+            // ~1 ms sooner, less CPU).
+            let flags = D3D11_CREATE_DEVICE_SINGLETHREADED | D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS;
             D3D11CreateDevice(adapter.as_ref(), driver, HMODULE::default(), flags, None, D3D11_SDK_VERSION, Some(&mut dev), None, Some(&mut ctx))?;
             let (dev, ctx): (ID3D11Device, ID3D11DeviceContext) = (dev.unwrap(), ctx.unwrap());
-            dev.cast::<IDXGIDevice1>()?.SetMaximumFrameLatency(1)?;
             let rd = D3D11_RASTERIZER_DESC { FillMode: D3D11_FILL_SOLID, CullMode: D3D11_CULL_NONE, DepthClipEnable: true.into(), ScissorEnable: true.into(), ..Default::default() };
             let mut raster = None;
             dev.CreateRasterizerState(&rd, Some(&mut raster))?;
@@ -107,8 +91,8 @@ impl Device {
             let (mut vs, mut ps) = (None, None);
             dev.CreateVertexShader(&vsb, None, Some(&mut vs))?;
             dev.CreatePixelShader(&psb, None, Some(&mut ps))?;
-            let luid = if warp { None } else { dev.cast::<IDXGIDevice>()?.GetAdapter()?.GetDesc().ok().filter(|a| a.VendorId != 0x1414).map(|a| super::luid(a.AdapterLuid)) };
-            Ok(Device { dev, ctx, vs: vs.unwrap(), ps: ps.unwrap(), raster: raster.unwrap(), comp, luid, gone: std::cell::Cell::new(false) })
+            let luid = dev.cast::<IDXGIDevice>()?.GetAdapter()?.GetDesc().ok().filter(|a| a.VendorId != 0x1414).map(|a| super::luid(a.AdapterLuid));
+            Ok(Device { dev, ctx, vs: vs.unwrap(), ps: ps.unwrap(), raster: raster.unwrap(), luid, gone: std::cell::Cell::new(false) })
         }
     }
 
@@ -241,13 +225,9 @@ impl D3d11 {
     pub fn on(device: Rc<Device>, hwnd: HWND) -> Result<D3d11> {
         unsafe {
             let (dev, ctx) = (device.dev.clone(), device.ctx.clone());
-            let out: Box<dyn Presenter> = match device.comp.then(|| Comp::new(&dev, hwnd)).flatten() {
-                Some(c) => {
-                    crate::presentlog::mark("presenter-comp");
-                    Box::new(c)
-                }
-                None => Box::new(Dxgi::new(&dev, hwnd)?),
-            };
+            // Without it (no direct path here): GDI draws the window.
+            let out: Box<dyn Presenter> = Box::new(Comp::new(&dev, hwnd).ok_or_else(|| Error::new(E_NOTIMPL, "the composition swapchain can't show this window directly"))?);
+            crate::presentlog::mark("presenter-comp");
             let cbd = D3D11_BUFFER_DESC { ByteWidth: std::mem::size_of::<Frame>() as u32, Usage: D3D11_USAGE_DEFAULT, BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32, ..Default::default() };
             let mut cb = None;
             dev.CreateBuffer(&cbd, None, Some(&mut cb))?;
@@ -271,8 +251,6 @@ impl D3d11 {
                 history: std::collections::VecDeque::new(),
                 capture: false,
                 captured: None,
-                kick: None,
-                no_wait: false,
                 lost: false,
                 w: 0,
                 h: 0,
@@ -410,12 +388,7 @@ impl Backend for D3d11 {
         if self.capture {
             self.captured = self.copy_back(f);
         }
-        let mut rects: Vec<RECT> = changed.unwrap_or(&all).iter().map(|&(t, b)| RECT { left: 0, top: t as i32, right: f.width as i32, bottom: b.min(f.height) as i32 }).collect();
-        if rects.is_empty() {
-            // Nothing changed (a keep-alive present): no rects would mean all.
-            rects.push(RECT { left: 0, top: 0, right: 1, bottom: 1 });
-        }
-        if !self.out.present(&mut rects, self.no_wait) {
+        if !self.out.present() {
             self.lost = true;
         }
         self.history.push_back(changed.map(|c| c.to_vec()));
@@ -447,7 +420,7 @@ impl Backend for D3d11 {
 
     fn adapter(&mut self) -> Option<i64> {
         let a = unsafe { self.dev.cast::<IDXGIDevice>().ok()?.GetAdapter().ok()?.GetDesc().ok()? };
-        // WARP isn't tied to a monitor's GPU.
+        // Microsoft's software adapter isn't tied to a monitor's GPU.
         (a.VendorId != 0x1414).then(|| super::luid(a.AdapterLuid))
     }
 
@@ -456,47 +429,6 @@ impl Backend for D3d11 {
         // for every window on it (as when a GPU really goes).
         self.lost = true;
         self.device.gone.set(true);
-    }
-
-    fn keep_alive(&mut self, f: &Frame) {
-        if !self.ready() {
-            crate::presentlog::mark("keep-notready");
-            return; // no buffer free: a keep-alive isn't worth waiting for
-        }
-        self.no_wait = true;
-        self.draw(f, Some(&[]));
-        self.no_wait = false;
-    }
-
-    fn direct(&mut self, frame_ms: f64) -> Option<bool> {
-        self.out.direct(frame_ms)
-    }
-
-    fn latency_aids(&self) -> bool {
-        self.out.latency_aids()
-    }
-
-    fn gdi_can_return(&self) -> bool {
-        self.out.gdi_can_return()
-    }
-
-    fn kick(&mut self) {
-        unsafe {
-            if self.kick.is_none() {
-                let desc = D3D11_TEXTURE2D_DESC { Width: 1, Height: 1, MipLevels: 1, ArraySize: 1, Format: DXGI_FORMAT_B8G8R8A8_UNORM, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Usage: D3D11_USAGE_DEFAULT, BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32, ..Default::default() };
-                let mut tex = None;
-                if self.dev.CreateTexture2D(&desc, None, Some(&mut tex)).is_err() {
-                    return;
-                }
-                let mut rtv = None;
-                let _ = self.dev.CreateRenderTargetView(&tex.unwrap(), None, Some(&mut rtv));
-                self.kick = rtv;
-            }
-            if let Some(rtv) = &self.kick {
-                self.ctx.ClearRenderTargetView(rtv, &[0.0; 4]);
-                self.ctx.Flush();
-            }
-        }
     }
 
     fn sync(&mut self) {

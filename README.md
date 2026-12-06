@@ -163,27 +163,22 @@ pane's top line time isn't shown.
 ## Renderer
 
 The GPU draws with Direct3D 11: the same pixels as the CPU renderer. Frames
-go to the screen through a DXGI flip swap chain: a maximized window is shown
-straight on the screen (a hardware plane) rather than through the
-compositor, and with G-SYNC on it gets variable refresh, so an echo starts
-the panel's next scan instead of waiting for it. To stay on the plane it
-presents the frame again every 40 ms for 10 s after input (the
-keep-alive), and after a pause it presents at the refresh rate until
-Windows puts it back there. Smaller windows are composed (Windows only gives
-a plane to windows covering about half the monitor). GDI draws the window's
-first frames while the GPU device is made on another thread (~0.2 s).
+go to the screen through the composition swapchain API (Windows 11, WDDM 3
+drivers): a maximized window is shown straight on the screen (a hardware
+plane, independent flip) rather than through the compositor, from the first
+key after a pause or a switch back, with one present per frame. Smaller
+windows are composed (Windows only gives a plane to windows covering about
+half the monitor). GDI draws the window's first frames while the GPU device
+is made on another thread (~0.2 s), where the composition swapchain can't
+show the window directly, and after the GPU is lost three times in a row.
+`SVRENDERER=gdi` uses CPU rendering presented with GDI (also the default in
+remote desktop sessions, and for any value it doesn't know).
 
-`SVPRESENTER=comp` uses the composition swapchain API instead (Windows 11,
-WDDM 3 drivers): on the plane from the first key after a pause or a switch
-back, with one present per frame and no keep-alive, but never variable
-refresh (the default until 2026-12-05; measurements in
-docs/240hz-vrr-notes.md). `SVRENDERER` picks another renderer:
-
-- `gdi`: CPU rendering presented with GDI (also the default in remote
-  desktop sessions, and for any value it doesn't know);
-- `warp`: Direct3D 11 on the CPU (used after a GPU is lost three times in
-  a row, where GDI can't draw the window again: after a DXGI swap chain,
-  the default; with `SVPRESENTER=comp` GDI takes over).
+A DXGI flip swap chain was the default on 2026-12-05 (with G-SYNC it gets
+variable refresh) and was removed on 2026-12-06, with the keep-alive and
+promotion presents it needed to stay on the plane, and the WARP renderer
+(Direct3D 11 on the CPU), which could only present through it: see git
+history and docs/240hz-vrr-notes.md.
 
 Direct3D 12, Vulkan and OpenGL renderers were built and measured (git
 history before 2026-12-02) and removed: none beat Direct3D 11 here.
@@ -231,11 +226,7 @@ and draw time. Set it before running `tools\latency\ab.ps1` on bench builds.
 vblanks and every draw over 2.5 ms (`tools\latency\screen.ps1` reads it),
 `SVBENCHGAP=<ms>` spaces `--bench-render`'s frames (a GPU that presents
 straight to the screen waits for the vblank otherwise), and
-`SVKEEPALIVE=0`, `SVPROMOTE=0`, `SVKICK=0`, `SVRETURN=0` turn off the GPU renderer's
-latency aids to compare, `SVKEEPEVERY=<ms>` and `SVKEEPFOR=<ms>` change how
-often and how long after input the keep-alive presents,
-`SVLOSE=<ms>` loses the GPU device that long after each start, and
-`SVD3D11NOTHREADS=1` turns off the Direct3D 11 driver's internal threading,
+`SVLOSE=<ms>` loses the GPU device that long after each start,
 `SVSHAREDEVICE=0` gives each window its own Direct3D 11 device,
 `SVCOMPBUFS=<n>` sets the composition swapchain's buffers per window and
 `SVATLASROWS=<rows>` the glyph atlas's first height.

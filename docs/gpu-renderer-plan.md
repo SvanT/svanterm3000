@@ -1,5 +1,9 @@
 # GPU renderer in the real app: plan
 
+(Since written: D3D12, Vulkan and OpenGL removed 2026-12-02; the DXGI swap
+chain, its keep-alive and WARP removed 2026-12-06. Today: D3D11 through the
+composition swapchain, GDI as the fallback; see README "Renderer".)
+
 Today the installed app draws with GDI: rows are rendered on the CPU into a
 buffer and copied to the window, and the compositor (DWM) shows them. Bench
 builds have a GPU renderer (`src/gpu/`): the CPU sends only what each cell

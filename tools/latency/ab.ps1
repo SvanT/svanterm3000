@@ -5,8 +5,7 @@
 #   .\ab.ps1 -Exe ..\..\bin\release\svanterm3000.exe, ..\..\target\release\svanterm3000.exe -Scenario flood
 # Scenarios: idle (an echo pane), flood (a base64 flood in the pane below),
 # flood-beside (a flood right beside a narrow echo pane).
-# -Present gdi, d3d11, d3d11+dxgi, warp: one build, once per renderer
-# (SVRENDERER; "+dxgi": SVPRESENTER=dxgi).
+# -Present gdi, d3d11: one build, once per renderer (SVRENDERER).
 # -Modes normal, control: each build attached to tmux normally and/or as a
 # control-mode client (tmux -C, panes drawn by the app).
 # -Post: post the characters to the window (no focus needed, so the
@@ -30,11 +29,9 @@ function Measure-Build([string]$exe, [string]$label, [int]$count, [string]$prese
     Stop-RemoteTmux
     $title = "SVTEST-ab-$([guid]::NewGuid().ToString('N').Substring(0, 8))"
     if ($present) {
-        $mode, $opt = $present -split '\+'
-        $env:SVRENDERER = $mode
-        if ($opt -eq 'dxgi') { $env:SVPRESENTER = 'dxgi' }
+        $env:SVRENDERER = $present
     }
-    try { $p = Start-TestWindow $exe $script $title -Control:$control } finally { Remove-Item env:SVRENDERER, env:SVPRESENTER -ErrorAction SilentlyContinue }
+    try { $p = Start-TestWindow $exe $script $title -Control:$control } finally { Remove-Item env:SVRENDERER -ErrorAction SilentlyContinue }
     try {
         Start-Sleep 8
         $cpu0 = $p.TotalProcessorTime.TotalSeconds; $t = [Diagnostics.Stopwatch]::StartNew()

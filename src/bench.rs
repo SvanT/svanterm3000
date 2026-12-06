@@ -179,16 +179,8 @@ pub fn run(out: &str) {
                 // SVBENCHGAP=<ms>: wait between frames, so a swap chain that
                 // flips straight to the screen (overlays, independent flip)
                 // has a free buffer and the time below isn't a vsync wait.
-                // SVBENCHKICK=<ms>: wake the GPU that long before the frame,
-                // as a keypress does before its echo.
                 if let Some(ms) = std::env::var("SVBENCHGAP").ok().and_then(|v| v.parse::<f64>().ok()) {
-                    let kick = std::env::var("SVBENCHKICK").ok().and_then(|v| v.parse::<f64>().ok());
                     let until = Instant::now() + Duration::from_secs_f64(ms / 1000.0);
-                    if let Some(k) = kick {
-                        let at = until - Duration::from_secs_f64(k.min(ms) / 1000.0);
-                        while Instant::now() < at {}
-                        renderer.kick();
-                    }
                     while Instant::now() < until {}
                 }
                 let t = Instant::now();

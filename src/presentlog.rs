@@ -2,11 +2,11 @@
 // keypress probe (tools/latency/screen.ps1) can measure keypress -> screen
 // instead of keypress -> compositor. One line per event, QPC ticks:
 //   F <qpc>             the app handed a frame over (after Present / GDI copy)
-//   P <qpc> <count>     a swap-chain present and its DXGI present count
-//   S <count> <qpc>     DXGI frame statistics: that present was scanned out
-//                       from the vblank at <qpc> (polled every ~0.5 ms)
+//   P <qpc> <id>        a composition swapchain present and its present id
+//   S <id> <qpc>        that present was shown directly (independent flip)
+//                       from the vblank at <qpc>, as Windows reported it
 //   V <qpc>             a vblank of the window's monitor
-//   K <qpc> <count>     a keep-alive present (the frame again, unchanged)
+//   M <name> <qpc> [n]  a named step (see mark)
 //   Q <ticks per second>
 pub use imp::*;
 
@@ -20,12 +20,6 @@ mod imp {
     use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 
     static LOG: Mutex<Option<std::fs::File>> = Mutex::new(None);
-    static KEEP_ALIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-    /// Presents until keep_alive(false) are keep-alives.
-    pub fn keep_alive(on: bool) {
-        KEEP_ALIVE.store(on, std::sync::atomic::Ordering::Relaxed);
-    }
 
     fn qpc() -> i64 {
         let mut t = 0;
@@ -101,22 +95,12 @@ mod imp {
         }
     }
 
-    /// A swap chain was just presented.
-    pub fn presented(sc: &IDXGISwapChain) {
-        if enabled() {
-            let t = qpc();
-            let n = unsafe { sc.GetLastPresentCount() }.unwrap_or(0);
-            present_numbered(t, n as u64);
-        }
-    }
-
-    /// A present numbered `n` (DXGI's present count, Vulkan's present id) at `t`.
+    /// A present numbered `n` (the composition swapchain's present id) at `t`.
     pub fn present_numbered(t: i64, n: u64) {
-        let tag = if KEEP_ALIVE.load(std::sync::atomic::Ordering::Relaxed) { 'K' } else { 'P' };
-        line(format_args!("{tag} {t} {n}"));
+        line(format_args!("P {t} {n}"));
     }
 
-    /// Present `n` reached the screen at `t` (an S line, like DXGI's statistics).
+    /// Present `n` reached the screen at `t` (an S line).
     pub fn shown(n: u64, t: i64) {
         line(format_args!("S {n} {t}"));
     }
@@ -124,66 +108,20 @@ mod imp {
     pub fn now() -> i64 {
         qpc()
     }
-
-    struct Sendable(IDXGISwapChain);
-    unsafe impl Send for Sendable {}
-
-    /// Stops watching (and lets go of the swap chain) when dropped: a new
-    /// swap chain for the same window can only be made once it's gone.
-    pub struct Watch(Option<std::sync::Arc<std::sync::atomic::AtomicBool>>);
-
-    impl Drop for Watch {
-        fn drop(&mut self) {
-            if let Some(stop) = &self.0 {
-                stop.store(true, std::sync::atomic::Ordering::Release);
-            }
-        }
-    }
-
-    /// Polls a swap chain's frame statistics while the log is open, until
-    /// the returned Watch is dropped.
-    pub fn watch(sc: &IDXGISwapChain) -> Watch {
-        if !enabled() {
-            return Watch(None);
-        }
-        let sc = Sendable(sc.clone());
-        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let stopped = stop.clone();
-        std::thread::spawn(move || {
-            let sc = sc;
-            let mut last = 0;
-            while !stopped.load(std::sync::atomic::Ordering::Acquire) {
-                let mut s = DXGI_FRAME_STATISTICS::default();
-                if unsafe { sc.0.GetFrameStatistics(&mut s) }.is_ok() && s.PresentCount != last {
-                    last = s.PresentCount;
-                    line(format_args!("S {} {}", s.PresentCount, s.SyncQPCTime));
-                }
-                std::thread::sleep(std::time::Duration::from_micros(500));
-            }
-        });
-        Watch(Some(stop))
-    }
 }
 
 // Outside bench builds: nothing is logged.
 #[cfg(not(feature = "bench"))]
 mod imp {
-    use windows::Win32::Graphics::Dxgi::IDXGISwapChain;
-    pub fn keep_alive(_: bool) {}
     pub fn mark(_: &str) {}
     pub fn mark_n(_: &str, _: u64) {}
     pub fn enabled() -> bool {
         false
     }
     pub fn frame() {}
-    pub fn presented(_: &IDXGISwapChain) {}
     pub fn present_numbered(_: i64, _: u64) {}
     pub fn shown(_: u64, _: i64) {}
     pub fn now() -> i64 {
         0
-    }
-    pub struct Watch;
-    pub fn watch(_: &IDXGISwapChain) -> Watch {
-        Watch
     }
 }

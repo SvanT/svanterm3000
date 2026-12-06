@@ -86,94 +86,6 @@ const PREWARM_EVERY_MS: u32 = 10;
 const PREWARM_BATCH: u32 = 48;
 const PREWARM_ORDER: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 !\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~";
 const PREWARM_GLYPHS: u32 = PREWARM_ORDER.len() as u32 * 2;
-// GPU renderer: while typing, present at least this often so Windows keeps
-// the window on a hardware overlay (Renderer::keep_alive): a frame sooner
-// than through the compositor.
-const KEEP_TIMER: usize = 3;
-const KEEP_EVERY_MS: u32 = 40;
-// Longer than the pauses between keys: under G-SYNC on battery the panel
-// drops back to its ~103 Hz timing once presents stop, and the next direct
-// echo then waits 15-37 ms for it to switch to VRR (3 s: isolated keys'
-// echo presented -> scan 8.8-9.1 ms; 10 s: 2.7-3.7; docs/240hz-vrr-notes.md).
-const KEEP_FOR: std::time::Duration = std::time::Duration::from_secs(10);
-// When the window isn't on an overlay, Windows puts it (back) there after
-// ~60-100 presents in a row: so present every PROMOTE_GAP, up to this many
-// times, until it is (~0.4 s).
-const PROMOTE_PRESENTS: u32 = 150;
-
-// Bench: SVPROMOTEN=<presents> changes PROMOTE_PRESENTS.
-fn promote_presents() -> u32 {
-    bench_ms("SVPROMOTEN").unwrap_or(PROMOTE_PRESENTS)
-}
-// Coming back to the front: this many of them go out regardless.
-const PROMOTE_SURE: u32 = 120;
-
-// Bench builds: SVKEEPALIVE=0, SVPROMOTE=0, SVKICK=0 and SVRETURN=0 turn the GPU
-// renderer's keep-alive, refresh-rate presents, GPU wake and promotion on\n// coming back to the front off, to compare.
-fn latency_aid(var: &str) -> bool {
-    #[cfg(feature = "bench")]
-    {
-        std::env::var_os(var).is_none_or(|v| v != "0")
-    }
-    #[cfg(not(feature = "bench"))]
-    {
-        let _ = var;
-        true
-    }
-}
-
-// Bench builds: SVKEEPEVERY=<ms> and SVKEEPFOR=<ms> change KEEP_EVERY_MS and
-// KEEP_FOR, to compare.
-fn bench_ms(var: &str) -> Option<u32> {
-    #[cfg(feature = "bench")]
-    {
-        std::env::var(var).ok()?.parse().ok()
-    }
-    #[cfg(not(feature = "bench"))]
-    {
-        let _ = var;
-        None
-    }
-}
-
-// Bench builds, SVKEEPALIVE=promote: no keep-alive presents while the
-// window is on the direct path (echoes alone keep it there?), only to get
-// it there. Under G-SYNC keep-alives slower than the panel's VRR minimum
-// make it scan on its own, and echoes wait (docs/240hz-vrr-notes.md).
-fn keep_until_direct() -> bool {
-    cfg!(feature = "bench") && std::env::var_os("SVKEEPALIVE").is_some_and(|v| v == "promote")
-}
-
-// Promotion presents this often. Windows counts presents, not time: a
-// window back after 3 s minimized went direct after ~63 presents, after
-// 10 s after ~103, at any pace from 2.7 to 5 ms; not within 1.5 s at 1.7 ms
-// or 21 ms (measured 2026-12-05, battery). Asked for 2 ms the presents
-// come every ~2.7 ms: direct 0.23-0.39 s after a restore instead of
-// 0.37-0.58 at the refresh rate. Bench: SVPROMOTEGAP=<ms, fractions too>.
-const PROMOTE_GAP: std::time::Duration = std::time::Duration::from_millis(2);
-
-fn promote_gap() -> std::time::Duration {
-    #[cfg(feature = "bench")]
-    if let Some(ms) = std::env::var("SVPROMOTEGAP").ok().and_then(|v| v.parse::<f64>().ok()) {
-        return std::time::Duration::from_secs_f64(ms / 1000.0);
-    }
-    PROMOTE_GAP
-}
-
-// Bench builds, SVKEEPBEHIND=1: keep-alive presents go on while another
-// window has the focus (as before 2026-12-05), to compare.
-fn keep_behind() -> bool {
-    cfg!(feature = "bench") && std::env::var_os("SVKEEPBEHIND").is_some_and(|v| v == "1")
-}
-
-fn keep_every_ms() -> u32 {
-    bench_ms("SVKEEPEVERY").unwrap_or(KEEP_EVERY_MS)
-}
-
-fn keep_for() -> std::time::Duration {
-    bench_ms("SVKEEPFOR").map_or(KEEP_FOR, |ms| std::time::Duration::from_millis(ms as u64))
-}
-
 const TRIM_AFTER_MS: u32 = 1000;
 
 // trace!(f(..)) calls trace::f(..) in bench builds (echo timing, trace.rs)
@@ -272,22 +184,6 @@ struct App {
     frame: std::time::Duration,
     monitor: isize,
     last_input: Instant,
-    // GPU renderer: keep-alive presents run until KEEP_FOR after this (the
-    // last input, or the window coming back to the front).
-    keep_from: Instant,
-    // Minimized (WM_SIZE): coming back from it is a return to the front.
-    iconic: bool,
-    // GPU renderer: the last present (drawn or kept alive), and how many
-    // refresh-rate presents are left to get onto an overlay.
-    last_present: Instant,
-    promote: u32,
-    // Of those, how many go out before the window's "direct" is believed:
-    // right after a switch back it can read direct and then not be (under
-    // G-SYNC a composed frame shows about as soon), see back_in_front.
-    promote_sure: u32,
-    // When refresh-rate presents last ran out without the window going on an
-    // overlay (no overlay there, or WARP): don't try again for a while.
-    promote_failed: Option<Instant>,
     // The next glyph to make ahead of use (see PREWARM_TIMER).
     prewarm: u32,
     // Where the cursor was at the last key press, until its echo is drawn.
@@ -432,7 +328,6 @@ impl App {
         #[cfg(feature = "bench")]
         crate::presentlog::mark("app-draw");
         self.last_draw = Instant::now();
-        self.last_present = self.last_draw;
         self.draw_due = false;
         trace!(drawn());
         #[cfg(feature = "bench")]
@@ -502,93 +397,6 @@ impl App {
             trace!(count(trace::DRAW_LATER));
             self.draw_due = true;
             pacer_schedule(next);
-        }
-    }
-
-    // A key was pressed and its echo isn't drawn yet.
-    fn echo_pending(&self) -> bool {
-        self.echo_from.is_some() && self.last_input.elapsed() < ECHO_WINDOW
-    }
-
-    // GPU renderer: present every PROMOTE_GAP until the window is on an
-    // overlay (see PROMOTE_PRESENTS). Whether it is promoting now (not after
-    // a recent failure).
-    fn start_promote(&mut self) -> bool {
-        if self.promote_failed.is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(30)) {
-            return false;
-        }
-        if self.promote == 0 {
-            self.promote = promote_presents();
-            self.promote_sure = 0;
-            crate::presentlog::mark("promote");
-            pacer_schedule(Instant::now());
-        }
-        true
-    }
-
-    fn promote_step(&mut self) {
-        if self.promote == 0 {
-            return;
-        }
-        if self.minimized() {
-            self.promote = 0; // not a failure: back_in_front tries again
-            return;
-        }
-        if self.promote_sure == 0 && self.renderer.direct(self.frame) == Some(true) {
-            crate::presentlog::mark("promoted");
-            self.promote = 0;
-            self.promote_failed = None;
-            return;
-        }
-        // Never just before an echo: it would queue behind this present
-        // and show a frame later.
-        let gap = promote_gap();
-        if self.last_present.elapsed() >= gap && !self.echo_pending() {
-            if !self.renderer.keep_alive() {
-                self.promote = 0;
-                return;
-            }
-            self.last_present = Instant::now();
-            self.promote -= 1;
-            self.promote_sure = self.promote_sure.saturating_sub(1);
-            if self.promote == 0 {
-                crate::presentlog::mark("promote-failed");
-                self.promote_failed = Some(Instant::now());
-            }
-        }
-        if self.promote > 0 {
-            pacer_schedule((self.last_present + gap).max(Instant::now() + std::time::Duration::from_micros(500)));
-        }
-    }
-
-    fn minimized(&self) -> bool {
-        unsafe { IsIconic(self.hwnd) }.as_bool()
-    }
-
-    // GPU renderer, the window back in front (switched back to, or
-    // restored): get it onto an overlay again before the first key, and
-    // keep it there as after input. Windows takes a minimized window off
-    // the overlay, and a covered one once its keep-alive has stopped: the
-    // first echoes after that were all composed (measured 2026-12-05,
-    // 11-15 ms instead of 6-14). Promotion takes ~0.4 s at 240 Hz, usually
-    // before the first key. Bench: SVRETURN=0 turns it off, to compare.
-    fn back_in_front(&mut self) {
-        if !self.renderer.latency_aids() || !latency_aid("SVKEEPALIVE") || !latency_aid("SVRETURN") || self.minimized() {
-            return;
-        }
-        crate::presentlog::mark("back");
-        self.keep_from = Instant::now();
-        unsafe { SetTimer(self.hwnd, KEEP_TIMER, keep_every_ms(), None) };
-        if latency_aid("SVPROMOTE") {
-            // The whole burst Windows wants (~60-110 presents, ~0.3 s),
-            // whatever direct() says: after a 3 s cover it read direct after
-            // one present and the first keys were composed (2 of 2 rounds).
-            self.promote_failed = None;
-            if self.start_promote() {
-                self.promote = promote_presents();
-                // Bench: SVPROMOTESURE=0 believes direct() from the start.
-                self.promote_sure = if latency_aid("SVPROMOTESURE") { PROMOTE_SURE } else { 0 };
-            }
         }
     }
 
@@ -793,17 +601,6 @@ impl App {
         self.panes.focus(gained);
         self.flush();
         self.draw(true);
-        if gained {
-            self.back_in_front();
-        } else if !keep_behind() {
-            // Another window has the keyboard: no keep-alive or promotion
-            // presents until this one is back in front (back_in_front gets
-            // it onto the overlay again before the first key).
-            unsafe {
-                let _ = KillTimer(self.hwnd, KEEP_TIMER);
-            }
-            self.promote = 0;
-        }
     }
 
     fn cell_at(&self, x: i32, y: i32) -> (u16, u16) {
@@ -1196,20 +993,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
         if matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN | WM_CHAR | WM_SYSCHAR | WM_MOUSEWHEEL | WM_LBUTTONDOWN | WM_MBUTTONDOWN | WM_RBUTTONDOWN) {
             with_app(&mut |app| {
                 app.last_input = Instant::now();
-                app.keep_from = app.last_input;
                 app.echo_from = Some(app.settled);
-                if app.renderer.latency_aids() && latency_aid("SVKEEPALIVE") {
-                    SetTimer(hwnd, KEEP_TIMER, keep_every_ms(), None);
-                    // Quiet for a while: Windows will want its ~100 presents.
-                    if app.last_present.elapsed() > std::time::Duration::from_secs(2) && latency_aid("SVPROMOTE") {
-                        let _ = app.start_promote();
-                    }
-                }
-                // Wake the GPU for the echo (a DXGI swap chain's aid: with the
-                // composition swapchain it measured no gain).
-                if matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN) && app.renderer.latency_aids() && latency_aid("SVKICK") {
-                    app.renderer.kick();
-                }
             });
         }
         match msg {
@@ -1228,25 +1012,12 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 DefWindowProcW(hwnd, msg, wp, lp)
             }
             WM_APP_OUTPUT => {
-                #[cfg(feature = "bench")]
-                if std::env::var_os("SVKEEPALIVE").is_some_and(|v| v == "always") {
-                    SetTimer(hwnd, KEEP_TIMER, keep_every_ms(), None);
-                }
                 with_app(&mut |app| app.on_output());
                 LRESULT(0)
             }
             WM_SIZE => {
                 let (w, h) = ((lp.0 & 0xffff) as i32, ((lp.0 >> 16) & 0xffff) as i32);
-                with_app(&mut |app| {
-                    app.on_size(w, h);
-                    // Restored: focus may have come while still minimized.
-                    let iconic = wp.0 == SIZE_MINIMIZED as usize;
-                    if app.iconic && !iconic {
-                        app.iconic = false;
-                        app.back_in_front();
-                    }
-                    app.iconic |= iconic;
-                });
+                with_app(&mut |app| app.on_size(w, h));
                 LRESULT(0)
             }
             WM_PAINT => {
@@ -1361,33 +1132,6 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                         None => {
                             let _ = KillTimer(hwnd, HOLD_TIMER);
                             app.hold_armed.set(false);
-                        }
-                    }
-                });
-                LRESULT(0)
-            }
-            WM_TIMER if wp.0 == KEEP_TIMER => {
-                // Bench builds, SVKEEPALIVE=always: without input too (tests
-                // without typing).
-                let always = cfg!(feature = "bench") && std::env::var_os("SVKEEPALIVE").is_some_and(|v| v == "always");
-                with_app(&mut |app| {
-                    if (app.keep_from.elapsed() > keep_for() && !always) || app.minimized() || (!app.renderer.focused && !keep_behind() && !always) {
-                        // Minimized: presents are composed and promotion
-                        // fails (measured: ~1000 wasted presents in 43 s).
-                        let _ = KillTimer(hwnd, KEEP_TIMER);
-                    } else if app.promote > 0 || app.echo_pending() {
-                        // Presenting at the refresh rate already, or an echo
-                        // is on its way (it would queue behind a keep-alive).
-                    } else if app.last_present.elapsed().as_millis() as u32 >= keep_every_ms() / 2 {
-                        // Off the direct path: promote, or (after a failed
-                        // promotion) keep presenting anyway.
-                        let direct = app.renderer.direct(app.frame);
-                        let promoting = direct == Some(false) && latency_aid("SVPROMOTE") && app.start_promote();
-                        if promoting || (direct == Some(true) && keep_until_direct()) {
-                        } else if app.renderer.keep_alive() {
-                            app.last_present = Instant::now();
-                        } else {
-                            let _ = KillTimer(hwnd, KEEP_TIMER);
                         }
                     }
                 });
@@ -1526,7 +1270,6 @@ fn pacer_fire() {
                 } else if app.draw_due {
                     app.draw(false);
                 }
-                app.promote_step();
             }
         }
     });
@@ -1792,13 +1535,7 @@ fn open_window() -> bool {
                     frame: refresh_interval(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)),
                     monitor: MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST).0 as isize,
                     last_input: Instant::now(),
-                    keep_from: Instant::now(),
-                    iconic: false,
                     prewarm: 0,
-                    last_present: Instant::now(),
-                    promote: 0,
-                    promote_sure: 0,
-                    promote_failed: None,
                     echo_from: None,
                     settled: (0, 0),
                     started: Instant::now(),
