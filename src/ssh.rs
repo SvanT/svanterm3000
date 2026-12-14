@@ -301,6 +301,12 @@ pub struct Ssh {
 }
 
 impl Ssh {
+    #[cfg(test)]
+    pub fn test_channel() -> (Self, mpsc::UnboundedReceiver<Command>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        (Self { tx }, rx)
+    }
+
     pub fn send(&self, cmd: Command) {
         let _ = self.tx.send(cmd);
     }

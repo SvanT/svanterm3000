@@ -147,6 +147,7 @@ pub struct Fonts {
     regular: IDWriteFontFace,
     bold: IDWriteFontFace,
     fallbacks: Vec<Fallback>,
+    pub dpi: u32,
     em: f32,
     /// None: grayscale. Some(bgr): ClearType, for a panel with BGR subpixels.
     cleartype: Option<bool>,
@@ -251,6 +252,7 @@ impl Fonts {
                 regular,
                 bold,
                 fallbacks,
+                dpi,
                 em,
                 cleartype,
                 blend,
@@ -322,6 +324,11 @@ impl Fonts {
         self.cleartype = cleartype;
         self.cache.clear();
         self.clusters.clear();
+    }
+
+    pub fn grid_size(&self, w: i32, h: i32) -> (u16, u16) {
+        let cells = |pixels: i32, cell: i32| (pixels / cell).clamp(1, u16::MAX as i32) as u16;
+        (cells(w, self.cell_w), cells(h, self.cell_h))
     }
 
     /// Whether `other` draws text the same: same size, same ClearType

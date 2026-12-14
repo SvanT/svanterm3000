@@ -85,6 +85,10 @@ const UNCLOAK_TIMER: usize = 5;
 // Copy mode's timers (control mode: a drag held at the top or bottom, a
 // double click's copy; see Panes::copy_tick).
 const COPY_TIMER: usize = 6;
+// A resume or display change can precede Windows moving a maximized
+// window off a disconnected monitor. Check again once things settle.
+const DISPLAY_TIMER: usize = 7;
+const DISPLAY_SETTLE_MS: u32 = 500;
 const UNCLOAK_AFTER_MS: u32 = 500;
 const PREWARM_FIRST_MS: u32 = 1;
 const PREWARM_EVERY_MS: u32 = 10;
@@ -405,35 +409,56 @@ impl App {
         }
     }
 
-    // The refresh interval of the window's monitor, when it changed monitor.
-    fn update_frame_interval(&mut self) {
-        unsafe {
-            let monitor = MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST);
-            if monitor.0 as isize == self.monitor {
-                return;
+    // WM_SIZE, WM_DPICHANGED and the monitor change can arrive in any
+    // order, or while wndproc is already borrowing APPS. Use the current
+    // client area and DPI together, including when only the font changed.
+    // Returns whether the window needs repainting.
+    fn sync_window(&mut self, settings_changed: bool) -> bool {
+        let mut rc = RECT::default();
+        let (monitor, dpi) = unsafe {
+            if IsIconic(self.hwnd).as_bool() || GetClientRect(self.hwnd, &mut rc).is_err() || rc.right <= 0 || rc.bottom <= 0 {
+                return false;
             }
+            (MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST), GetDpiForWindow(self.hwnd))
+        };
+        let moved = monitor.0 as isize != self.monitor;
+        if moved {
             self.monitor = monitor.0 as isize;
             self.frame = refresh_interval(monitor);
             self.renderer.monitor_changed();
         }
-        self.refresh_fonts();
+        let fonts_changed = (moved || settings_changed || dpi != self.fonts.dpi) && dpi != 0 && self.refresh_fonts(dpi, monitor);
+        let (w, h) = (rc.right, rc.bottom);
+        let (cols, rows) = self.fonts.grid_size(w, h);
+        if !fonts_changed && (w, h) == (self.renderer.w, self.renderer.h) && (cols, rows) == (self.cols, self.rows) {
+            return false;
+        }
+        self.renderer.resize(w, h);
+        if (cols, rows) != (self.cols, self.rows) {
+            self.cols = cols;
+            self.rows = rows;
+            self.ssh.send(ssh::Command::Resize(self.id, cols, rows));
+        }
+        self.panes.resize(cols, rows, (self.fonts.cell_w as u32, self.fonts.cell_h as u32));
+        self.flush();
+        true
     }
 
     // The monitor's ClearType settings or the system's text settings may
     // have changed: rebuild the fonts, and repaint if text would look
     // different. Cheap when nothing changed (no glyphs are made).
-    fn refresh_fonts(&mut self) {
-        let monitor = HMONITOR(self.monitor as *mut _);
-        let Ok(fonts) = font::Fonts::new(unsafe { GetDpiForWindow(self.hwnd) }, Some(monitor)) else { return };
+    fn refresh_fonts(&mut self, dpi: u32, monitor: HMONITOR) -> bool {
+        let Ok(fonts) = font::Fonts::new(dpi, Some(monitor)) else { return false };
         if !fonts.same_rendering(&self.fonts) {
             self.fonts = fonts;
             self.renderer.fonts_changed();
-            self.draw(true);
             self.prewarm = 0;
             unsafe { SetTimer(Some(self.hwnd), PREWARM_TIMER, PREWARM_FIRST_MS, None) };
             #[cfg(feature = "bench")]
             crate::presentlog::mark("fonts-rebuilt");
+            return true;
         }
+        false
     }
 
     fn on_output(&mut self) {
@@ -486,35 +511,6 @@ impl App {
         if self.panes.changed() && !self.held.get() {
             self.request_draw();
             self.settled = self.panes.cursor();
-        }
-    }
-
-    fn on_size(&mut self, w: i32, h: i32) {
-        if w <= 0 || h <= 0 {
-            return;
-        }
-        self.renderer.resize(w, h);
-        let cols = (w / self.fonts.cell_w).clamp(1, u16::MAX as i32) as u16;
-        let rows = (h / self.fonts.cell_h).clamp(1, u16::MAX as i32) as u16;
-        if (cols, rows) != (self.cols, self.rows) {
-            self.cols = cols;
-            self.rows = rows;
-            self.ssh.send(ssh::Command::Resize(self.id, cols, rows));
-        }
-        self.panes.resize(cols, rows, (self.fonts.cell_w as u32, self.fonts.cell_h as u32));
-        self.flush();
-        self.draw(true);
-    }
-
-    // Moved to a monitor with a different DPI: new font sizes; the resize
-    // that follows recomputes columns and rows.
-    fn on_dpi(&mut self, dpi: u32) {
-        let monitor = unsafe { MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST) };
-        if let Ok(fonts) = font::Fonts::new(dpi, Some(monitor)) {
-            self.fonts = fonts;
-            self.renderer.fonts_changed();
-            let (w, h) = (self.renderer.w, self.renderer.h);
-            self.on_size(w, h);
         }
     }
 
@@ -602,6 +598,9 @@ impl App {
     }
 
     fn on_focus(&mut self, gained: bool) {
+        if gained {
+            self.sync_window(false);
+        }
         self.renderer.focused = gained;
         self.panes.focus(gained);
         self.flush();
@@ -991,6 +990,10 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 if let Some(app) = a.get_mut(&(hwnd.0 as isize)) {
                     f(app);
                 }
+            } else if matches!(msg, WM_MOVE | WM_SIZE | WM_DPICHANGED | WM_SETTINGCHANGE) || (msg == WM_TIMER && wp.0 == DISPLAY_TIMER) {
+                // A nested resize must not disappear while another window
+                // handler has the borrow. Re-read the geometry outside it.
+                unsafe { SetTimer(Some(hwnd), DISPLAY_TIMER, DISPLAY_SETTLE_MS, None) };
             }
         })
     };
@@ -1002,34 +1005,46 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             });
         }
         match msg {
-            // Font smoothing or ClearType changed in Windows' settings.
-            WM_SETTINGCHANGE => {
-                with_app(&mut |app| app.refresh_fonts());
-                DefWindowProcW(hwnd, msg, wp, lp)
-            }
-            WM_MOVE | WM_DISPLAYCHANGE => {
+            WM_SIZE | WM_MOVE | WM_SETTINGCHANGE | WM_DISPLAYCHANGE => {
+                if msg == WM_DISPLAYCHANGE {
+                    SetTimer(Some(hwnd), DISPLAY_TIMER, DISPLAY_SETTLE_MS, None);
+                }
                 with_app(&mut |app| {
                     if msg == WM_DISPLAYCHANGE {
                         app.monitor = 0; // the same monitor may have a new rate
                     }
-                    app.update_frame_interval();
+                    if app.sync_window(msg == WM_SETTINGCHANGE) {
+                        app.draw(true);
+                    }
                 });
                 DefWindowProcW(hwnd, msg, wp, lp)
             }
-            WM_APP_OUTPUT => {
-                with_app(&mut |app| app.on_output());
+            WM_POWERBROADCAST if matches!(wp.0 as u32, PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND | PBT_APMRESUMECRITICAL) => {
+                SetTimer(Some(hwnd), DISPLAY_TIMER, DISPLAY_SETTLE_MS, None);
+                LRESULT(1)
+            }
+            WM_TIMER if wp.0 == DISPLAY_TIMER => {
+                let _ = KillTimer(Some(hwnd), DISPLAY_TIMER);
+                with_app(&mut |app| {
+                    app.monitor = 0;
+                    if app.sync_window(false) {
+                        app.draw(true);
+                    }
+                });
                 LRESULT(0)
             }
-            WM_SIZE => {
-                let (w, h) = ((lp.0 & 0xffff) as i32, ((lp.0 >> 16) & 0xffff) as i32);
-                with_app(&mut |app| app.on_size(w, h));
+            WM_APP_OUTPUT => {
+                with_app(&mut |app| app.on_output());
                 LRESULT(0)
             }
             WM_PAINT => {
                 let mut ps = PAINTSTRUCT::default();
                 BeginPaint(hwnd, &mut ps);
                 let _ = EndPaint(hwnd, &ps);
-                with_app(&mut |app| app.draw(true));
+                with_app(&mut |app| {
+                    app.sync_window(false);
+                    app.draw(true);
+                });
                 LRESULT(0)
             }
             WM_ERASEBKGND => LRESULT(1),
@@ -1205,10 +1220,14 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 LRESULT(0)
             }
             WM_DPICHANGED => {
-                let dpi = (wp.0 & 0xffff) as u32;
-                with_app(&mut |app| app.on_dpi(dpi));
                 let r = &*(lp.0 as *const RECT);
                 let _ = SetWindowPos(hwnd, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
+                // SetWindowPos need not send WM_SIZE if only the DPI changed.
+                with_app(&mut |app| {
+                    if app.sync_window(false) {
+                        app.draw(true);
+                    }
+                });
                 LRESULT(0)
             }
             WM_DESTROY => {
@@ -1505,14 +1524,19 @@ fn open_window() -> bool {
         let Ok(hwnd) = create_window(w!("svanterm"), PCWSTR(title.as_ptr()), hinst.into()) else {
             return false;
         };
+        init_window(hwnd, ssh, id, control, exec)
+    }
+}
+
+unsafe fn init_window(hwnd: HWND, ssh: ssh::Ssh, id: ssh::WindowId, control: bool, exec: Option<String>) -> bool {
+    unsafe {
         let Ok(fonts) = font::Fonts::new(GetDpiForWindow(hwnd), Some(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST))) else {
             let _ = DestroyWindow(hwnd);
             return false;
         };
         let mut rc = RECT::default();
         let _ = GetClientRect(hwnd, &mut rc);
-        let cols = (rc.right / fonts.cell_w).max(1) as u16;
-        let rows = (rc.bottom / fonts.cell_h).max(1) as u16;
+        let (cols, rows) = fonts.grid_size(rc.right, rc.bottom);
         windows::Win32::UI::Shell::DragAcceptFiles(hwnd, true);
 
         let h = hwnd.0 as isize;
@@ -1570,6 +1594,50 @@ fn open_window() -> bool {
         SetTimer(Some(hwnd), UNCLOAK_TIMER, UNCLOAK_AFTER_MS, None);
     }
     true
+}
+
+#[test]
+fn resize_after_undocking() {
+    // A hidden STATIC window lets us change the real client area without
+    // delivering WM_SIZE to the app. No network or physical hotplug needed.
+    unsafe {
+        let hwnd = CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!("SVTEST-resize"), WS_POPUP, 0, 0, 3840, 2070, None, None, None, None).unwrap();
+        let (ssh, mut commands) = ssh::Ssh::test_channel();
+        assert!(init_window(hwnd, ssh, 1, true, None));
+        assert!(matches!(commands.try_recv(), Ok(ssh::Command::Open { .. })));
+        let key = hwnd.0 as isize;
+        let (cw, ch) = APPS.with(|apps| {
+            let apps = apps.borrow();
+            let fonts = &apps[&key].fonts;
+            (fonts.cell_w, fonts.cell_h)
+        });
+        let mut check = |cols: u16, rows: u16, event: u32, wp: usize| {
+            let (w, h) = (i32::from(cols) * cw + 1, i32::from(rows) * ch + 1);
+            SetWindowPos(hwnd, None, 0, 0, w, h, SWP_NOZORDER | SWP_NOACTIVATE).unwrap();
+            wndproc(hwnd, event, WPARAM(wp), LPARAM(0));
+            APPS.with(|apps| {
+                let apps = apps.borrow();
+                let app = &apps[&key];
+                assert_eq!((app.renderer.w, app.renderer.h), (w, h));
+                assert_eq!((app.cols, app.rows), (cols, rows));
+            });
+            assert!(matches!(commands.try_recv(), Ok(ssh::Command::Resize(1, c, r)) if (c, r) == (cols, rows)));
+            let ssh::Command::Data(1, data) = commands.try_recv().unwrap() else { panic!("missing tmux resize") };
+            assert!(data.starts_with(format!("refresh-client -C {cols}x{}\n", rows - 1).as_bytes()));
+        };
+        check(196, 55, WM_DISPLAYCHANGE, 0);
+        KillTimer(Some(hwnd), DISPLAY_TIMER).unwrap();
+
+        // Resume before the desktop settles. The delayed check must pick
+        // up the later size, and a stale WM_SIZE must not undo the repair.
+        wndproc(hwnd, WM_POWERBROADCAST, WPARAM(PBT_APMRESUMEAUTOMATIC as usize), LPARAM(0));
+        KillTimer(Some(hwnd), DISPLAY_TIMER).unwrap();
+        check(100, 40, WM_TIMER, DISPLAY_TIMER);
+        wndproc(hwnd, WM_SIZE, WPARAM(0), LPARAM(3840 | (2070 << 16)));
+        assert!(commands.try_recv().is_err());
+        APPS.with(|apps| apps.borrow_mut().remove(&key));
+        DestroyWindow(hwnd).unwrap();
+    }
 }
 
 // The installed build's dependencies, without a window or a connection.
