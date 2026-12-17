@@ -47,7 +47,7 @@ draws what tmux describes, with nothing of our own design yet.
   to the title, as tmux does. Control clients get the classic layout
   string; in tmux 3.8 a normal client's `#{window_layout}` is JSON.
 - **Panes** (`pane.rs`): a libghostty terminal per pane, replies off,
-  seeded in one command line (both screens with `capture-pane -e -N`,
+  seeded in one command line (both screens with `capture-pane -e -N -F`,
   then the cursor and `#{pane_private_modes}`: mouse, focus, bracketed
   paste, cursor keys) on attach, on resize and after a `%pause`
   (`pause-after=1`, continued at once).
@@ -83,8 +83,9 @@ draws what tmux describes, with nothing of our own design yet.
 - **Scrollback** is copy mode's: the wheel up and Shift+PgUp enter it
   (`copy-mode -e`); in an alternate screen without the mouse (less, man)
   the wheel sends Up/Down as normal mode does. Entering loads all of
-  tmux's history (`capture-pane -J`, wrapped lines joined so the pane
-  wraps them again; 100,000 lines of 195 columns: ~160 ms, +162 MB).
+  tmux's history in the same capture as the screen. The `W` flag on a
+  row lets the terminal wrap onto the next row. Older tmux versions
+  join wrapped rows with `capture-pane -J`.
   Until then panes keep no scrollback: it would go unused, and keeping it
   cost ~25% more parse time in a flood. Only the shown window's panes keep
   it: a window going out of view drops its panes' history (unless in copy

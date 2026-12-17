@@ -120,7 +120,6 @@ impl Drop for Pane {
 
 #[derive(Default)]
 struct Seed {
-    history: Option<Vec<Vec<u8>>>,
     alt: Vec<Vec<u8>>,
     screen: Vec<Vec<u8>>,
 }
@@ -143,10 +142,10 @@ enum Req {
     Windows,
     Status,
     Titles,
-    SeedHistory(u32),
+    CaptureOptions,
     SeedAlt(u32),
     SeedScreen(u32),
-    SeedState(u32),
+    SeedState { id: u32, history: bool, flags: bool },
     PromptLabel,
     PromptInput,
     CopyOptions,
@@ -244,6 +243,7 @@ pub struct Client {
     // Each copy-mode pane's position, as shown at its top right.
     positions: Vec<(u32, String)>,
     copy_opts: copymode::Options,
+    capture_flags: bool,
     copy_styles: CopyStyles,
     copy_raw: String,
     // Something shown changed: draw. Panes moved: read every row again.
@@ -337,6 +337,7 @@ impl Client {
             hover: None,
             positions: Vec::new(),
             copy_opts: copymode::Options::default(),
+            capture_flags: false,
             copy_styles: CopyStyles::default(),
             copy_raw: String::new(),
             changed: true,
@@ -370,6 +371,7 @@ impl Client {
         self.send(&format!("display-message -p '{COPY_OPTIONS}'"), Req::CopyOptions);
         self.send(&format!("refresh-client -B 'svcopy::{COPY_OPTIONS}'"), Req::Ignore);
         self.send("list-keys", Req::Keys);
+        self.send("list-commands capture-pane", Req::CaptureOptions);
         self.send("list-windows -F '#{window_id} #{window_active} #{pane_id} #{window_visible_layout}'", Req::Windows);
         self.send("refresh-client -B 'svstatus::#{T:status-format[0]}'", Req::Ignore);
         self.send("refresh-client -B 'svtitle:%*:#{T:pane-border-format}'", Req::Ignore);
@@ -691,10 +693,8 @@ impl Client {
                 }
                 self.rebuild_decor();
             }
-            Req::SeedHistory(id) => {
-                if let Some(p) = self.panes.get_mut(&id) {
-                    p.seed.history = Some(if error { Vec::new() } else { body });
-                }
+            Req::CaptureOptions => {
+                self.capture_flags = !error && text(0).split_whitespace().any(|s| s.starts_with("[-") && s.contains('F'));
             }
             Req::SeedAlt(id) => {
                 if let Some(p) = self.panes.get_mut(&id) {
@@ -706,13 +706,13 @@ impl Client {
                     p.seed.screen = body;
                 }
             }
-            Req::SeedState(id) => {
+            Req::SeedState { id, history, flags } => {
                 let state = text(0);
                 let cell = self.cell;
                 let mut queued = Vec::new();
                 if let Some(p) = self.panes.get_mut(&id) {
                     p.seeding = p.seeding.saturating_sub(1);
-                    apply_seed(p, &state, cell);
+                    apply_seed(p, &state, cell, history, flags);
                     if let Some(c) = p.copy.as_mut() {
                         // The pane's history came in (or it was captured
                         // again): the same text, with more above.

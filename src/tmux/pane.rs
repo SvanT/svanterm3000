@@ -106,21 +106,21 @@ impl Client {
     // tmux's reaches all of it: 100,000 lines of 195 columns came in ~155 ms
     // and take ~160 MB here; 10,000 ~40 ms and ~16 MB). Until then a pane's
     // terminal keeps no scrollback: it would go unused, and costs memory
-    // and ~25% more parsing time in a flood. Wrapped lines come joined:
-    // the terminal wraps them again.
+    // and ~25% more parsing time in a flood. Capture history and screen
+    // together: a line can wrap across the boundary between the two.
     pub(super) fn seed_with(&mut self, id: u32, history: bool) {
         let Some(p) = self.panes.get_mut(&id) else { return };
         p.seeding += 1;
-        let mut line = String::new();
-        if history {
-            line.push_str(&format!("capture-pane -p -e -J -S - -E -1 -t %{id} ; "));
-            self.reqs.push_back(Req::SeedHistory(id));
-        }
-        line.push_str(&format!(
-            "capture-pane -p -e -N -a -q -t %{id} ; capture-pane -p -e -N -t %{id} ; display-message -p -t %{id} '#{{alternate_on}} #{{cursor_x}} #{{cursor_y}} #{{cursor_flag}} #{{pane_width}} #{{pane_height}} #{{history_limit}} #{{pane_private_modes}}'\n"
-        ));
+        // -F marks wrapped rows and lets -N retain coloured empty cells.
+        // Older tmux can join the lines itself (-J implies trimming).
+        let flags = self.capture_flags;
+        let opts = if flags { "-N -F" } else { "-J" };
+        let start = if history { "-S - " } else { "" };
+        let line = format!(
+            "capture-pane -p -e {opts} -a -q -t %{id} ; capture-pane -p -e {opts} {start}-t %{id} ; display-message -p -t %{id} '#{{alternate_on}} #{{cursor_x}} #{{cursor_y}} #{{cursor_flag}} #{{pane_width}} #{{pane_height}} #{{history_limit}} #{{pane_private_modes}}'\n"
+        );
         self.out.extend_from_slice(line.as_bytes());
-        self.reqs.extend([Req::SeedAlt(id), Req::SeedScreen(id), Req::SeedState(id)]);
+        self.reqs.extend([Req::SeedAlt(id), Req::SeedScreen(id), Req::SeedState { id, history, flags }]);
     }
 
     // Loaded history (~5.5 MB per 10,000 lines of a 64-column pane) is
@@ -153,10 +153,29 @@ impl Client {
     }
 }
 
+// A cursor move to each row would turn every soft wrap into a hard break.
+// Let the terminal wrap naturally. tmux's SGR state also spans rows.
+fn replay(v: &mut Vec<u8>, lines: &[Vec<u8>], flags: bool) {
+    let mut wrapped = false;
+    for (i, line) in lines.iter().enumerate() {
+        if i > 0 && !wrapped {
+            v.extend_from_slice(b"\r\n");
+        }
+        let mut text = line.as_slice();
+        if flags && let Some(n) = line.iter().position(|&b| b == b' ') {
+            wrapped = line[..n].contains(&b'W');
+            text = &line[n + 1..];
+        } else {
+            wrapped = false;
+        }
+        v.extend_from_slice(text);
+    }
+    v.extend_from_slice(b"\x1b[0m");
+}
+
 // A seed's replies are in: reset the pane's terminal to the captured
-// screen (the normal one first if an alternate one is up), cursor and modes;
-// the history, if asked for, goes into the scrollback first.
-pub(super) fn apply_seed(p: &mut Pane, state: &str, cell: (u32, u32)) {
+// screen (the normal one first if an alternate one is up), cursor and modes.
+pub(super) fn apply_seed(p: &mut Pane, state: &str, cell: (u32, u32), history: bool, flags: bool) {
     let f: Vec<&str> = state.splitn(8, ' ').collect();
     if f.len() < 7 {
         return;
@@ -170,37 +189,15 @@ pub(super) fn apply_seed(p: &mut Pane, state: &str, cell: (u32, u32)) {
     }
     let seed = std::mem::take(&mut p.seed);
     p.term.write(b"\x1bc");
-    // The history (not behind an alternate screen: tmux can't capture
-    // it there), written from the top line by line, then scrolled off.
-    p.history = false;
-    let history = seed.history.filter(|_| !alt);
-    // As much as tmux keeps (its history-limit), as output adds more.
-    p.term.set_scrollback(if history.is_some() { (num(6) as usize).max(1) } else { 0 });
-    if let Some(lines) = history {
-        let mut v = Vec::new();
-        for l in &lines {
-            v.extend_from_slice(b"\x1b[0m");
-            v.extend_from_slice(l);
-            v.extend_from_slice(b"\x1b[0m\r\n");
-        }
-        p.term.write(&v);
-        let row = p.term.cursor().1;
-        p.term.write(format!("\x1b[{};1H{}", h.max(1), "\n".repeat(row as usize)).as_bytes());
-        p.history = true;
-    }
+    // tmux doesn't expose history behind an alternate screen.
+    p.history = history && !alt;
+    p.term.set_scrollback(if p.history { (num(6) as usize).max(1) } else { 0 });
     let mut v: Vec<u8> = Vec::new();
-    let put = |v: &mut Vec<u8>, lines: &[Vec<u8>]| {
-        for (i, l) in lines.iter().enumerate().take(h as usize) {
-            v.extend_from_slice(format!("\x1b[{};1H\x1b[0m", i + 1).as_bytes());
-            v.extend_from_slice(l);
-        }
-        v.extend_from_slice(b"\x1b[0m");
-    };
     if alt {
-        put(&mut v, &seed.alt);
-        v.extend_from_slice(b"\x1b[?1049h");
+        replay(&mut v, &seed.alt, flags);
+        v.extend_from_slice(b"\x1b[?1049h\x1b[H");
     }
-    put(&mut v, &seed.screen);
+    replay(&mut v, &seed.screen, flags);
     v.extend_from_slice(format!("\x1b[{};{}H", cy + 1, cx + 1).as_bytes());
     if !cursor {
         v.extend_from_slice(b"\x1b[?25l");
@@ -216,4 +213,56 @@ pub(super) fn apply_seed(p: &mut Pane, state: &str, cell: (u32, u32)) {
         v.extend_from_slice(b"\x1b[?7l");
     }
     p.term.write(&v);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::panes::CopyMouse;
+
+    fn client() -> Client {
+        let mut c = Client::new(0, 10, 7, (8, 16), Rc::new(|_| {}));
+        c.reply(Req::CaptureOptions, false, vec![b"capture-pane (capturep) [-aCeFHIJLMNpPqRT]".to_vec()]);
+        let p = c.new_pane((10, 6));
+        c.panes.insert(1, p);
+        c
+    }
+
+    // Let the history arrive mid-drag, then run the release command
+    // without writing the test selection to the system clipboard.
+    #[test]
+    fn drag_across_wrapped_rows() {
+        let mut c = client();
+        c.panes.get_mut(&1).unwrap().term.write(b"top\r\n6a9036727bbb9010c596d9d0\r\n0123456789\r\nlast");
+        c.mouse_in_copy(1, CopyMouse::DragStart, 0, 1);
+        let request = String::from_utf8(c.take_out()).unwrap();
+        assert!(request.contains("capture-pane -p -e -N -F -S - -t %1"));
+        c.feed(b"%begin 1 1 1\n\n%end 1 1 1\n%begin 1 2 1\nW 0123456789\n- top\nW 6a9036727b\nW bb9010c596\n- d9d0 \n- 0123456789\n- last \n%end 1 2 1\n%begin 1 3 1\n0 4 5 1 10 6 2000 7,25\n%end 1 3 1\n");
+        c.mouse_in_copy(1, CopyMouse::Drag, 3, 3);
+        let text = c.with_copy(1, |m, g| {
+            m.drag_release();
+            m.command(g, "copy-pipe-and-cancel", &[]).copy
+        });
+        assert_eq!(text.flatten().as_deref(), Some("6a9036727bbb9010c596d9d0"));
+        let term = &c.panes[&1].term;
+        assert_eq!(term.scrolled().1, 1);
+        assert!(term.read_row(0, 10).wrapped); // history into the visible screen
+        assert!(!term.read_row(5, 10).wrapped); // exactly full, then a real newline
+    }
+
+    #[test]
+    fn hard_breaks_and_backslashes_survive_capture() {
+        let mut c = client();
+        let p = c.panes.get_mut(&1).unwrap();
+        p.seed.screen = ["- ", "- 123456789\\", "- next", "WX abcdefghi\\", "- jkl", "- "].map(|s| s.as_bytes().to_vec()).into();
+        apply_seed(p, "0 0 5 1 10 6 2000 7,25", (8, 16), true, true);
+        c.enter_copy(1, "");
+        let text = c.with_copy(1, |m, g| {
+            m.start_drag(g, 0, 1);
+            m.drag_update(g, 2, 4);
+            m.drag_release();
+            m.command(g, "copy-pipe-and-cancel", &[]).copy
+        });
+        assert_eq!(text.flatten().as_deref(), Some("123456789\\\nnext\nabcdefghi\\jkl"));
+    }
 }

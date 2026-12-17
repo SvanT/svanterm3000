@@ -227,8 +227,11 @@ modes the same): `"+p` pastes the Windows clipboard, yanks and
 `set-clipboard external` don't; the answer to `refresh-client -l` is a
 buffer 5-6 ms later.
 
-Entering loads the pane's whole history (`capture-pane -J`, as tmux's copy
-mode reaches all of it), kept while its window is shown. Measured live
+Entering loads the pane's history and visible screen together. A drag
+copies wrapped text as one line, even across the top of the screen.
+SvanTerm uses the wrap flags from `capture-pane -F` where available
+and `capture-pane -J` otherwise. History stays loaded while its window
+is shown. Measured live
 (`seq | sed`, a 195-column pane): from the key to the position shown, 52 ms
 with 300 lines, 37-65 ms with 10,000 (+16 MB), 158-164 ms with 100,000
 (+162 MB). With 100,000 lines a search keystroke takes 45-145 ms until the
