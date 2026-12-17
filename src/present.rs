@@ -14,7 +14,7 @@ use windows::Win32::UI::WindowsAndMessaging::ScrollDC;
 pub enum Target {
     Gdi(HWND),
     /// Bench: the screen in memory (pixels, width), to compare renderers.
-    #[cfg(feature = "bench")]
+    #[cfg(any(test, feature = "bench"))]
     Memory(Vec<u32>, i32),
 }
 
@@ -33,7 +33,7 @@ impl Target {
     pub fn resize(&mut self, w: i32, h: i32) {
         match self {
             Target::Gdi(_) => {}
-            #[cfg(feature = "bench")]
+            #[cfg(any(test, feature = "bench"))]
             Target::Memory(px, mw) => {
                 px.resize((w * h).max(0) as usize, 0);
                 *mw = w;
@@ -52,7 +52,7 @@ impl Target {
                 ReleaseDC(Some(*hwnd), dc);
                 let _ = GdiFlush();
             },
-            #[cfg(feature = "bench")]
+            #[cfg(any(test, feature = "bench"))]
             Target::Memory(px, mw) => {
                 let (src_top, src_bottom) = ((top - dy).max(top), (bottom - dy).min(bottom));
                 if src_top < src_bottom {
@@ -78,7 +78,7 @@ impl Target {
                 ReleaseDC(Some(*hwnd), dc);
                 let _ = GdiFlush();
             },
-            #[cfg(feature = "bench")]
+            #[cfg(any(test, feature = "bench"))]
             Target::Memory(px, _) => {
                 for r in runs {
                     let n = (r.h * w) as usize;
@@ -94,7 +94,7 @@ impl Target {
     pub fn finish(&mut self) {
         match self {
             Target::Gdi(_) => {}
-            #[cfg(feature = "bench")]
+            #[cfg(any(test, feature = "bench"))]
             Target::Memory(..) => {}
         }
     }
@@ -106,7 +106,7 @@ impl Target {
 
     /// Bench: the screen as last finished, when it isn't the window's own
     /// surface (which GDI can read back).
-    #[cfg(feature = "bench")]
+    #[cfg(any(test, feature = "bench"))]
     pub fn read(&mut self) -> Option<Vec<u32>> {
         match self {
             Target::Gdi(_) => None,

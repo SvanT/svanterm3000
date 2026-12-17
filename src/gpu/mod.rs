@@ -6,7 +6,7 @@
 // What the GPU gets:
 // - cells: 4 x u32 per cell, row by row (only changed rows are uploaded):
 //   glyph (first layer | layer count << 24), text color | flags << 24
-//   (underline 1, strike 2, hollow cursor 4, two cells wide 8), background,
+//   (underline 1, strike 2, two cells wide 8, CursorOverlay << 4), background,
 //   blend table of the text color.
 // - layers: 8 x u32 per glyph layer: left and top from the cell's origin
 //   (i16 each), size, place in the atlas, flags (ClearType 1, linear 2, own

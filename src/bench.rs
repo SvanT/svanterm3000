@@ -543,6 +543,7 @@ fn features(cols: usize) -> Vec<Feature> {
         Feature { name: "cursor block", setup: format!("{}\x1b[2 q\x1b[?25h\x1b[3;10H", rows(&["cursor lines", "under here"])), changes: ["\x1b[3;12H".into(), "\x1b[4;1H".into()], state: same },
         Feature { name: "cursor underline", setup: format!("{}\x1b[4 q\x1b[?25h\x1b[3;10H", rows(&["cursor lines", "under here"])), changes: ["\x1b[3;12H".into(), "\x1b[4;1H".into()], state: same },
         Feature { name: "cursor bar", setup: format!("{}\x1b[6 q\x1b[?25h\x1b[3;10H", rows(&["cursor lines", "under here"])), changes: ["\x1b[3;12H".into(), "\x1b[4;1H".into()], state: same },
+        Feature { name: "cursor changes in place", setup: "\x1b[2 q\x1b[3;10H".into(), changes: ["\x1b[6 q".into(), "\x1b[4 q".into()], state: same },
         Feature { name: "cursor hidden", setup: format!("{}\x1b[?25l\x1b[3;10H", rows(&["cursor lines", "under here"])), changes: ["\x1b[?25h".into(), "\x1b[?25l".into()], state: same },
         Feature {
             name: "cursor unfocused",

@@ -18,7 +18,9 @@ use crate::present::{Lines, Target};
 pub struct Renderer {
     pub w: i32,
     pub h: i32,
-    prev_cursor: Option<(u16, u16)>,
+    prev_cursor: Option<Cursor>,
+    blinking: Option<Cursor>,
+    blink_off: bool,
     pub focused: bool,
     // The link underlined in the last frame: window row, first and last
     // window column.
@@ -104,6 +106,36 @@ macro_rules! add {
     ($self:ident . $field:ident, $t:ident) => {};
 }
 
+// A block is drawn by changing the cell colours. The other shapes are
+// drawn over the text. The overlay values also go to grid.hlsl.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CursorOverlay {
+    None = 0,
+    Hollow = 1,
+    Bar = 2,
+    Underline = 3,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Cursor {
+    x: u16,
+    y: u16,
+    overlay: CursorOverlay,
+}
+
+impl Cursor {
+    fn new(x: u16, y: u16, style: GhosttyCursorStyle, focused: bool) -> Self {
+        let overlay = match style {
+            _ if !focused => CursorOverlay::Hollow,
+            GhosttyCursorStyle_GHOSTTY_CURSOR_STYLE_BAR => CursorOverlay::Bar,
+            GhosttyCursorStyle_GHOSTTY_CURSOR_STYLE_UNDERLINE => CursorOverlay::Underline,
+            GhosttyCursorStyle_GHOSTTY_CURSOR_STYLE_BLOCK_HOLLOW => CursorOverlay::Hollow,
+            _ => CursorOverlay::None,
+        };
+        Self { x, y, overlay }
+    }
+}
+
 struct CellDraw {
     // Looked up just before drawing (null: nothing to draw).
     glyph: *const Glyph,
@@ -118,7 +150,7 @@ struct CellDraw {
     emoji: bool,
     underline: bool,
     strike: bool,
-    hollow_cursor: bool,
+    cursor: CursorOverlay,
 }
 
 // The glyph pointer is only read while drawing, from boxed cache entries.
@@ -154,6 +186,8 @@ impl Renderer {
                 w: 0,
                 h: 0,
                 prev_cursor: None,
+                blinking: None,
+                blink_off: false,
                 focused: true,
                 prev_hover: None,
                 prev_marks: Vec::new(),
@@ -219,7 +253,7 @@ impl Renderer {
 
     /// Bench: a CPU renderer that draws into memory (read() returns it), to
     /// check other renderers against.
-    #[cfg(feature = "bench")]
+    #[cfg(any(test, feature = "bench"))]
     pub fn in_memory() -> Renderer {
         let mut r = Renderer::new(HWND::default());
         r.target = Target::Memory(Vec::new(), 0);
@@ -353,22 +387,31 @@ impl Renderer {
         self.gpu.as_mut().and_then(|g| g.presented()).or_else(|| self.read())
     }
 
-    #[cfg(feature = "bench")]
+    #[cfg(any(test, feature = "bench"))]
     pub fn read(&mut self) -> Option<Vec<u32>> {
-        match self.gpu.as_mut() {
-            Some(g) => Some(g.read(self.last_frame)),
-            None => self.target.read(),
+        #[cfg(feature = "bench")]
+        if let Some(g) = self.gpu.as_mut() {
+            return Some(g.read(self.last_frame));
         }
+        self.target.read()
     }
 
     /// Draw one terminal covering the window (the benchmarks); see
     /// draw_scene.
-    #[cfg(feature = "bench")]
+    #[cfg(any(test, feature = "bench"))]
     pub fn draw(&mut self, term: &Terminal, rs: &mut RenderState, fonts: &mut Fonts, hover: Option<(u16, u16, u16)>, full: bool) {
         let (cols, rows) = term.size();
         let view = PaneView { term, rs, x: 0, y: 0, w: cols, h: rows, sx: 0, sy: 0, fg: None, bg: None, cursor: true, frozen: false, hover, marks: Vec::new() };
         let mut scene = Scene { cols, rows, panes: vec![view], decor: &[], decor_dirty: &mut [], cursor: None, fill: None };
         self.draw_scene(&mut scene, fonts, full);
+    }
+
+    pub fn blinking(&self) -> bool {
+        self.blinking.is_some()
+    }
+
+    pub fn blink_tick(&mut self) {
+        self.blink_off = !self.blink_off;
     }
 
     /// Draw what changed since the last frame and show it: the panes (one
@@ -402,7 +445,8 @@ impl Renderer {
             }
             // Snapshot each pane (not one whose program holds its screen).
             let mut infos: Vec<(GhosttyRenderStateDirty, GhosttyRenderStateColors)> = Vec::with_capacity(scene.panes.len());
-            let mut cur = scene.cursor;
+            let mut cur = scene.cursor.map(|(x, y)| Cursor::new(x, y, GhosttyCursorStyle_GHOSTTY_CURSOR_STYLE_BLOCK, self.focused));
+            let mut blinking = None;
             for p in scene.panes.iter_mut() {
                 if !p.frozen && ghostty_render_state_update(p.rs.raw, p.term.raw()) != GhosttyResult_GHOSTTY_SUCCESS {
                     infos.push((GhosttyRenderStateDirty_GHOSTTY_RENDER_STATE_DIRTY_FALSE, std::mem::zeroed()));
@@ -417,9 +461,15 @@ impl Renderer {
                     let mut cursor: GhosttyRenderStateCursor = std::mem::zeroed();
                     cursor.size = std::mem::size_of::<GhosttyRenderStateCursor>();
                     p.rs.get(GhosttyRenderStateData_GHOSTTY_RENDER_STATE_DATA_CURSOR, &mut cursor);
-                    let (vx, vy) = (cursor.viewport_x.wrapping_sub(p.sx), cursor.viewport_y.wrapping_sub(p.sy));
-                    if cursor.visible && cursor.viewport_has_value && cursor.viewport_x >= p.sx && cursor.viewport_y >= p.sy && vx < p.w && vy < p.h {
-                        cur = Some((p.x + vx, p.y + vy));
+                    if cursor.visible && cursor.viewport_has_value {
+                        let x = cursor.viewport_x.saturating_sub(cursor.wide_tail as u16);
+                        let y = cursor.viewport_y;
+                        if x >= p.sx && y >= p.sy && x - p.sx < p.w && y - p.sy < p.h {
+                            cur = Some(Cursor::new(p.x + (x - p.sx), p.y + (y - p.sy), cursor.visual_style, self.focused));
+                            if self.focused && cursor.blinking {
+                                blinking = cur;
+                            }
+                        }
                     }
                 }
                 let dirty = if p.frozen { GhosttyRenderStateDirty_GHOSTTY_RENDER_STATE_DIRTY_FALSE } else { dirty };
@@ -429,7 +479,15 @@ impl Renderer {
                 }
                 infos.push((dirty, colors));
             }
-            // The text color for a hollow cursor and the color of what no
+            // A moved cursor or a new shape starts visible.
+            if blinking != self.blinking {
+                self.blinking = blinking;
+                self.blink_off = false;
+            }
+            if self.blink_off {
+                cur = None;
+            }
+            // The text color for a cursor overlay and the color of what no
             // pane covers: the scene's, or the (first) terminal's.
             let (def_fg, fill) = match (scene.fill, infos.first()) {
                 (Some(f), _) => (Rgb(0xffffff), Rgb(f)),
@@ -460,8 +518,8 @@ impl Renderer {
             }
             if cur != self.prev_cursor {
                 for c in [cur, self.prev_cursor].into_iter().flatten() {
-                    if (c.1 as usize) < rows {
-                        need[c.1 as usize] = true;
+                    if (c.y as usize) < rows {
+                        need[c.y as usize] = true;
                     }
                 }
             }
@@ -520,7 +578,7 @@ impl Renderer {
             for (p, (_, colors)) in scene.panes.iter_mut().zip(&infos) {
                 let def_fg = p.fg.map_or_else(|| rgb(colors.foreground), Rgb);
                 let def_bg = p.bg.map_or_else(|| rgb(colors.background), Rgb);
-                let ctx = CellCtx { palette: &colors.palette, def_fg, def_bg, cw, focused: self.focused, cur, hover: p.hover };
+                let ctx = CellCtx { palette: &colors.palette, def_fg, def_bg, cw, cur, hover: p.hover };
                 let (top, bottom) = (p.y as usize, (p.y as usize + p.h as usize).min(rows));
                 let (x0, x1) = (p.x as i32 * cw, (p.x as i32 + p.w as i32) * cw);
                 ghostty_render_state_get(p.rs.raw, GhosttyRenderStateData_GHOSTTY_RENDER_STATE_DATA_ROW_ITERATOR, &mut p.rs.rows as *mut _ as *mut c_void);
@@ -579,8 +637,9 @@ impl Renderer {
                         covered[x..(x + span).min(cols)].iter_mut().for_each(|c| *c = true);
                         let px = x as i32 * cw;
                         let (mut fg, mut bg) = (Rgb(d.fg), Rgb(d.bg));
-                        let is_cursor = cur == Some((x as u16, yi as u16));
-                        if is_cursor && self.focused {
+                        let at = cur.filter(|c| (c.x, c.y) == (x as u16, yi as u16));
+                        let cursor = at.map_or(CursorOverlay::None, |c| c.overlay);
+                        if at.is_some() && cursor == CursorOverlay::None {
                             (fg, bg) = (bg, fg);
                         }
                         match rd.runs.last_mut() {
@@ -588,11 +647,10 @@ impl Renderer {
                             _ => rd.runs.push((px, px + cw * span as i32, bg.0)),
                         }
                         let cp = (d.ch > ' ' as u32).then_some(d.ch);
-                        let hollow_cursor = is_cursor && !self.focused;
-                        if cp.is_some() || d.underline || hollow_cursor {
+                        if cp.is_some() || d.underline || cursor != CursorOverlay::None {
                             shade[yi] |= cp.is_some_and(crate::boxdraw::is_shade);
                             let emoji = cp.is_some_and(crate::font::emoji_presentation);
-                            rd.cells.push(CellDraw { glyph: std::ptr::null(), cluster: None, px, span: span as i32, fg, cp, bold: d.bold, emoji, underline: d.underline, strike: false, hollow_cursor });
+                            rd.cells.push(CellDraw { glyph: std::ptr::null(), cluster: None, px, span: span as i32, fg, cp, bold: d.bold, emoji, underline: d.underline, strike: false, cursor });
                         }
                     }
                 }
@@ -694,9 +752,8 @@ struct CellCtx<'a> {
     def_fg: Rgb,
     def_bg: Rgb,
     cw: i32,
-    focused: bool,
     // The cursor and the hovered link, in window cells.
-    cur: Option<(u16, u16)>,
+    cur: Option<Cursor>,
     hover: Option<(u16, u16, u16)>,
 }
 
@@ -771,8 +828,9 @@ unsafe fn read_cells(cells: GhosttyRenderStateRowCells, rd: &mut RowData, ctx: &
                     None => (fg, bg) = (m.fg.map_or(ctx.def_fg, Rgb), m.bg.map_or(ctx.def_bg, Rgb)),
                 }
             }
-            let is_cursor = ctx.cur == Some((wx, y));
-            if is_cursor && ctx.focused {
+            let at = ctx.cur.filter(|c| (c.x, c.y) == (wx, y));
+            let cursor = at.map_or(CursorOverlay::None, |c| c.overlay);
+            if at.is_some() && cursor == CursorOverlay::None {
                 (fg, bg) = (ctx.def_bg, ctx.def_fg);
             }
             if flags & (1 << 2) != 0 {
@@ -813,9 +871,8 @@ unsafe fn read_cells(cells: GhosttyRenderStateRowCells, rd: &mut RowData, ctx: &
             let hovered = ctx.hover.is_some_and(|(r, a, b)| r == y && x >= a && x <= b);
             let underline = (style.flags >> 8) & 7 != 0 || hovered;
             let strike = flags & (1 << 6) != 0;
-            let hollow_cursor = is_cursor && !ctx.focused;
-            if cp.is_some() || underline || strike || hollow_cursor {
-                rd.cells.push(CellDraw { glyph: std::ptr::null(), cluster, px, span, fg, cp, bold, emoji, underline, strike, hollow_cursor });
+            if cp.is_some() || underline || strike || cursor != CursorOverlay::None {
+                rd.cells.push(CellDraw { glyph: std::ptr::null(), cluster, px, span, fg, cp, bold, emoji, underline, strike, cursor });
             }
             x += span as u16;
         }
@@ -1052,7 +1109,7 @@ impl Renderer {
                     Some(c) => fonts.cluster(c, d.bold, d.emoji, d.span as u8),
                     None => d.cp.and_then(|cp| fonts.glyph(cp, d.bold, d.emoji, d.span as u8, variant)),
                 };
-                let flags = d.underline as u32 | (d.strike as u32) << 1 | (d.hollow_cursor as u32) << 2 | ((d.span == 2) as u32) << 3;
+                let flags = d.underline as u32 | (d.strike as u32) << 1 | ((d.span == 2) as u32) << 3 | (d.cursor as u32) << 4;
                 cells.push(crate::gpu::CellIn { col: (d.px / cw) as u32, glyph: g.map_or(std::ptr::null(), |g| g as *const Glyph), fg: d.fg.0, flags });
             }
             gpu.write_row(yi as u32, &rd.runs, &cells, fonts);
@@ -1096,7 +1153,7 @@ fn fingerprint(rd: &RowData, phase: Option<i32>) -> u64 {
         h = mix(h, (x0 as u64) << 48 | (x1 as u64) << 32 | c as u64);
     }
     for d in &rd.cells {
-        let flags = d.span as u64 | (d.bold as u64) << 2 | (d.emoji as u64) << 3 | (d.underline as u64) << 4 | (d.strike as u64) << 5 | (d.hollow_cursor as u64) << 6;
+        let flags = d.span as u64 | (d.bold as u64) << 2 | (d.emoji as u64) << 3 | (d.underline as u64) << 4 | (d.strike as u64) << 5 | (d.cursor as u64) << 6;
         h = mix(h, (d.px as u64) << 40 | flags << 32 | d.fg.0 as u64);
         h = mix(h, d.cp.map_or(u64::MAX, |c| c as u64));
         for &c in d.cluster.iter().flatten() {
@@ -1277,11 +1334,19 @@ fn draw_row(ctx: &RowCtx, c: Canvas, rd: &RowData) {
         if d.strike {
             c.fill(px, py + ch / 2, cw * span, 1, d.fg);
         }
-        if d.hollow_cursor {
-            c.fill(px, py, cw, 1, ctx.def_fg);
-            c.fill(px, py + ch - 1, cw, 1, ctx.def_fg);
-            c.fill(px, py, 1, ch, ctx.def_fg);
-            c.fill(px + cw - 1, py, 1, ch, ctx.def_fg);
+        match d.cursor {
+            CursorOverlay::None => {}
+            CursorOverlay::Bar => c.fill(px, py, (cw + 4) / 5, ch, ctx.def_fg),
+            CursorOverlay::Underline => {
+                let thickness = (ch + 9) / 10;
+                c.fill(px, py + ch - thickness, cw * span, thickness, ctx.def_fg);
+            }
+            CursorOverlay::Hollow => {
+                c.fill(px, py, cw, 1, ctx.def_fg);
+                c.fill(px, py + ch - 1, cw, 1, ctx.def_fg);
+                c.fill(px, py, 1, ch, ctx.def_fg);
+                c.fill(px + cw - 1, py, 1, ch, ctx.def_fg);
+            }
         }
     }
 }

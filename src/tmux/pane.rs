@@ -117,7 +117,7 @@ impl Client {
         let opts = if flags { "-N -F" } else { "-J" };
         let start = if history { "-S - " } else { "" };
         let line = format!(
-            "capture-pane -p -e {opts} -a -q -t %{id} ; capture-pane -p -e {opts} {start}-t %{id} ; display-message -p -t %{id} '#{{alternate_on}} #{{cursor_x}} #{{cursor_y}} #{{cursor_flag}} #{{pane_width}} #{{pane_height}} #{{history_limit}} #{{pane_private_modes}}'\n"
+            "capture-pane -p -e {opts} -a -q -t %{id} ; capture-pane -p -e {opts} {start}-t %{id} ; display-message -p -t %{id} '#{{alternate_on}} #{{cursor_x}} #{{cursor_y}} #{{cursor_flag}} #{{pane_width}} #{{pane_height}} #{{history_limit}} #{{pane_private_modes}} #{{cursor_shape}} #{{cursor_blinking}} #{{cursor-style}}'\n"
         );
         self.out.extend_from_slice(line.as_bytes());
         self.reqs.extend([Req::SeedAlt(id), Req::SeedScreen(id), Req::SeedState { id, history, flags }]);
@@ -176,7 +176,7 @@ fn replay(v: &mut Vec<u8>, lines: &[Vec<u8>], flags: bool) {
 // A seed's replies are in: reset the pane's terminal to the captured
 // screen (the normal one first if an alternate one is up), cursor and modes.
 pub(super) fn apply_seed(p: &mut Pane, state: &str, cell: (u32, u32), history: bool, flags: bool) {
-    let f: Vec<&str> = state.splitn(8, ' ').collect();
+    let f: Vec<&str> = state.split(' ').collect();
     if f.len() < 7 {
         return;
     }
@@ -199,6 +199,21 @@ pub(super) fn apply_seed(p: &mut Pane, state: &str, cell: (u32, u32), history: b
     }
     replay(&mut v, &seed.screen, flags);
     v.extend_from_slice(format!("\x1b[{};{}H", cy + 1, cx + 1).as_bytes());
+    // capture-pane only supplies cells. Restore DECSCUSR even if the
+    // editor hasn't changed mode since we attached or resized the pane.
+    let mut shape = f.get(8).copied().unwrap_or("default");
+    let mut blink = f.get(9) == Some(&"1");
+    if shape == "default" {
+        let style = f.get(10).copied().unwrap_or("default");
+        blink |= style.starts_with("blinking-");
+        shape = style.trim_start_matches("blinking-");
+    }
+    let steady = match shape {
+        "bar" => 6,
+        "underline" => 4,
+        _ => 2,
+    };
+    v.extend_from_slice(format!("\x1b[{} q", steady - i32::from(blink)).as_bytes());
     if !cursor {
         v.extend_from_slice(b"\x1b[?25l");
     }
@@ -226,6 +241,44 @@ mod tests {
         let p = c.new_pane((10, 6));
         c.panes.insert(1, p);
         c
+    }
+
+    #[test]
+    fn cursor_shape_on_attach_and_mode_change() {
+        let mut c = client();
+        let p = c.panes.get_mut(&1).unwrap();
+        let mut fonts = crate::font::Fonts::new(144, None).unwrap();
+        let (w, h) = (fonts.cell_w, fonts.cell_h);
+        let mut r = crate::render::Renderer::in_memory();
+        r.resize(10 * w, 6 * h);
+        // Attach to an editor already in insert mode. Then change only
+        // the cursor, without moving it or touching the row's text.
+        apply_seed(p, "1 0 0 1 10 6 2000 7,25 bar 0 default", (w as u32, h as u32), false, true);
+        let mut draw = |r: &mut crate::render::Renderer, bytes: &[u8]| {
+            p.term.write(bytes);
+            r.draw(&p.term, &mut p.rs, &mut fonts, None, false);
+            let px = r.read().unwrap();
+            let lit = |x: i32, y: i32| px[(y * 10 * w + x) as usize] == 0xffffff;
+            [lit(0, 0), lit(w / 2, h / 2), lit(w - 1, h - 1)]
+        };
+        let bar = [true, false, false];
+        let block = [true; 3];
+        let underline = [false, false, true];
+        assert_eq!(draw(&mut r, b""), bar);
+        assert!(!r.blinking());
+        assert_eq!(draw(&mut r, b"\x1b[2 q"), block);
+        assert_eq!(draw(&mut r, b"\x1b[6 q"), bar);
+        assert_eq!(draw(&mut r, b"\x1b[4 q"), underline);
+        assert_eq!(draw(&mut r, b"\x1b[5 q"), bar);
+        assert!(r.blinking());
+        r.blink_tick();
+        assert_eq!(draw(&mut r, b""), [false; 3]);
+        assert_eq!(draw(&mut r, b"\x1b[0 q"), block);
+        assert!(!r.blinking());
+        r.focused = false;
+        assert_eq!(draw(&mut r, b"\x1b[5 q"), [true, false, true]);
+        assert!(!r.blinking());
+        assert_eq!(draw(&mut r, b"\x1b[?25l"), [false; 3]);
     }
 
     // Let the history arrive mid-drag, then run the release command

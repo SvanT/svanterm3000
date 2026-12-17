@@ -2,7 +2,7 @@
 // draws what render.rs's draw_row would there, in the same order and with
 // the same integer math: the cell's background, then the glyph layers of
 // every cell that can reach this pixel (left to right), each followed by
-// that cell's underline, strike and hollow cursor. See mod.rs for the data.
+// that cell's underline, strike and cursor. See mod.rs for the data.
 
 cbuffer Frame : register(b0) {
     uint cols, rows, cw, ch;
@@ -68,7 +68,12 @@ float4 ps(float4 pos : SV_Position) : SV_Target {
             bool inside = x >= px && x < px + (int)cw * span;
             if ((flags & 1) != 0 && inside && y == py + (int)ch - 2) p = fg;
             if ((flags & 2) != 0 && inside && y == py + (int)(ch / 2)) p = fg;
-            if ((flags & 4) != 0 && x >= px && x < px + (int)cw && (y == py || y == py + (int)ch - 1 || x == px || x == px + (int)cw - 1)) p = rgb(def_fg);
+            uint cursor = flags >> 4;
+            if (cursor != 0 && inside) {
+                if (cursor == 1 && x < px + (int)cw && (y == py || y == py + (int)ch - 1 || x == px || x == px + (int)cw - 1)) p = rgb(def_fg);
+                if (cursor == 2 && x - px < (int)((cw + 4) / 5)) p = rgb(def_fg);
+                if (cursor == 3 && y - py >= (int)(ch - (ch + 9) / 10)) p = rgb(def_fg);
+            }
         }
     }
     return float4(p, 255) / 255.0;

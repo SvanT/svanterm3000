@@ -89,6 +89,7 @@ const COPY_TIMER: usize = 6;
 // window off a disconnected monitor. Check again once things settle.
 const DISPLAY_TIMER: usize = 7;
 const DISPLAY_SETTLE_MS: u32 = 500;
+const CURSOR_TIMER: usize = 8;
 const UNCLOAK_AFTER_MS: u32 = 500;
 const PREWARM_FIRST_MS: u32 = 1;
 const PREWARM_EVERY_MS: u32 = 10;
@@ -344,8 +345,20 @@ impl App {
         #[cfg(feature = "bench")]
         let (s0, m0) = (self.renderer.stats, self.fonts.misses);
         let mut scene = self.panes.scene();
+        let blinking = self.renderer.blinking();
         self.renderer.draw_scene(&mut scene, &mut self.fonts, full);
         drop(scene);
+        // Only a visible, focused cursor that requested blinking needs a timer.
+        if self.renderer.blinking() != blinking {
+            unsafe {
+                let interval = GetCaretBlinkTime();
+                if self.renderer.blinking() && interval != 0 && interval != INFINITE {
+                    SetTimer(Some(self.hwnd), CURSOR_TIMER, interval, None);
+                } else {
+                    let _ = KillTimer(Some(self.hwnd), CURSOR_TIMER);
+                }
+            }
+        }
         #[cfg(feature = "bench")]
         if let Some(t) = self.switched {
             if self.panes.active_pane().and_then(|id| self.panes.term(id)).is_some_and(|t| t.cursor() != (0, 0)) {
@@ -1125,6 +1138,15 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 let paths = clipboard::dropped_files(drop);
                 windows::Win32::UI::Shell::DragFinish(drop);
                 with_app(&mut |app| app.upload_files(paths.clone()));
+                LRESULT(0)
+            }
+            WM_TIMER if wp.0 == CURSOR_TIMER => {
+                with_app(&mut |app| {
+                    if app.renderer.blinking() && !app.held.get() {
+                        app.renderer.blink_tick();
+                        app.request_draw();
+                    }
+                });
                 LRESULT(0)
             }
             WM_TIMER if wp.0 == HOLD_TIMER => {
