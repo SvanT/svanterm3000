@@ -22,6 +22,10 @@ use tokio::sync::mpsc;
 
 pub type WindowId = u64;
 
+// Each tmux client has its own reply queue. Zero is normal mode, or a
+// window that hasn't received its first control-mode Started event yet.
+pub type Generation = u64;
+
 pub enum Command {
     /// A new window: open a shell for it, or run `exec` instead (a tmux
     /// client). `control`: the command is a tmux control client (no pty;
@@ -31,7 +35,7 @@ pub enum Command {
     /// tmux control mode; see Flow): switching modes, after closing every
     /// window's shell.
     Reconnect(bool),
-    Data(WindowId, Vec<u8>),
+    Data(WindowId, Generation, Vec<u8>),
     Resize(WindowId, u16, u16),
     /// Upload (file name, contents) pairs to /tmp/upload-XXXXXXXX/.
     Upload(WindowId, Vec<(String, Vec<u8>)>),
@@ -40,7 +44,7 @@ pub enum Command {
 }
 
 enum ShellCommand {
-    Data(Vec<u8>),
+    Data(Generation, Vec<u8>),
     Resize(u16, u16),
     Upload(Vec<(String, Vec<u8>)>),
 }
@@ -48,7 +52,7 @@ enum ShellCommand {
 pub enum Event {
     Output(Vec<u8>),
     /// Control mode: the command started (output from here on is new).
-    Started,
+    Started(Generation),
     /// Control mode: it ended, why; it's started again 1s later.
     Ended(String),
     /// Remote paths of an upload, in order, or why it failed.
@@ -455,8 +459,8 @@ pub fn spawn(target: Target, forwards: Forwards, control: bool) -> Ssh {
                                 });
                             }
                         }
-                        Command::Data(id, d) => {
-                            windows.get(&id).map(|w| w.send(ShellCommand::Data(d)));
+                        Command::Data(id, generation, d) => {
+                            windows.get(&id).map(|w| w.send(ShellCommand::Data(generation, d)));
                         }
                         Command::Resize(id, c, r) => {
                             windows.get(&id).map(|w| w.send(ShellCommand::Resize(c, r)));
@@ -487,8 +491,12 @@ async fn window_task(
     events: std::sync::mpsc::Sender<Event>,
     wake: Arc<dyn Fn() + Send + Sync>,
 ) {
+    let mut generation = 0;
     loop {
-        let Some(reason) = shell(&conn, exec.as_deref(), control, &mut size, &mut rx, &events, &wake).await else { return };
+        if control {
+            generation += 1;
+        }
+        let Some(reason) = shell(&conn, exec.as_deref(), generation, &mut size, &mut rx, &events, &wake).await else { return };
         let _ = events.send(if control {
             Event::Ended(reason)
         } else {
@@ -505,7 +513,7 @@ async fn window_task(
                     let _ = events.send(Event::Uploaded(Err("not connected".into())));
                     wake();
                 }
-                Some(ShellCommand::Data(_)) => {}
+                Some(ShellCommand::Data(..)) => {}
                 None => return,
             }
         }
@@ -514,6 +522,53 @@ async fn window_task(
 
 // The most output collected into one chunk for the window.
 const MAX_CHUNK: usize = 1 << 20;
+
+// Commands can still be queued while connecting, or while Started waits
+// for the UI. Never send them to a client that won't expect their replies.
+async fn recv_for(rx: &mut mpsc::UnboundedReceiver<ShellCommand>, generation: Generation) -> Option<ShellCommand> {
+    loop {
+        match rx.recv().await {
+            Some(ShellCommand::Data(g, _)) if g != generation => continue,
+            cmd => return cmd,
+        }
+    }
+}
+
+#[cfg(test)]
+#[tokio::test(flavor = "current_thread")]
+async fn resize_during_control_reconnect() {
+    use crate::panes::Panes;
+    let mut client = crate::tmux::Client::new(0, 100, 30, (8, 16), std::rc::Rc::new(|_| {}));
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    client.started();
+    client.take_out();
+    client.ended("connection lost");
+    // While SSH is opening the next channel, Windows changes the grid.
+    client.resize(80, 25, (8, 16));
+    tx.send(ShellCommand::Data(1, client.take_out())).unwrap();
+    client.started();
+    tx.send(ShellCommand::Data(2, client.take_out())).unwrap();
+    drop(tx);
+
+    // Reply in wire order up to list-windows. Even a single extra reply
+    // shifts the queue and leaves the new client without a current pane.
+    let mut n = 0;
+    while let Some(ShellCommand::Data(_, data)) = recv_for(&mut rx, 2).await {
+        let commands = String::from_utf8(data).unwrap();
+        assert!(commands.starts_with("refresh-client -C 80x24\n"));
+        for line in commands.lines() {
+            n += 1;
+            let windows = line.starts_with("list-windows ");
+            let body = if windows { "@0 1 %7 b25e,80x24,0,0,7\n" } else { "" };
+            client.feed(format!("%begin 1 {n} 1\n{body}%end 1 {n} 1\n").as_bytes());
+            if windows {
+                assert_eq!(client.active_pane(), Some(7));
+                return;
+            }
+        }
+    }
+    panic!("missing list-windows");
+}
 
 // A future's output if it's ready without waiting. Used on channel reads,
 // which lose nothing when dropped unfinished (a tokio mpsc receive).
@@ -529,12 +584,13 @@ fn ready_now<F: std::future::Future>(f: F) -> Option<F::Output> {
 async fn shell(
     conn: &Arc<Connection>,
     exec: Option<&str>,
-    control: bool,
+    generation: Generation,
     size: &mut (u16, u16),
     rx: &mut mpsc::UnboundedReceiver<ShellCommand>,
     events: &std::sync::mpsc::Sender<Event>,
     wake: &Arc<dyn Fn() + Send + Sync>,
 ) -> Option<String> {
+    let control = generation != 0;
     let handle = match conn.get().await {
         Ok(h) => h,
         Err(e) => return Some(e),
@@ -558,7 +614,7 @@ async fn shell(
         return Some(format!("ssh: {e}"));
     }
     if control {
-        let _ = events.send(Event::Started);
+        let _ = events.send(Event::Started(generation));
         wake();
     }
     let (mut rd, wr) = ch.split();
@@ -596,8 +652,8 @@ async fn shell(
                     break;
                 }
             }
-            cmd = rx.recv() => match cmd {
-                Some(ShellCommand::Data(d)) => {
+            cmd = recv_for(rx, generation) => match cmd {
+                Some(ShellCommand::Data(_, d)) => {
                     crate::presentlog::mark("ssh-write");
                     if wr.data(&d[..]).await.is_err() {
                         break;

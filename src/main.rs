@@ -168,6 +168,7 @@ struct App {
     renderer: render::Renderer,
     ssh: ssh::Ssh,
     events: Receiver<ssh::Event>,
+    generation: ssh::Generation,
     cols: u16,
     rows: u16,
     high_surrogate: Option<u16>,
@@ -312,7 +313,7 @@ impl App {
         let out = self.panes.take_out();
         if !out.is_empty() {
             crate::presentlog::mark("send");
-            self.ssh.send(ssh::Command::Data(self.id, out));
+            self.ssh.send(ssh::Command::Data(self.id, self.generation, out));
         }
     }
 
@@ -498,8 +499,9 @@ impl App {
                     trace!(parsed(chunk.len(), t0.elapsed()));
                     any = true;
                 }
-                ssh::Event::Started => {
+                ssh::Event::Started(generation) => {
                     trace!(mark("started".into()));
+                    self.generation = generation;
                     self.panes.started();
                     any = true;
                 }
@@ -972,6 +974,7 @@ impl App {
         let at = unsafe { attach(&self.ssh, self.id, self.hwnd.0 as isize, control, exec, self.cols, self.rows, cell) };
         self.panes = at.panes;
         self.events = at.events;
+        self.generation = 0;
         self.wake_pending = at.wake_pending;
         self.held = at.held;
         self.hold_since = at.hold_since;
@@ -1512,7 +1515,7 @@ unsafe fn attach(ssh: &ssh::Ssh, id: ssh::WindowId, h: isize, control: bool, exe
             cols,
             rows,
             ghostty::Effects {
-                reply: Box::new(move |d: &[u8]| reply_ssh.send(ssh::Command::Data(id, d.to_vec()))),
+                reply: Box::new(move |d: &[u8]| reply_ssh.send(ssh::Command::Data(id, 0, d.to_vec()))),
                 clipboard_write: Box::new(move |text: &str| clipboard::set_text(HWND(h as *mut _), text)),
                 clipboard_read: Box::new(move || clipboard::get_text(HWND(h as *mut _))),
                 render_hold: Box::new(move |on: bool| {
@@ -1577,6 +1580,7 @@ unsafe fn init_window(hwnd: HWND, ssh: ssh::Ssh, id: ssh::WindowId, control: boo
                     renderer,
                     ssh,
                     events: at.events,
+                    generation: 0,
                     cols,
                     rows,
                     high_surrogate: None,
@@ -1626,7 +1630,10 @@ fn resize_after_undocking() {
         let hwnd = CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!("SVTEST-resize"), WS_POPUP, 0, 0, 3840, 2070, None, None, None, None).unwrap();
         let (ssh, mut commands) = ssh::Ssh::test_channel();
         assert!(init_window(hwnd, ssh, 1, true, None));
-        assert!(matches!(commands.try_recv(), Ok(ssh::Command::Open { .. })));
+        let ssh::Command::Open { events, .. } = commands.try_recv().unwrap() else { panic!("missing open") };
+        events.send(ssh::Event::Started(1)).unwrap();
+        wndproc(hwnd, WM_APP_OUTPUT, WPARAM(0), LPARAM(0));
+        assert!(matches!(commands.try_recv(), Ok(ssh::Command::Data(1, 1, _))));
         let key = hwnd.0 as isize;
         let (cw, ch) = APPS.with(|apps| {
             let apps = apps.borrow();
@@ -1644,7 +1651,7 @@ fn resize_after_undocking() {
                 assert_eq!((app.cols, app.rows), (cols, rows));
             });
             assert!(matches!(commands.try_recv(), Ok(ssh::Command::Resize(1, c, r)) if (c, r) == (cols, rows)));
-            let ssh::Command::Data(1, data) = commands.try_recv().unwrap() else { panic!("missing tmux resize") };
+            let ssh::Command::Data(1, 1, data) = commands.try_recv().unwrap() else { panic!("missing tmux resize") };
             assert!(data.starts_with(format!("refresh-client -C {cols}x{}\n", rows - 1).as_bytes()));
         };
         check(196, 55, WM_DISPLAYCHANGE, 0);
@@ -1657,6 +1664,11 @@ fn resize_after_undocking() {
         check(100, 40, WM_TIMER, DISPLAY_TIMER);
         wndproc(hwnd, WM_SIZE, WPARAM(0), LPARAM(3840 | (2070 << 16)));
         assert!(commands.try_recv().is_err());
+        // A reconnect sends the latest size again, on the new client.
+        events.send(ssh::Event::Started(3)).unwrap();
+        wndproc(hwnd, WM_APP_OUTPUT, WPARAM(0), LPARAM(0));
+        let ssh::Command::Data(1, 3, data) = commands.try_recv().unwrap() else { panic!("missing tmux restart") };
+        assert!(data.starts_with(b"refresh-client -C 100x39\n"));
         APPS.with(|apps| apps.borrow_mut().remove(&key));
         DestroyWindow(hwnd).unwrap();
     }
