@@ -32,5 +32,5 @@ opt-level = 3
 # skia-safe's D3D types come from this version of the windows crate.
 [dependencies.windows62]
 package = "windows"
-version = "0.62"
+version = "0.101"
 features = ["Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D12", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common"]
