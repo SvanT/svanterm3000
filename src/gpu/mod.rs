@@ -17,8 +17,7 @@
 //
 // Backends (one per graphics API) only move these to the GPU, draw, and
 // present: see Backend.
-use crate::font::{Fonts, Glyph, Lut};
-use std::collections::HashMap;
+use crate::font::{Fonts, Glyph, IdMap, Lut};
 
 pub mod d3d11;
 mod present11;
@@ -123,12 +122,12 @@ pub struct Grid {
     #[cfg_attr(not(feature = "bench"), allow(dead_code))]
     pub name: String,
     // Each glyph's layers, as the cell's glyph word.
-    glyphs: HashMap<*const Glyph, u32>,
+    glyphs: IdMap<u32>,
     layers: usize,
     // Shelf packing of the atlas, and its height now.
     shelf: (u32, u32, u32), // x, y, height of the current shelf
     atlas_rows: u32,
-    luts: HashMap<u32, u32>,
+    luts: IdMap<u32>,
     lut_count: u32,
     // When the atlas (its height in use), the layers or the blend tables
     // reach these, everything is cleared and drawn again (see nearly_full).
@@ -136,8 +135,8 @@ pub struct Grid {
     reach: (u32, u32),
     cols: u32,
     rows: u32,
-    row_cells: Vec<[u32; 4]>,
-    // Rows written since the last draw.
+    // Changed rows packed in the same order as their row numbers.
+    pending_cells: Vec<[u32; 4]>,
     dirty: Vec<u32>,
 }
 
@@ -258,17 +257,17 @@ impl Grid {
         let mut g = Grid {
             backend,
             name: name.to_string(),
-            glyphs: HashMap::new(),
+            glyphs: IdMap::default(),
             layers: 0,
             shelf: (0, 0, 0),
             atlas_rows: 0,
-            luts: HashMap::new(),
+            luts: IdMap::default(),
             lut_count: 0,
             limits: Self::limits(),
             reach: (0, 1),
             cols: 0,
             rows: 0,
-            row_cells: Vec::new(),
+            pending_cells: Vec::new(),
             dirty: Vec::new(),
         };
         g.add_lut_rows(&Lut::linear());
@@ -353,17 +352,18 @@ impl Grid {
     }
 
     fn lut(&mut self, color: u32, fonts: &Fonts) -> u32 {
-        if let Some(&id) = self.luts.get(&color) {
+        if let Some(&id) = self.luts.get(&u64::from(color)) {
             return id;
         }
         let id = if self.lut_count < MAX_LUTS { self.add_lut_rows(&Lut::new(color, &fonts.blend)) } else { 0 };
-        self.luts.insert(color, id);
+        self.luts.insert(u64::from(color), id);
         id
     }
 
     // The glyph's layers on the GPU (uploaded on first use).
     fn glyph(&mut self, g: &Glyph, span: u32, fonts: &Fonts) -> u32 {
-        if let Some(&word) = self.glyphs.get(&(g as *const Glyph)) {
+        let key = std::ptr::from_ref(g).addr() as u64;
+        if let Some(&word) = self.glyphs.get(&key) {
             return word;
         }
         let (cw, first) = (fonts.cell_w, self.layers);
@@ -429,19 +429,20 @@ impl Grid {
         self.backend.write_layers(first, &out);
         self.layers += out.len();
         let word = if out.is_empty() { 0 } else { first as u32 | (out.len() as u32) << 24 };
-        self.glyphs.insert(g as *const Glyph, word);
+        self.glyphs.insert(key, word);
         word
     }
 
-    /// Upload one row: its background runs (x0, x1, color) and its cells.
+    /// Pack one row: its background runs (x0, x1, color) and its cells.
     pub fn write_row(&mut self, y: u32, runs: &[(i32, i32, u32)], cells: &[CellIn], fonts: &Fonts) {
         if y >= self.rows {
             return;
         }
         let (cols, cw) = (self.cols as usize, fonts.cell_w);
-        let mut row = std::mem::take(&mut self.row_cells);
-        row.clear();
-        row.resize(cols, [0; 4]);
+        let mut pending = std::mem::take(&mut self.pending_cells);
+        let start = pending.len();
+        pending.resize(start + cols, [0; 4]);
+        let row = &mut pending[start..];
         for &(x0, x1, c) in runs {
             let (a, b) = ((x0 / cw) as usize, ((x1 + cw - 1) / cw) as usize);
             for cell in row.iter_mut().take(b.min(cols)).skip(a) {
@@ -464,9 +465,20 @@ impl Grid {
             row[col][1] = c.fg | c.flags << 24;
             row[col][3] = lut;
         }
-        self.backend.write_cells(y as usize * cols, &row);
-        self.row_cells = row;
+        self.pending_cells = pending;
         self.dirty.push(y);
+    }
+
+    /// One D3D update per contiguous run, without uploading unchanged gaps.
+    pub fn upload_rows(&mut self) {
+        let cols = self.cols as usize;
+        let mut cells = self.pending_cells.as_slice();
+        for rows in self.dirty.chunk_by(|a, b| *b == *a + 1) {
+            let (run, rest) = cells.split_at(rows.len() * cols);
+            self.backend.write_cells(rows[0] as usize * cols, run);
+            cells = rest;
+        }
+        self.pending_cells.clear();
     }
 
     /// Draw and present: only the rows written since the last draw changed,

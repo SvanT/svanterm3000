@@ -120,9 +120,13 @@ impl Comp {
             };
             surf.SetAlphaMode(DXGI_ALPHA_MODE_IGNORE).ok()?;
             surf.SetColorSpace(DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709).ok()?;
-            mgr.EnablePresentStatisticsKind(PresentStatisticsKind_IndependentFlipFrame, 1).ok()?;
-            mgr.EnablePresentStatisticsKind(PresentStatisticsKind_CompositionFrame, 1).ok()?;
-            mgr.EnablePresentStatisticsKind(PresentStatisticsKind_PresentStatus, 1).ok()?;
+            // Only the bench log consumes these reports. Buffer availability
+            // and device loss have their own signals.
+            if crate::presentlog::enabled() {
+                mgr.EnablePresentStatisticsKind(PresentStatisticsKind_IndependentFlipFrame, 1).ok()?;
+                mgr.EnablePresentStatisticsKind(PresentStatisticsKind_CompositionFrame, 1).ok()?;
+                mgr.EnablePresentStatisticsKind(PresentStatisticsKind_PresentStatus, 1).ok()?;
+            }
             let lost_event = mgr.GetLostEvent().ok()?;
             let ctx = dev.GetImmediateContext().ok()?;
             Some(Comp { dev: dev.clone(), ctx, mgr, surf, dcomp: Some(dcomp), handle, bufs: Vec::new(), current: None, frames: 0, lost_event })
@@ -168,6 +172,9 @@ impl Comp {
     // What Windows reported about the presents so far: S lines and marks
     // for the present log.
     fn statistics(&mut self) {
+        if !crate::presentlog::enabled() {
+            return;
+        }
         unsafe {
             while let Ok(st) = self.mgr.GetNextPresentStatistics() {
                 let id = st.GetPresentId();
@@ -239,10 +246,10 @@ impl Presenter for Comp {
             // done, which this doesn't send to the GPU itself.
             self.ctx.OMSetRenderTargets(None, None);
             self.ctx.Flush();
-            let id = self.mgr.GetNextPresentId();
+            let id = crate::presentlog::enabled().then(|| self.mgr.GetNextPresentId());
             // Present submits the frame to the driver right here (~0.5 ms).
             let r = self.surf.SetBuffer(&self.bufs[i].buf).and_then(|_| self.mgr.Present());
-            if r.is_ok() {
+            if let Some(id) = id && r.is_ok() {
                 crate::presentlog::present_numbered(crate::presentlog::now(), id);
             }
             r
@@ -279,9 +286,7 @@ impl Drop for Comp {
     fn drop(&mut self) {
         // Bench: the last presents' reports into the present log (they're
         // otherwise read at the next present, which won't come).
-        if crate::presentlog::enabled() {
-            self.statistics();
-        }
+        self.statistics();
         // Take the visual off the window: GDI can draw it again.
         if let Some((dc, target, _)) = self.dcomp.take() {
             unsafe {

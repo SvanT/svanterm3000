@@ -552,6 +552,15 @@ fn features(cols: usize) -> Vec<Feature> {
             state: [(None, false, None), (None, true, None), (None, false, None)],
         },
         Feature {
+            name: "separate runs of changed rows",
+            setup: rows(&["one", "two", "keep this row", "four", "five", "six"]),
+            changes: [
+                "\x1b[2;1HONE\x1b[3;1HTWO\x1b[5;1HFOUR\x1b[6;1HFIVE".into(),
+                "\x1b[3;1H\x1b[2K\x1b[6;1H\x1b[2K\x1b[7;1HSIX".into(),
+            ],
+            state: same,
+        },
+        Feature {
             name: "selection",
             setup: rows(&["select some of this line", "and all of this one", "and the start of this"]),
             changes: [String::new(), String::new()],

@@ -12,6 +12,7 @@ path = "src/main.rs"
 [dependencies]
 base64 = "0.23"
 hmac = "0.13"
+memchr = "2"
 png = "0.18"
 # Since 0.66 algorithms are crate features; with default-features off
 # (ring as the crypto backend) only what src/ssh.rs offers: the

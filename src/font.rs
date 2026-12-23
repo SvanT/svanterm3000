@@ -28,7 +28,7 @@ pub fn emoji_presentation(cp: u32) -> bool {
         (0x2753, 0x2755), (0x2757, 0x2757), (0x2795, 0x2797), (0x27B0, 0x27B0), (0x27BF, 0x27BF),
         (0x2B1B, 0x2B1C), (0x2B50, 0x2B50), (0x2B55, 0x2B55),
     ];
-    cp >= 0x1F000 || RANGES.iter().any(|&(a, b)| cp >= a && cp <= b)
+    cp >= 0x1F000 || (cp >= RANGES[0].0 && RANGES.iter().any(|&(a, b)| cp >= a && cp <= b))
 }
 
 /// One coverage mask; a color glyph (emoji) is several, drawn in order.
@@ -157,7 +157,7 @@ pub struct Fonts {
     baseline: f32,
     // Boxed so a glyph never moves: the renderer keeps pointers to them
     // while drawing rows on several threads.
-    cache: HashMap<u64, Option<Box<Glyph>>, BuildHasherDefault<IdHasher>>,
+    cache: IdMap<Option<Box<Glyph>>>,
     // Graphemes of several codepoints, shaped (made on first use).
     clusters: HashMap<(Box<[u32]>, bool, u8), Option<Box<Glyph>>>,
     collection: IDWriteFontCollection,
@@ -168,11 +168,12 @@ pub struct Fonts {
     shaper: Option<crate::shape::Shaper>,
 }
 
-// The glyph cache's keys are already unique u64s (codepoint and flags), so
-// they need no hashing beyond a multiply to spread them; the default
-// SipHash was a measurable part of drawing every cell.
+// The font and GPU caches use integer IDs. Spread the high bits down
+// too: glyph addresses are aligned, and colors often end in zero bytes.
+pub(crate) type IdMap<V> = HashMap<u64, V, BuildHasherDefault<IdHasher>>;
+
 #[derive(Default)]
-struct IdHasher(u64);
+pub(crate) struct IdHasher(u64);
 
 impl Hasher for IdHasher {
     fn finish(&self) -> u64 {
@@ -182,7 +183,7 @@ impl Hasher for IdHasher {
         unreachable!("only u64 keys")
     }
     fn write_u64(&mut self, v: u64) {
-        self.0 = v.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        self.0 = v.wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_right(24);
     }
 }
 

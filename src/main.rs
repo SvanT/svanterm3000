@@ -351,7 +351,6 @@ impl App {
         crate::presentlog::mark("app-draw");
         self.last_draw = Instant::now();
         self.draw_due = false;
-        trace!(drawn());
         #[cfg(feature = "bench")]
         let t0 = Instant::now();
         #[cfg(feature = "bench")]
@@ -359,6 +358,7 @@ impl App {
         let mut scene = self.panes.scene();
         let blinking = self.renderer.blinking();
         self.renderer.draw_scene(&mut scene, &mut self.fonts, full);
+        trace!(drawn());
         drop(scene);
         // Only a visible, focused cursor that requested blinking needs a timer.
         if self.renderer.blinking() != blinking {

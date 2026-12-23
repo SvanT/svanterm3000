@@ -307,7 +307,9 @@ target\release\svanterm3000.exe --bench-fonts fonts.txt
 (parsing, snapshot, reading cells, moves, drawing text, copying to the
 window) for a full screen of dense text, a full screen of code, a one-line
 scroll, a scrolling tmux pane and typing. After each it reads the window back
-and compares it with a full redraw, which must differ by 0 pixels.
+and compares it with a full redraw, which must differ by 0 pixels. For
+D3D11, `text` includes glyph lookup and cell uploads. `blit` covers the GPU
+draw and present calls, including any wait for a free buffer.
 `--bench-features` checks the renderer (`SVRENDERER`) against the CPU
 renderer, pixel for pixel, on screens of emoji, CJK, box drawing, every text
 style, cursors, selection and link hover, each drawn in full and changed
@@ -323,7 +325,8 @@ ClearType settings and the cost of building fonts. In a bench build,
 `SVDUMP=<file>` also records everything the server sends, and
 `SVTRACE=<folder>` writes a file per run when the window closes: for each
 `,` typed (the latency probe's key), how long its echo took to arrive and
-then to be drawn, and counts of how draws came about, plus MB parsed, parse
+then until the draw call returns. This excludes the wait for the display
+to show the frame. The trace also records draw counts, MB parsed, parse
 and draw time. Set it before running `tools\latency\ab.ps1` on bench builds.
 `SVPRESENTLOG=<file>` logs frames, presents, when they reached the screen,
 vblanks and every draw over 2.5 ms (`tools\latency\screen.ps1` reads it),

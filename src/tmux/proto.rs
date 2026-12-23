@@ -3,6 +3,7 @@
 // notification (%output, %layout-change, ...). Commands go the other way as
 // lines of tmux command syntax.
 
+use memchr::memchr;
 use std::borrow::Cow;
 
 /// One line from the server, as far as framing is concerned.
@@ -89,13 +90,16 @@ fn id(s: &str, sigil: char) -> Option<u32> {
 
 /// %output data: characters below space and backslash come as \ooo.
 fn unescape(s: &[u8]) -> Cow<'_, [u8]> {
-    if !s.contains(&b'\\') {
-        return Cow::Borrowed(s);
-    }
+    let Some(mut i) = memchr(b'\\', s) else { return Cow::Borrowed(s) };
     let mut out = Vec::with_capacity(s.len());
-    let mut i = 0;
+    // Most output is literal, with a pair of escapes at each line break.
+    out.extend_from_slice(&s[..i]);
     while i < s.len() {
-        if s[i] == b'\\' && i + 4 <= s.len() && s[i + 1..i + 4].iter().all(|c| (b'0'..=b'7').contains(c)) {
+        if s[i] != b'\\' {
+            let n = memchr(b'\\', &s[i..]).unwrap_or(s.len() - i);
+            out.extend_from_slice(&s[i..i + n]);
+            i += n;
+        } else if i + 4 <= s.len() && s[i + 1..i + 4].iter().all(|c| (b'0'..=b'7').contains(c)) {
             out.push((s[i + 1] - b'0') << 6 | (s[i + 2] - b'0') << 3 | (s[i + 3] - b'0'));
             i += 4;
         } else {
@@ -163,11 +167,11 @@ impl Lines {
     pub fn feed(&mut self, data: &[u8], mut f: impl FnMut(&[u8])) {
         let mut rest = data;
         if !self.partial.is_empty() {
-            match rest.iter().position(|&b| b == b'\n') {
+            match memchr(b'\n', rest) {
                 Some(n) => {
                     self.partial.extend_from_slice(&rest[..n]);
-                    let line = std::mem::take(&mut self.partial);
-                    f(strip_cr(&line));
+                    f(strip_cr(&self.partial));
+                    self.partial.clear();
                     rest = &rest[n + 1..];
                 }
                 None => {
@@ -176,7 +180,7 @@ impl Lines {
                 }
             }
         }
-        while let Some(n) = rest.iter().position(|&b| b == b'\n') {
+        while let Some(n) = memchr(b'\n', rest) {
             f(strip_cr(&rest[..n]));
             rest = &rest[n + 1..];
         }
@@ -250,6 +254,24 @@ mod tests {
         assert_eq!(unescape(br"\\"), br"\\".to_vec()); // not an escape
         assert_eq!(unescape(br"\01"), br"\01".to_vec()); // too short
         assert_eq!(unescape(br"x\033"), b"x\x1b".to_vec());
+        assert_eq!(unescape(br"\015\012a\134\bad\033[0m\"), b"\r\na\\\\bad\x1b[0m\\".to_vec());
+    }
+
+    #[test]
+    fn output_across_chunks() {
+        let text = "plain text ".repeat(512);
+        let wire = format!("%extended-output %2 1 : {text}\\015\\012\r\n%output %2 \\033[0m{text}\n");
+        for size in [1, 17, 4096, wire.len()] {
+            let mut lines = Lines::default();
+            let mut got = Vec::new();
+            for chunk in wire.as_bytes().chunks(size) {
+                lines.feed(chunk, |line| match parse(line) {
+                    Line::Output { pane: 2, data, .. } => got.extend_from_slice(&data),
+                    other => panic!("unexpected line: {other:?}"),
+                });
+            }
+            assert_eq!(got, format!("{text}\r\n\x1b[0m{text}").as_bytes());
+        }
     }
 
     #[test]

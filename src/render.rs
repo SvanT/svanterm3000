@@ -77,7 +77,7 @@ pub struct Stats {
     pub text: std::time::Duration,
     /// Moving rows whose pixels are already on screen elsewhere.
     pub moves: std::time::Duration,
-    /// Copying the changed rows to the window (or scrolling it).
+    /// Copying the changed rows to the window, or GPU draw and present.
     pub blit: std::time::Duration,
     /// Rows drawn, and rows moved instead of drawn.
     pub rows: u32,
@@ -858,7 +858,15 @@ unsafe fn read_cells(cells: GhosttyRenderStateRowCells, rd: &mut RowData, ctx: &
             let mut cp = None;
             let mut cluster = None;
             let mut emoji = false;
-            if len > 0 && flags & (1 << 5) == 0 {
+            if len == 1 && flags & (1 << 5) == 0 {
+                // The raw cell already holds a single codepoint. Only a
+                // grapheme cluster needs a separate buffer.
+                let mut c = 0u32;
+                ghostty_cell_get(raw, GhosttyCellData_GHOSTTY_CELL_DATA_CODEPOINT, &mut c as *mut _ as *mut c_void);
+                cp = Some(c);
+                emoji = crate::font::emoji_presentation(c);
+                shade |= crate::boxdraw::is_shade(c);
+            } else if len > 1 && flags & (1 << 5) == 0 {
                 let mut cps = [0u32; 16];
                 let mut buf = GhosttyCodepointBuffer { ptr: cps.as_mut_ptr(), cap: cps.len(), len: 0 };
                 ghostty_render_state_row_cells_get(cells, GhosttyRenderStateRowCellsData_GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_BUF, &mut buf as *mut _ as *mut c_void);
@@ -1121,11 +1129,14 @@ impl Renderer {
                 self.stats.rows += 1;
             }
         }
+        gpu.upload_rows();
         self.last_frame = crate::gpu::Frame { cw: cw as u32, ch: ch as u32, def_bg: def_bg.0, def_fg: def_fg.0, width: self.w as u32, height: self.h as u32, ..Default::default() };
-        if changed {
-            gpu.draw(self.last_frame, full);
-        }
         add!(self.text, t_text);
+        if changed {
+            mark!(t_blit);
+            gpu.draw(self.last_frame, full);
+            add!(self.blit, t_blit);
+        }
     }
 }
 
