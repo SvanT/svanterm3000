@@ -8,7 +8,7 @@ use std::collections::HashSet;
 use std::rc::Rc;
 use std::time::Instant;
 use super::layout::Rect;
-use super::{Client, Pane, Req, Seed, SeedPart, clipboard_set};
+use super::{Client, Pane, Req, Seed, SeedPart, clipboard_set, reply_lines};
 
 impl Client {
     // Make, resize or drop pane terminals to match the windows' layouts.
@@ -89,7 +89,7 @@ impl Client {
             term,
             rs: RenderState::new(),
             size,
-            seeding: 0,
+            seeding: None,
             recent: 0,
             pausing: false,
             seed: Seed::default(),
@@ -116,7 +116,9 @@ impl Client {
     // together: a line can wrap across the boundary between the two.
     pub(super) fn seed_with(&mut self, id: u32, history: bool) {
         let Some(p) = self.panes.get_mut(&id) else { return };
-        p.seeding += 1;
+        self.seed_serial += 1;
+        p.seeding = Some(self.seed_serial);
+        p.seed = Seed::default();
         // -F marks wrapped rows and lets -N retain coloured empty cells.
         // Older tmux can join the lines itself (-J implies trimming).
         let flags = self.capture_flags;
@@ -125,7 +127,7 @@ impl Client {
         let line = format!(
             "capture-pane -p -e {opts} -a -q -t %{id} ; capture-pane -p -e {opts} {start}-t %{id} ; display-message -p -t %{id} '#{{alternate_on}} #{{cursor_x}} #{{cursor_y}} #{{cursor_flag}} #{{pane_width}} #{{pane_height}} #{{history_limit}} #{{pane_private_modes}} #{{cursor_shape}} #{{cursor_blinking}} #{{cursor-style}} #{{scroll_region_upper}} #{{scroll_region_lower}} #{{alternate_saved_x}} #{{alternate_saved_y}} #{{pane_tabs}}'"
         );
-        self.send(&line, Req::Seed { id, history, flags, part: SeedPart::Alternate });
+        self.send(&line, Req::Seed { id, serial: self.seed_serial, history, flags, part: SeedPart::Alternate });
     }
 
     // Loaded history (~5.5 MB per 10,000 lines of a 64-column pane) is
@@ -134,7 +136,7 @@ impl Client {
     pub(super) fn drop_hidden_history(&mut self) {
         let shown = self.shown();
         for (id, p) in self.panes.iter_mut() {
-            if p.history && p.seeding == 0 && p.copy.is_none() && !shown.contains(id) {
+            if p.history && p.seeding.is_none() && p.copy.is_none() && !shown.contains(id) {
                 p.term.scroll_to_bottom();
                 p.term.set_scrollback(0);
                 p.history = false;
@@ -158,14 +160,14 @@ impl Client {
 
 // A cursor move to each row would turn every soft wrap into a hard break.
 // Let the terminal wrap naturally. tmux's SGR state also spans rows.
-fn replay<'a>(v: &mut Vec<u8>, lines: &'a [Vec<u8>], flags: bool, pending: Option<usize>) -> Option<&'a [u8]> {
+fn replay(v: &mut Vec<u8>, lines: &[u8], flags: bool, width: u16, pending: Option<usize>) -> Option<std::ops::Range<usize>> {
     let mut wrapped = false;
     let mut last = None;
-    for (i, line) in lines.iter().enumerate() {
+    for (i, line) in reply_lines(lines).enumerate() {
         if i > 0 && !wrapped {
             v.extend_from_slice(b"\r\n");
         }
-        let mut text = line.as_slice();
+        let mut text = line;
         if flags && let Some(n) = line.iter().position(|&b| b == b' ') {
             wrapped = line[..n].contains(&b'W');
             text = &line[n + 1..];
@@ -175,9 +177,24 @@ fn replay<'a>(v: &mut Vec<u8>, lines: &'a [Vec<u8>], flags: bool, pending: Optio
         if pending == Some(i) {
             // Save the pen at the start of the row for its final replay.
             v.extend_from_slice(b"\x1b7");
-            last = Some(text);
         }
-        v.extend_from_slice(text);
+        let start = v.len();
+        // A resize resets tmux's tab stops but old tabs keep their widths.
+        // A full row with one tab and otherwise plain ASCII tells us exactly
+        // how many columns the tab occupied, even after the stops changed.
+        if wrapped && text.len() <= width as usize
+            && let Some(tab) = memchr::memchr(b'\t', text)
+            && text[..tab].iter().chain(&text[tab + 1..]).all(|b| matches!(b, b' '..=b'~'))
+        {
+            v.extend_from_slice(&text[..tab]);
+            v.resize(v.len() + (width as usize - text.len() + 1), b' ');
+            v.extend_from_slice(&text[tab + 1..]);
+        } else {
+            v.extend_from_slice(text);
+        }
+        if pending == Some(i) {
+            last = Some(start..v.len());
+        }
     }
     v.extend_from_slice(b"\x1b[0m");
     if last.is_some() {
@@ -205,7 +222,7 @@ pub(super) fn apply_seed(p: &mut Pane, state: &str, cell: (u32, u32), history: b
     // tmux doesn't expose history behind an alternate screen.
     p.history = history && !alt;
     p.term.set_scrollback(if p.history { (num(6) as usize).max(1) } else { 0 });
-    let mut v: Vec<u8> = Vec::new();
+    let mut v = Vec::with_capacity(seed.screen.len() + seed.alt.len() + 128);
     // capture-pane can contain literal tabs. Install custom stops first.
     if let Some(tabs) = f.get(15) {
         let stops = tabs.split(',').filter_map(|s| s.parse::<u16>().ok()).filter(|&x| x < w);
@@ -218,7 +235,7 @@ pub(super) fn apply_seed(p: &mut Pane, state: &str, cell: (u32, u32), history: b
         }
     }
     if alt {
-        replay(&mut v, &seed.alt, flags, None);
+        replay(&mut v, &seed.alt, flags, w, None);
         // 1049 saves this position for when the editor exits.
         if let (Some(x), Some(y)) = (f.get(13).and_then(|s| s.parse::<u16>().ok()), f.get(14).and_then(|s| s.parse::<u16>().ok()))
             && x < w && y < h
@@ -229,8 +246,8 @@ pub(super) fn apply_seed(p: &mut Pane, state: &str, cell: (u32, u32), history: b
     }
     // With -F each captured line is a physical row, including any history.
     let pending = (flags && cx == w as u32 && cy < h as u32)
-        .then(|| seed.screen.len().saturating_sub(h as usize) + cy as usize);
-    let wrap_row = replay(&mut v, &seed.screen, flags, pending);
+        .then(|| memchr::memchr_iter(b'\n', &seed.screen).count().saturating_sub(h as usize) + cy as usize);
+    let wrap_row = replay(&mut v, &seed.screen, flags, w, pending);
     // tmux reports zero-based margins and an absolute cursor. Both DECSTBM
     // and origin mode home the cursor, so position it after restoring them.
     let mut row = cy;
@@ -274,13 +291,12 @@ pub(super) fn apply_seed(p: &mut Pane, state: &str, cell: (u32, u32), history: b
         // CUP clamps to the last cell and clears pending wrap. Printing the
         // full row leaves the next character ready to wrap naturally.
         v.extend_from_slice(format!("\x1b[{};1H", row + 1).as_bytes());
-        v.extend_from_slice(text);
+        v.extend_from_within(text);
         v.extend_from_slice(b"\x1b[0m");
     } else {
         v.extend_from_slice(format!("\x1b[{};{}H", row + 1, cx + 1).as_bytes());
     }
-    // Free the captured lines before the terminal allocates scrollback
-    // for the same text (up to 100,000 separate allocations here).
+    // Free the capture before the terminal allocates scrollback.
     drop(seed);
     p.term.write(&v);
 }
@@ -292,7 +308,7 @@ mod tests {
 
     fn client() -> Client {
         let mut c = Client::new(0, 10, 7, (8, 16), Rc::new(|_| {}));
-        c.reply(Req::CaptureOptions, false, vec![b"capture-pane (capturep) [-aCeFHIJLMNpPqRT]".to_vec()]);
+        c.reply(Req::CaptureOptions, false, b"capture-pane (capturep) [-aCeFHIJLMNpPqRT]\n".to_vec());
         let p = c.new_pane((10, 6));
         c.panes.insert(1, p);
         c
@@ -320,10 +336,55 @@ mod tests {
                 assert_eq!(c.status, "ready");
                 assert!(c.reqs.is_empty());
                 if let Some(p) = c.panes.get(&1) {
-                    assert_eq!(p.seeding, 0);
+                    assert_eq!(p.seeding, None);
                     assert!(p.seed.alt.is_empty() && p.seed.screen.is_empty());
                 }
             }
+        }
+    }
+
+    #[test]
+    fn old_capture_cannot_finish_new_history_load() {
+        let mut c = client();
+        c.seed(1);
+        // Zoom hides the pane and unzoom creates it again with the same id.
+        c.panes.insert(1, c.new_pane((10, 6)));
+        c.seed(1);
+        c.enter_copy(1, "e");
+        c.copy_scroll(1, "scroll-up", 5);
+        for _ in 0..2 {
+            block(&mut c, "");
+            block(&mut c, "- old\n");
+            block(&mut c, "0 3 0 1 10 6 2000 7,25\n");
+        }
+        assert!(c.panes[&1].copy.as_ref().unwrap().loading);
+        block(&mut c, "");
+        block(&mut c, &"- history\n".repeat(26));
+        block(&mut c, "0 0 5 1 10 6 2000 7,25\n");
+        assert_eq!(c.panes[&1].term.scrolled(), (5, 20));
+        assert!(c.reqs.is_empty());
+    }
+
+    #[test]
+    fn leaving_before_history_arrives_does_not_cache_it_offscreen() {
+        for leave in [false, true] {
+            let mut c = client();
+            c.feed(b"%session-changed $0 cc\n%layout-change @1 abcd,10x6,0,0,1 abcd,10x6,0,0,1 *\n%session-window-changed $0 @1\n");
+            block(&mut c, "titles\n");
+            block(&mut c, "status\n");
+            assert!(c.pane_shown(1));
+            c.enter_copy(1, "");
+            if leave {
+                c.exit_copy(1);
+            }
+            c.feed(b"%session-window-changed $0 @2\n");
+            block(&mut c, "");
+            block(&mut c, &"- history\n".repeat(106));
+            block(&mut c, "0 0 5 1 10 6 2000 7,25\n");
+            let p = &c.panes[&1];
+            assert_eq!(p.history, !leave);
+            assert_eq!(p.term.scrolled().1, if leave { 0 } else { 100 });
+            assert_eq!(p.term.read_row(p.term.scrolled().1 as u32, 10).text(0), crate::copymode::Text::Char('h'));
         }
     }
 
@@ -395,6 +456,20 @@ mod tests {
     }
 
     #[test]
+    fn wrapped_tab_keeps_its_width_after_resize() {
+        let mut c = client();
+        c.seed(1);
+        block(&mut c, "");
+        block(&mut c, "WX \tabcdef\n- ghi\n- \n- \n- \n- \n");
+        block(&mut c, "0 3 1 1 10 6 2000 7,25 block 0 default 0 5 0 0 8\n");
+        let t = &c.panes[&1].term;
+        assert_eq!(t.read_row(0, 10).text(4), crate::copymode::Text::Char('a'));
+        assert_eq!(t.read_row(1, 10).text(0), crate::copymode::Text::Char('g'));
+        assert!(t.read_row(0, 10).wrapped);
+        assert!(!t.read_row(1, 10).wrapped);
+    }
+
+    #[test]
     fn capture_restores_pending_wrap() {
         let mut c = client();
         c.seed(1);
@@ -434,6 +509,43 @@ mod tests {
         drop(c.scene());
         c.feed(b"%output %1 d\n");
         assert!(c.changed());
+    }
+
+    #[test]
+    #[ignore]
+    fn history_load_cost() {
+        for (cols, rows, history) in [(140, 18, 10000), (140, 18, 100000), (195, 40, 100000)] {
+            let data: String = (0..history + rows).map(|i| format!("- {i:060}\n")).collect();
+            for _ in 0..5 {
+                let mut c = client();
+                c.panes.insert(1, c.new_pane((cols, rows as u16)));
+                c.enter_copy(1, "");
+                block(&mut c, "");
+                c.feed(b"%begin 1 1 1\n");
+                let start = Instant::now();
+                for chunk in data.as_bytes().chunks(128 * 1024) {
+                    c.feed(chunk);
+                }
+                c.feed(b"%end 1 1 1\n");
+                let receive = start.elapsed();
+                let p = c.panes.get_mut(&1).unwrap();
+                let seed = std::mem::take(&mut p.seed);
+                let mut v = Vec::with_capacity(seed.screen.len() + 128);
+                let t = Instant::now();
+                replay(&mut v, &seed.screen, true, cols, None);
+                let prepare = t.elapsed();
+                let t = Instant::now();
+                drop(seed);
+                let free = t.elapsed();
+                let t = Instant::now();
+                p.term.write(b"\x1bc");
+                p.term.set_scrollback(history);
+                p.term.write(&v);
+                let write = t.elapsed();
+                assert_eq!(p.term.scrolled().1, history as u64);
+                println!("{cols}x{rows} {history} receive {receive:?} prepare {prepare:?} free {free:?} write {write:?} total {:?}", start.elapsed());
+            }
+        }
     }
 
     #[test]
@@ -531,7 +643,7 @@ mod tests {
     fn hard_breaks_and_backslashes_survive_capture() {
         let mut c = client();
         let p = c.panes.get_mut(&1).unwrap();
-        p.seed.screen = ["- ", "- 123456789\\", "- next", "WX abcdefghi\\", "- jkl", "- "].map(|s| s.as_bytes().to_vec()).into();
+        p.seed.screen = b"- \n- 123456789\\\n- next\nWX abcdefghi\\\n- jkl\n- \n".to_vec();
         apply_seed(p, "0 0 5 1 10 6 2000 7,25", (8, 16), true, true);
         c.enter_copy(1, "");
         let text = c.with_copy(1, |m, g| {

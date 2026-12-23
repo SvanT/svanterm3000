@@ -13,6 +13,8 @@ pub fn write(panes: &dyn Panes, path: &str) {
         let place = panes.pane_rect(id)?;
         let mut p = pane(id, panes.term(id)?);
         p["active"] = json!(panes.active_pane() == Some(id));
+        p["copy"] = json!(panes.in_copy(id));
+        p["scrolled"] = json!(panes.term(id)?.scrolled().0);
         p["left"] = json!(place.x);
         p["top"] = json!(place.y);
         Some(p)

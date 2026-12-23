@@ -2,6 +2,7 @@
 # tmux's copy of the screen of every pane in the current window,
 # as JSON: cap.py <server name> [session]. Run on the server by check.py.
 import json
+import re
 import subprocess
 import sys
 
@@ -21,6 +22,14 @@ for line in tmux("list-panes", "-t", session, "-F", fmt).decode().splitlines():
     if zoom == "1" and active == "0":
         continue
     cap = tmux("capture-pane", "-p", "-e", "-N", "-t", pid)
+    if len(sys.argv) > 2 and b"\t" in cap:
+        # Lifecycle tests resize panes with custom tabs. The current stops
+        # needn't match the widths already stored in the grid.
+        grid = tmux("capture-pane", "-pR", "-t", pid)
+        widths = re.findall(rb"data=\((\d+),\d+, *\) flags=TAB\[", grid)
+        if len(widths) == cap.count(b"\t"):
+            sizes = iter(widths)
+            cap = re.sub(rb"\t", lambda _: b" " * int(next(sizes)), cap)
     out[pid[1:]] = {
         "active": active == "1",
         "tabs": [int(x) for x in tabs.split(",") if x],

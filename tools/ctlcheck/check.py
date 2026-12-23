@@ -417,7 +417,7 @@ def probe(exe, text, size):
 # --- running it ----------------------------------------------------------
 
 
-def lifecycle(name, rdir, app_dump, report):
+def lifecycle(name, rdir, hwnd, app_dump, report):
     """Compare live layouts, then keep writing after a fresh attach."""
     t = f"tmux -L {name}"
     failed = 0
@@ -425,6 +425,14 @@ def lifecycle(name, rdir, app_dump, report):
     def write(pid, data):
         # A raw cat in each pane sends these exact bytes back to tmux.
         return f"send-keys -t %{pid} -H {data.hex(' ')}"
+
+    def wheel(notches):
+        point = wintypes.POINT(60, 60)
+        if not user32.ClientToScreen(wintypes.HWND(hwnd), ctypes.byref(point)):
+            raise ctypes.WinError()
+        if not user32.PostMessageW(hwnd, 0x020A, (120 * notches & 0xffff) << 16,
+                                   (point.y & 0xffff) << 16 | (point.x & 0xffff)):
+            raise ctypes.WinError()
 
     def check(label, *commands, session="cc"):
         nonlocal failed
@@ -438,6 +446,8 @@ def lifecycle(name, rdir, app_dump, report):
                 diffs.append(f"visible panes: tmux {sorted(tm)}, app {sorted(app)}")
             for pid in sorted(tm.keys() & app.keys()):
                 a, b = tm[pid], app[pid]
+                if b["copy"]:
+                    diffs.append(f"%{pid} still in copy mode")
                 for key in ("active", "left", "top"):
                     if a[key] != b[key]:
                         diffs.append(f"%{pid} {key}: tmux {a[key]}, app {b[key]}")
@@ -475,6 +485,44 @@ def lifecycle(name, rdir, app_dump, report):
     check("scroll region", write(0, b"\x1bc\x1b[2;4r\x1b[?6h\x1b[3;3Hbottom"))
     check("reattach with scroll region", "detach-client -s cc", write(1, b"-offline"))
     check("scroll after attach", write(0, b"\r\nnext"))
+
+    check("detach during split", "split-window -h -t %0 'exec sleep 120'", "detach-client -s cc",
+          "resize-pane -t %0 -x 24", "select-pane -t %1", write(1, b"-split"))
+    check("detach during removal", "kill-pane -t %2", "detach-client -s cc",
+          "select-layout -t cc even-horizontal", write(1, b"-removed"))
+
+    # Keep writing across multiple layout notifications and window switches.
+    busy = f'for i in $(seq 30); do seq 1 8000; sleep 0.02; done; printf END; touch {rdir}/end; stty raw -echo; exec cat'
+    check("switch with captures pending", f"new-window -t cc -n busy '{busy}'",
+          "split-window -hd -t cc:busy 'exec sleep 120'",
+          *(f"resize-pane -t cc:busy -x {width}" for width in [30, 45, 37, 51] * 4),
+          "select-window -t cc:0", write(1, b"-switched"))
+    remote(f"for i in $(seq 100); do test -f {rdir}/end && exit 0; sleep 0.1; done; exit 1")
+    tm = check("resized during flood", "select-window -t cc:busy")
+    pid = next(p for p, pane in tm.items() if pane["active"])
+    check("rapid zoom and unzoom", *[f"resize-pane -Z -t %{pid}"] * 8, write(pid, b"-zoom"))
+
+    def scroll_back():
+        wheel(2)
+        deadline = time.monotonic() + 4
+        while time.monotonic() < deadline:
+            pane = app_dump()[pid]
+            if pane["copy"] and pane["scrolled"] == 5:
+                return pane["rows"]
+        raise RuntimeError("failed to scroll back five rows")
+
+    frozen = scroll_back()
+    remote(f"{t} {write(pid, b'-during-copy')}")
+    time.sleep(0.2)
+    if app_dump()[pid]["rows"] != frozen:
+        raise RuntimeError("live output changed the frozen copy-mode screen")
+    wheel(-10)
+    check("output on leaving copy mode", write(pid, b"-live"))
+    scroll_back()
+    remote(f"{t} resize-pane -t %{pid} -x 40 && {t} {write(pid, b'-resized')}")
+    time.sleep(0.2)
+    wheel(-10)
+    check("resize and output in copy mode", write(pid, b"-again"))
     return failed
 
 
@@ -583,7 +631,7 @@ def main():
             raise RuntimeError("no dump from the app")
 
         if args.lifecycle:
-            failed = lifecycle(name, rdir, app_dump, report)
+            failed = lifecycle(name, rdir, hwnd, app_dump, report)
         for scen in [] if args.lifecycle else args.scenarios.split(","):
             for seed in range(args.seeds):
                 panes = [l.split() for l in remote(f"tmux -L {name} list-panes -t cc -F '#{{pane_id}} #{{pane_width}} #{{pane_height}}'").split("\n") if l]

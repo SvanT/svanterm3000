@@ -154,9 +154,11 @@ python -I tools\ctlcheck\check.py --probe "ab\r\x1b[3bX" --size 12x3
 
 `--lifecycle` checks the visible panes, their positions and focus as panes
 move, windows change during heavy output, and clients switch sessions.
-It detaches the test client and continues writing after reattachment to
-check the saved cursor behind an editor, tab stops, pending wraps and
-scroll regions. See `tools/ctlcheck/out/lifecycle/report.txt`.
+It detaches the test client during layout changes and continues writing
+after reattachment to check saved cursors, tab stops, pending wraps and
+scroll regions. It also resizes a busy pane, cycles zoom, then uses the
+mouse wheel to check that copy mode freezes output and catches up on exit.
+See `tools/ctlcheck/out/lifecycle/report.txt`.
 
 `--replay` feeds each scenario's bytes straight into a tmux pane and into
 a pane terminal made as control mode makes them (`--bench-vt`, no window
@@ -243,6 +245,11 @@ copy mode requests a fresh screen from tmux. Measured live
 (`seq | sed`, a 195-column pane): from the key to the position shown, 52 ms
 with 300 lines, 37-65 ms with 10,000 (+16 MB), 158-164 ms with 100,000
 (+162 MB).
+
+Run `cargo test --release --locked history_load_cost -- --ignored --nocapture`
+to time local reply handling, preparing the replay, freeing the capture
+and writing the terminal. The test feeds synthetic captures in 128 KiB
+chunks and checks the resulting scrollback length. It excludes SSH and drawing.
 
 For grids over 512 rows, search previews check the visible rows and
 128 rows on either side first. While the indicator says `searching…`,

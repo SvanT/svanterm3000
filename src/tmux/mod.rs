@@ -58,9 +58,8 @@ pub struct Pane {
     pub rs: RenderState,
     // The size of the terminal.
     size: (u16, u16),
-    // Captures asked for and not back yet: output is dropped meanwhile (the
-    // capture shows it).
-    seeding: u32,
+    // Drop output until the latest capture (which includes it) comes back.
+    seeding: Option<u64>,
     seed: Seed,
     // Since when its program holds the screen (mode 2026).
     held: Rc<StdCell<Option<Instant>>>,
@@ -118,8 +117,19 @@ impl Drop for Pane {
 
 #[derive(Default)]
 struct Seed {
-    alt: Vec<Vec<u8>>,
-    screen: Vec<Vec<u8>>,
+    alt: Vec<u8>,
+    screen: Vec<u8>,
+}
+
+// Keep each reply in one buffer. A history capture can have 100,000
+// rows, and allocating and freeing each row stalls the window thread.
+fn reply_lines(body: &[u8]) -> impl Iterator<Item = &[u8]> {
+    let mut start = 0;
+    memchr::memchr_iter(b'\n', body).map(move |end| {
+        let line = &body[start..end];
+        start = end + 1;
+        line
+    })
 }
 
 #[derive(Default)]
@@ -147,7 +157,7 @@ enum Req {
     Status,
     Titles,
     CaptureOptions,
-    Seed { id: u32, history: bool, flags: bool, part: SeedPart },
+    Seed { id: u32, serial: u64, history: bool, flags: bool, part: SeedPart },
     PromptLabel,
     PromptInput,
     CopyOptions,
@@ -213,8 +223,10 @@ pub struct Client {
     lines: proto::Lines,
     // The reply block being read: its number, whether it answers this
     // client, its lines.
-    block: Option<(u64, bool, Vec<Vec<u8>>)>,
+    block: Option<(u64, bool, Vec<u8>)>,
     reqs: VecDeque<Req>,
+    // A zoom can drop and recreate a pane with the same id mid-capture.
+    seed_serial: u64,
     out: Vec<u8>,
     panes: HashMap<u32, Pane>,
     windows: HashMap<u32, Window>,
@@ -313,6 +325,7 @@ impl Client {
             lines: proto::Lines::default(),
             block: None,
             reqs: VecDeque::new(),
+            seed_serial: 0,
             out: Vec::new(),
             panes: HashMap::new(),
             windows: HashMap::new(),
@@ -427,7 +440,10 @@ impl Client {
                         self.reply(req, error, body);
                     }
                 }
-                _ => body.push(l.to_vec()),
+                _ => {
+                    body.extend_from_slice(l);
+                    body.push(b'\n');
+                }
             }
             return;
         }
@@ -483,7 +499,7 @@ impl Client {
             p.recent += data.len() as u64;
             if let Some(c) = p.copy.as_mut() {
                 // Copy mode shows the pane as it was: the output waits.
-                if p.seeding == 0 && !c.stale {
+                if p.seeding.is_none() && !c.stale {
                     if c.pending.len() + data.len() > PENDING_MAX {
                         c.stale = true;
                         c.pending = Vec::new();
@@ -493,10 +509,10 @@ impl Client {
                 }
                 return;
             }
-            if p.seeding == 0 {
+            if p.seeding.is_none() {
                 p.term.write(data);
                 // Keep hidden terminals current without preparing a frame.
-                self.changed |= self.current_layout().is_some_and(|(l, _)| l.panes.iter().any(|(id, _)| *id == pane));
+                self.changed |= self.pane_shown(pane);
             }
         }
         // tmux has taken the title in by now (it parses output before
@@ -505,6 +521,10 @@ impl Client {
         if self.title_set.replace(false) {
             self.request_titles();
         }
+    }
+
+    fn pane_shown(&self, pane: u32) -> bool {
+        self.current_layout().is_some_and(|(l, _)| l.panes.iter().any(|(id, _)| *id == pane))
     }
 
     fn request_titles(&mut self) {
@@ -631,48 +651,47 @@ impl Client {
         }
     }
 
-    fn reply(&mut self, req: Req, error: bool, body: Vec<Vec<u8>>) {
-        let text = |i: usize| body.get(i).map(|l| String::from_utf8_lossy(l).into_owned()).unwrap_or_default();
+    fn reply(&mut self, req: Req, error: bool, body: Vec<u8>) {
+        let text = || String::from_utf8_lossy(reply_lines(&body).next().unwrap_or_default()).into_owned();
         match req {
             Req::Ignore => {}
             Req::User => {
                 if error && !body.is_empty() {
-                    self.message = Some(text(0));
+                    self.message = Some(text());
                     self.rebuild_decor();
                 }
             }
             Req::Styles => {
-                let line = text(0);
+                let line = text();
                 self.apply_styles(&line);
             }
             Req::CopyOptions => {
-                let line = text(0);
+                let line = text();
                 self.apply_copy_options(&line);
             }
             Req::ClipToken => {
-                let token = text(0);
+                let token = text();
                 self.clip_token = (!error && !token.is_empty()).then_some(token);
             }
-            Req::ClipOption => self.osc_copy.set(text(0) == "on"),
+            Req::ClipOption => self.osc_copy.set(text() == "on"),
             Req::ClipCopy => {
                 // show-buffer: the buffer's lines (tmux ends it with one
                 // newline more).
-                let lines: Vec<String> = body.iter().map(|l| String::from_utf8_lossy(l).into_owned()).collect();
-                let text = lines.join("\n");
+                let text = String::from_utf8_lossy(body.strip_suffix(b"\n").unwrap_or(&body));
                 if !error && !text.is_empty() {
                     clipboard_set(self.hwnd, &text);
                 }
             }
             Req::Keys => {
                 self.bindings.clear();
-                for l in &body {
+                for l in reply_lines(&body) {
                     if let Some((table, key, cmd)) = parse_binding(&String::from_utf8_lossy(l)) {
                         self.bindings.insert((table, key), cmd);
                     }
                 }
             }
             Req::Windows => {
-                for l in &body {
+                for l in reply_lines(&body) {
                     let l = String::from_utf8_lossy(l);
                     let mut w = l.split(' ');
                     let (Some(id), Some(active), Some(pane), Some(layout)) = (w.next().and_then(proto::window_id), w.next(), w.next().and_then(proto::pane_id), w.next()) else { continue };
@@ -690,11 +709,11 @@ impl Client {
                 self.rebuild_decor();
             }
             Req::Status => {
-                self.status = text(0);
+                self.status = text();
                 self.rebuild_decor();
             }
             Req::Titles => {
-                for l in &body {
+                for l in reply_lines(&body) {
                     let l = String::from_utf8_lossy(l);
                     if let Some((id, title)) = l.split_once(' ') {
                         if let Some(p) = proto::pane_id(id).and_then(|id| self.panes.get_mut(&id)) {
@@ -705,38 +724,40 @@ impl Client {
                 self.rebuild_decor();
             }
             Req::CaptureOptions => {
-                self.capture_flags = !error && text(0).split_whitespace().any(|s| s.starts_with("[-") && s.contains('F'));
+                self.capture_flags = !error && text().split_whitespace().any(|s| s.starts_with("[-") && s.contains('F'));
             }
-            Req::Seed { id, history, flags, part } => {
+            Req::Seed { id, serial, history, flags, part } => {
+                let shown = history && self.pane_shown(id);
+                let pane = self.panes.get_mut(&id).filter(|p| p.seeding == Some(serial));
                 // tmux skips the rest of a command sequence on error. Expect
                 // the next part only after success, even if the pane is gone.
                 if !error {
                     match part {
                         SeedPart::Alternate => {
-                            if let Some(p) = self.panes.get_mut(&id) {
+                            if let Some(p) = pane {
                                 p.seed.alt = body;
                             }
-                            self.reqs.push_front(Req::Seed { id, history, flags, part: SeedPart::Screen });
+                            self.reqs.push_front(Req::Seed { id, serial, history, flags, part: SeedPart::Screen });
                             return;
                         }
                         SeedPart::Screen => {
-                            if let Some(p) = self.panes.get_mut(&id) {
+                            if let Some(p) = pane {
                                 p.seed.screen = body;
                             }
-                            self.reqs.push_front(Req::Seed { id, history, flags, part: SeedPart::State });
+                            self.reqs.push_front(Req::Seed { id, serial, history, flags, part: SeedPart::State });
                             return;
                         }
                         SeedPart::State => {}
                     }
                 }
-                let state = text(0);
+                let state = text();
                 let cell = self.cell;
                 let mut queued = Vec::new();
-                if let Some(p) = self.panes.get_mut(&id) {
-                    p.seeding = p.seeding.saturating_sub(1);
-                    if error || p.seeding != 0 {
+                if let Some(p) = pane {
+                    p.seeding = None;
+                    if error {
                         p.seed = Seed::default();
-                        if p.seeding == 0 && let Some(c) = p.copy.as_mut() {
+                        if let Some(c) = p.copy.as_mut() {
                             c.loading = false;
                             c.queue.clear();
                             c.stale = true;
@@ -744,7 +765,9 @@ impl Client {
                         return;
                     }
                     let size = p.size;
-                    apply_seed(p, &state, cell, history, flags);
+                    // Copy mode may have ended and the window gone out of
+                    // view before the history arrived. Keep only the screen.
+                    apply_seed(p, &state, cell, history && (shown || p.copy.is_some()), flags);
                     if p.copy.is_some() && p.size != size {
                         // The layout changed while the snapshot was in flight.
                         p.size = size;
@@ -766,13 +789,13 @@ impl Client {
             }
             Req::PromptLabel => {
                 if let Some(p) = self.prompt.as_mut() {
-                    p.label = text(0);
+                    p.label = text();
                     self.rebuild_decor();
                 }
             }
             Req::PromptInput => {
                 if let Some(p) = self.prompt.as_mut() {
-                    p.input = text(0);
+                    p.input = text();
                     self.rebuild_decor();
                 }
             }
