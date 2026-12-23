@@ -145,11 +145,18 @@ anything else, neither counted); otherwise it's a DIFF, a real fault.
 
 ```
 python -I tools\ctlcheck\check.py                      # every scenario, ~5 min
+python -I tools\ctlcheck\check.py --lifecycle          # layouts, sessions and reattaching
 python -I tools\ctlcheck\check.py --scenarios fuzz --seeds 3
 python -I tools\ctlcheck\check.py --replay             # no window: tmux and libghostty-vt only
 python -I tools\ctlcheck\check.py --bisect "fuzz 0 97 53"
 python -I tools\ctlcheck\check.py --probe "ab\r\x1b[3bX" --size 12x3
 ```
+
+`--lifecycle` checks the visible panes, their positions and focus as panes
+move, windows change during heavy output, and clients switch sessions.
+It detaches the test client and continues writing after reattachment to
+check the saved cursor behind an editor, tab stops, pending wraps and
+scroll regions. See `tools/ctlcheck/out/lifecycle/report.txt`.
 
 `--replay` feeds each scenario's bytes straight into a tmux pane and into
 a pane terminal made as control mode makes them (`--bench-vt`, no window

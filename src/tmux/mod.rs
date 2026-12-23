@@ -547,7 +547,10 @@ impl Client {
                 }
             }
             "session-window-changed" => {
-                let _session = words.next();
+                // tmux announces window changes in other sessions too.
+                if words.next() != self.session.as_deref() {
+                    return;
+                }
                 if let Some(w) = words.next().and_then(proto::window_id) {
                     self.current = Some(w);
                     self.drop_hidden_history();

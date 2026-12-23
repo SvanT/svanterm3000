@@ -123,7 +123,7 @@ impl Client {
         let opts = if flags { "-N -F" } else { "-J" };
         let start = if history { "-S - " } else { "" };
         let line = format!(
-            "capture-pane -p -e {opts} -a -q -t %{id} ; capture-pane -p -e {opts} {start}-t %{id} ; display-message -p -t %{id} '#{{alternate_on}} #{{cursor_x}} #{{cursor_y}} #{{cursor_flag}} #{{pane_width}} #{{pane_height}} #{{history_limit}} #{{pane_private_modes}} #{{cursor_shape}} #{{cursor_blinking}} #{{cursor-style}} #{{scroll_region_upper}} #{{scroll_region_lower}}'"
+            "capture-pane -p -e {opts} -a -q -t %{id} ; capture-pane -p -e {opts} {start}-t %{id} ; display-message -p -t %{id} '#{{alternate_on}} #{{cursor_x}} #{{cursor_y}} #{{cursor_flag}} #{{pane_width}} #{{pane_height}} #{{history_limit}} #{{pane_private_modes}} #{{cursor_shape}} #{{cursor_blinking}} #{{cursor-style}} #{{scroll_region_upper}} #{{scroll_region_lower}} #{{alternate_saved_x}} #{{alternate_saved_y}} #{{pane_tabs}}'"
         );
         self.send(&line, Req::Seed { id, history, flags, part: SeedPart::Alternate });
     }
@@ -158,8 +158,9 @@ impl Client {
 
 // A cursor move to each row would turn every soft wrap into a hard break.
 // Let the terminal wrap naturally. tmux's SGR state also spans rows.
-fn replay(v: &mut Vec<u8>, lines: &[Vec<u8>], flags: bool) {
+fn replay<'a>(v: &mut Vec<u8>, lines: &'a [Vec<u8>], flags: bool, pending: Option<usize>) -> Option<&'a [u8]> {
     let mut wrapped = false;
+    let mut last = None;
     for (i, line) in lines.iter().enumerate() {
         if i > 0 && !wrapped {
             v.extend_from_slice(b"\r\n");
@@ -171,9 +172,18 @@ fn replay(v: &mut Vec<u8>, lines: &[Vec<u8>], flags: bool) {
         } else {
             wrapped = false;
         }
+        if pending == Some(i) {
+            // Save the pen at the start of the row for its final replay.
+            v.extend_from_slice(b"\x1b7");
+            last = Some(text);
+        }
         v.extend_from_slice(text);
     }
     v.extend_from_slice(b"\x1b[0m");
+    if last.is_some() {
+        v.extend_from_slice(b"\x1b8");
+    }
+    last
 }
 
 // A seed's replies are in: reset the pane's terminal to the captured
@@ -196,11 +206,31 @@ pub(super) fn apply_seed(p: &mut Pane, state: &str, cell: (u32, u32), history: b
     p.history = history && !alt;
     p.term.set_scrollback(if p.history { (num(6) as usize).max(1) } else { 0 });
     let mut v: Vec<u8> = Vec::new();
+    // capture-pane can contain literal tabs. Install custom stops first.
+    if let Some(tabs) = f.get(15) {
+        let stops = tabs.split(',').filter_map(|s| s.parse::<u16>().ok()).filter(|&x| x < w);
+        if !stops.clone().eq((8..w).step_by(8)) {
+            v.extend_from_slice(b"\x1b[3g");
+            for x in stops {
+                v.extend_from_slice(format!("\x1b[{}G\x1bH", x + 1).as_bytes());
+            }
+            v.push(b'\r');
+        }
+    }
     if alt {
-        replay(&mut v, &seed.alt, flags);
+        replay(&mut v, &seed.alt, flags, None);
+        // 1049 saves this position for when the editor exits.
+        if let (Some(x), Some(y)) = (f.get(13).and_then(|s| s.parse::<u16>().ok()), f.get(14).and_then(|s| s.parse::<u16>().ok()))
+            && x < w && y < h
+        {
+            v.extend_from_slice(format!("\x1b[{};{}H", y + 1, x + 1).as_bytes());
+        }
         v.extend_from_slice(b"\x1b[?1049h\x1b[H");
     }
-    replay(&mut v, &seed.screen, flags);
+    // With -F each captured line is a physical row, including any history.
+    let pending = (flags && cx == w as u32 && cy < h as u32)
+        .then(|| seed.screen.len().saturating_sub(h as usize) + cy as usize);
+    let wrap_row = replay(&mut v, &seed.screen, flags, pending);
     // tmux reports zero-based margins and an absolute cursor. Both DECSTBM
     // and origin mode home the cursor, so position it after restoring them.
     let mut row = cy;
@@ -240,7 +270,15 @@ pub(super) fn apply_seed(p: &mut Pane, state: &str, cell: (u32, u32), history: b
     if !modes.contains(&7) {
         v.extend_from_slice(b"\x1b[?7l");
     }
-    v.extend_from_slice(format!("\x1b[{};{}H", row + 1, cx + 1).as_bytes());
+    if let Some(text) = wrap_row {
+        // CUP clamps to the last cell and clears pending wrap. Printing the
+        // full row leaves the next character ready to wrap naturally.
+        v.extend_from_slice(format!("\x1b[{};1H", row + 1).as_bytes());
+        v.extend_from_slice(text);
+        v.extend_from_slice(b"\x1b[0m");
+    } else {
+        v.extend_from_slice(format!("\x1b[{};{}H", row + 1, cx + 1).as_bytes());
+    }
     p.term.write(&v);
 }
 
@@ -319,6 +357,52 @@ mod tests {
     }
 
     #[test]
+    fn window_changes_only_follow_the_attached_session() {
+        let mut c = client();
+        c.feed(b"%session-changed $0 cc\n%session-window-changed $0 @1\n");
+        assert_eq!(c.current, Some(1));
+        c.feed(b"%session-window-changed $1 @2\n%unlinked-window-add @2\n");
+        assert_eq!(c.current, Some(1));
+        c.feed(b"%session-changed $1 other\n%session-window-changed $1 @2\n");
+        assert_eq!(c.current, Some(2));
+    }
+
+    #[test]
+    fn capture_restores_cursor_behind_alternate_screen() {
+        let mut c = client();
+        c.seed(1);
+        block(&mut c, "- normal\n- \n- \n- \n- \n- \n");
+        block(&mut c, "- editor\n- \n- \n- \n- \n- \n");
+        block(&mut c, "1 6 0 1 10 6 2000 7,25 block 0 default 0 5 5 2 8\n");
+        c.feed(b"%output %1 \\033[?1049l!\n");
+        assert_eq!(c.panes[&1].term.cursor(), (6, 2));
+    }
+
+    #[test]
+    fn capture_restores_tab_stops() {
+        for (tabs, x) in [("4,7", 4), ("", 9), ("8", 8)] {
+            let mut c = client();
+            c.seed(1);
+            block(&mut c, "");
+            block(&mut c, "- \n");
+            block(&mut c, &format!("0 0 0 1 10 6 2000 7,25 block 0 default 0 5 0 0 {tabs}\n"));
+            c.feed(b"%output %1 \\011\n");
+            assert_eq!(c.panes[&1].term.cursor(), (x, 0));
+        }
+    }
+
+    #[test]
+    fn capture_restores_pending_wrap() {
+        let mut c = client();
+        c.seed(1);
+        block(&mut c, "");
+        block(&mut c, "- 1234567890\n- \n- \n- \n- \n- \n");
+        block(&mut c, "0 10 0 1 10 6 2000 7,25 block 0 default 0 5 0 0 8\n");
+        c.feed(b"%output %1 X\n");
+        assert_eq!(c.panes[&1].term.cursor(), (1, 1));
+    }
+
+    #[test]
     fn capture_restores_margins_and_cursor() {
         let mut c = client();
         for (modes, origin) in [("7,25", false), ("6,7,25", true)] {
@@ -338,6 +422,7 @@ mod tests {
     #[test]
     fn hidden_output_updates_terminal_without_a_draw() {
         let mut c = client();
+        c.feed(b"%session-changed $0 cc\n");
         drop(c.scene());
         c.feed(b"%output %1 abc\n");
         assert_eq!(c.panes[&1].term.cursor(), (3, 0));

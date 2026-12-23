@@ -6,6 +6,7 @@ the app has it (WM_APP_DUMP_PANES -> SVPANEDUMP) with tmux's own copy
 screen.
 
     python tools/ctlcheck/check.py [--exe PATH] [--scenarios a,b] [--seeds N]
+    python tools/ctlcheck/check.py --lifecycle
 
 Writes a report and each difference's details to tools/ctlcheck/out/ (not
 in git). No window takes focus; nothing touches tmux session main or the
@@ -19,6 +20,7 @@ import shutil
 import subprocess
 import sys
 import time
+import uuid
 from ctypes import wintypes
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -220,17 +222,17 @@ def app_cols(pane):
     return [[x for x, (text, _) in enumerate(row) for _ in text] for row in pane["rows"]]
 
 
-def expand_tabs(t, cols, w):
+def expand_tabs(t, cols, w, stops):
     """tmux keeps the blank cells a tab moved over as one tab, and its
     capture prints a \\t: as the blank cells, up to the next tab stop
-    (every 8 columns: the scenarios set no others), from the column the
-    app has there."""
+    from the column the app has there."""
     out = []
     for c, s in t:
         if c == "\t":
             i = len(out)
             col = cols[i] if i < len(cols) else (cols[-1] + 1 if cols else 0)
-            out += [(" ", "")] * max(1, min((col // 8 + 1) * 8, w - 1) - col)
+            stop = next((x for x in stops if x > col), w - 1)
+            out += [(" ", "")] * max(1, stop - col)
         else:
             out.append((c, s))
     return out
@@ -256,7 +258,7 @@ def compare(tm, app):
     a_rows, a_cols = app_rows(app), app_cols(app)
     text_rows = style_rows = 0
     for y, (t, a) in enumerate(zip(t_rows, a_rows)):
-        t = expand_tabs(t, a_cols[y], tm["w"])
+        t = expand_tabs(t, a_cols[y], tm["w"], tm.get("tabs", range(8, tm["w"], 8)))
         # tmux leaves trailing default cells out at times; compare to the
         # last cell either shows.
         def trim(row):
@@ -415,12 +417,74 @@ def probe(exe, text, size):
 # --- running it ----------------------------------------------------------
 
 
+def lifecycle(name, rdir, app_dump, report):
+    """Compare live layouts, then keep writing after a fresh attach."""
+    t = f"tmux -L {name}"
+    failed = 0
+
+    def write(pid, data):
+        # A raw cat in each pane sends these exact bytes back to tmux.
+        return f"send-keys -t %{pid} -H {data.hex(' ')}"
+
+    def check(label, *commands, session="cc"):
+        nonlocal failed
+        cmd = " && ".join(f"{t} {c}" for c in commands)
+        tm = json.loads(remote(f"{cmd} && sleep 0.15 && python3 {rdir}/cap.py {name} {session}"))
+        deadline = time.monotonic() + 4
+        while True:
+            app = app_dump()
+            diffs = []
+            if tm.keys() != app.keys():
+                diffs.append(f"visible panes: tmux {sorted(tm)}, app {sorted(app)}")
+            for pid in sorted(tm.keys() & app.keys()):
+                a, b = tm[pid], app[pid]
+                for key in ("active", "left", "top"):
+                    if a[key] != b[key]:
+                        diffs.append(f"%{pid} {key}: tmux {a[key]}, app {b[key]}")
+                diffs.extend(f"%{pid} {d}" for d in compare(a, b)[:3])
+            if not diffs or time.monotonic() >= deadline:
+                break
+            time.sleep(0.1)
+        failed += bool(diffs)
+        report.append(("DIFF " if diffs else "same ") + label + "".join("\n  " + d for d in diffs))
+        print(report[-1], flush=True)
+        return tm
+
+    check("initial panes", write(0, b"LEFT"), write(1, b"TOP"), write(2, b"BOTTOM"))
+    check("resize and focus", "resize-pane -t %0 -x 35", "select-pane -t %1")
+    check("swap", "swap-pane -s %1 -t %2")
+    check("zoom", "resize-pane -Z -t %1")
+    check("unzoom after hidden output", write(0, b"-hidden"), "resize-pane -Z -t %1")
+    check("break out", "break-pane -s %2 -n split")
+    check("join", "join-pane -s %2 -t %0")
+    check("rapid splits", *["split-window -h -t %0 'exec sleep 60'", "kill-pane -t cc"] * 5, write(0, b"-after"))
+    check("switch during output", f"new-window -n flood 'seq 1 80000; printf DONE; touch {rdir}/done; exec sleep 120'", "select-window -t cc:0")
+    remote(f"for i in $(seq 100); do test -f {rdir}/done && exit 0; sleep 0.1; done; exit 1")
+    check("return to busy window", "select-window -t cc:flood")
+    check("close window", "kill-window -t cc:flood")
+    check("other session", "new-session -d -s other 'exec sleep 120'", "new-window -t other 'exec sleep 120'", write(0, b"-cc"))
+    check("switch session", "switch-client -t other", session="other")
+    tm = check("switch back", "switch-client -t cc")
+
+    # Each pane carries different state across the same disconnect. Change
+    # the visible text while detached so an old screen can't pass the check.
+    check("before detach", write(0, b"\x1bcNORMAL\x1b[3;6H\x1b[?1049h\x1b[HEDITOR"),
+          write(1, b"\x1bc\x1b[3g\x1b[5G\x1bH\r"), write(2, b"\x1bc\x1b[31mred\r\n" + b"a" * tm["2"]["w"] + b"\x1b[m"))
+    check("reattach", "detach-client -s cc", write(0, b"-offline"))
+    check("exit editor, tab, wrap", write(0, b"\x1b[?1049l!"), write(1, b"\tT"), write(2, b"X"))
+    check("scroll region", write(0, b"\x1bc\x1b[2;4r\x1b[?6h\x1b[3;3Hbottom"))
+    check("reattach with scroll region", "detach-client -s cc", write(1, b"-offline"))
+    check("scroll after attach", write(0, b"\r\nnext"))
+    return failed
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--exe", default=os.path.join(ROOT, "target", "release", "svanterm3000.exe"))
     ap.add_argument("--scenarios", default=",".join(SCENARIOS))
     ap.add_argument("--seeds", type=int, default=1, help="runs of each scenario, each with new random output")
     ap.add_argument("--keep", action="store_true", help="leave the window and server when done")
+    ap.add_argument("--lifecycle", action="store_true", help="change panes and windows, reconnect, then continue output")
     ap.add_argument("--recheck", action="store_true", help="compare the saved differences in out/ again (after changing this script)")
     ap.add_argument("--replay", action="store_true", help="the scenarios straight into tmux and libghostty-vt, no window: do they mean the same?")
     ap.add_argument("--probe", metavar="BYTES", help="what tmux and the app each make of these bytes (escapes as in Python: \x1b[3g)")
@@ -462,12 +526,12 @@ def main():
                 state = "same" if not diffs else "KNOWN" if scen in KNOWN else "DIFF"
                 print(f"{state} {scen} {seed} {cols}x{rows}" + ("".join("\n  " + d for d in diffs[:4]) if state == "DIFF" else ""), flush=True)
         return
-    out = os.path.join(HERE, "out")
+    name = f"svbench-ctl{uuid.uuid4().hex[:12]}"
+    out = os.path.join(HERE, "out", "lifecycle" if args.lifecycle else "")
     os.makedirs(out, exist_ok=True)
     for f in os.listdir(out):
         if os.path.isfile(os.path.join(out, f)):
             os.remove(os.path.join(out, f))
-    name = f"svbench-ctl{os.getpid()}"
     rdir = f"/tmp/svanterm-bench/{name}"
     dump = os.path.join(out, "panes.json")
     work = os.path.join(out, "vt")
@@ -476,14 +540,24 @@ def main():
     remote(f"mkdir -p {rdir}")
     scp(os.path.join(HERE, "gen.py"), os.path.join(HERE, "cap.py"), f"{HOST}:{rdir}/")
     # Three panes: one wide on the left, two on the right.
+    program = "stty raw -echo; exec cat" if args.lifecycle else "exec sleep 1000000"
     remote(
-        f"tmux -L {name} -f /dev/null new-session -d -s cc -x 200 -y 50 'exec sleep 1000000' && "
-        f"tmux -L {name} split-window -h -t cc 'exec sleep 1000000' && "
-        f"tmux -L {name} split-window -v -t cc 'exec sleep 1000000'"
+        f"tmux -L {name} -f /dev/null new-session -d -s cc -x 200 -y 50 '{program}' && "
+        f"tmux -L {name} split-window -h -t cc '{program}' && "
+        f"tmux -L {name} split-window -v -t cc '{program}'"
     )
-    title = f"SVTEST-ctl{os.getpid()}"
+    title = "SVTEST-" + name.removeprefix("svbench-")
     env = dict(os.environ, SVMONITOR="DISPLAY1", SVPANEDUMP=dump, SVNOCLIPBOARD="1")
-    app = subprocess.Popen([args.exe, "--exec", f"tmux -L {name} -C attach -t cc", "--control", "--title", title], env=env, cwd=ROOT)
+    si = subprocess.STARTUPINFO()
+    if args.lifecycle:
+        env.update(SVSIZE="960x640", SVRENDERER="gdi")
+        si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+        si.wShowWindow = subprocess.SW_HIDE
+    with open(os.path.join(ROOT, "config.json"), encoding="utf-8") as f:
+        host = json.load(f)["sshHost"]
+    with open(os.path.join(out, "config.json"), "w", encoding="utf-8") as f:
+        json.dump({"sshHost": host}, f)
+    app = subprocess.Popen([os.path.abspath(args.exe), "--exec", f"tmux -L {name} -C attach -t cc", "--control", "--title", title], env=env, cwd=out, startupinfo=si)
     report = []
     failed = 0
     try:
@@ -508,7 +582,9 @@ def main():
                 time.sleep(0.05)
             raise RuntimeError("no dump from the app")
 
-        for scen in args.scenarios.split(","):
+        if args.lifecycle:
+            failed = lifecycle(name, rdir, app_dump, report)
+        for scen in [] if args.lifecycle else args.scenarios.split(","):
             for seed in range(args.seeds):
                 panes = [l.split() for l in remote(f"tmux -L {name} list-panes -t cc -F '#{{pane_id}} #{{pane_width}} #{{pane_height}}'").split("\n") if l]
                 remote(f"rm -f {rdir}/done-*")
@@ -567,7 +643,7 @@ def main():
             except subprocess.TimeoutExpired:
                 app.kill()
             remote(f"tmux -L {name} kill-server; rm -rf {rdir}", check=False)
-    print(f"{failed} pane(s) differ" if failed else "all panes the same")
+    print(f"{failed} comparison(s) differ" if failed else "all panes the same")
     sys.exit(1 if failed else 0)
 
 

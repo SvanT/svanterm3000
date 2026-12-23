@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-# tmux's copy of the screen of every pane in session cc's current window,
-# as JSON: cap.py <server name>. Run on the server by check.py.
+# tmux's copy of the screen of every pane in the current window,
+# as JSON: cap.py <server name> [session]. Run on the server by check.py.
 import json
 import subprocess
 import sys
@@ -14,10 +14,18 @@ def tmux(*args):
 
 out = {}
 fmt = "#{pane_id} #{pane_width} #{pane_height} #{cursor_x} #{cursor_y} #{alternate_on} #{pane_in_mode}"
-for line in tmux("list-panes", "-t", "cc", "-F", fmt).decode().splitlines():
-    pid, w, h, cx, cy, alt, mode = line.split()
+fmt += " #{pane_active} #{pane_left} #{pane_top} #{window_zoomed_flag} #{pane_tabs}"
+session = sys.argv[2] if len(sys.argv) > 2 else "cc"
+for line in tmux("list-panes", "-t", session, "-F", fmt).decode().splitlines():
+    pid, w, h, cx, cy, alt, mode, active, left, top, zoom, tabs = line.split(" ")
+    if zoom == "1" and active == "0":
+        continue
     cap = tmux("capture-pane", "-p", "-e", "-N", "-t", pid)
     out[pid[1:]] = {
+        "active": active == "1",
+        "tabs": [int(x) for x in tabs.split(",") if x],
+        "left": int(left),
+        "top": int(top),
         "w": int(w),
         "h": int(h),
         "cursor": [int(cx), int(cy)],

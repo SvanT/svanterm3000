@@ -9,7 +9,14 @@ use serde_json::{Value, json};
 use std::ffi::c_void;
 
 pub fn write(panes: &dyn Panes, path: &str) {
-    let out = panes.shown().into_iter().filter_map(|id| panes.term(id).map(|t| pane(id, t))).collect();
+    let out = panes.shown().into_iter().filter_map(|id| {
+        let place = panes.pane_rect(id)?;
+        let mut p = pane(id, panes.term(id)?);
+        p["active"] = json!(panes.active_pane() == Some(id));
+        p["left"] = json!(place.x);
+        p["top"] = json!(place.y);
+        Some(p)
+    }).collect();
     let tmp = format!("{path}.tmp");
     if std::fs::write(&tmp, Value::Array(out).to_string()).is_ok() {
         let _ = std::fs::rename(&tmp, path);
