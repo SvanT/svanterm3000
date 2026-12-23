@@ -37,6 +37,8 @@ impl Drop for Direct {
 
 impl Panes for Direct {
     fn feed(&mut self, data: &[u8]) {
+        #[cfg(feature = "bench")]
+        crate::trace::output(data);
         self.term.write(data);
         self.changed = true;
     }

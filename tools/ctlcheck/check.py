@@ -7,6 +7,7 @@ screen.
 
     python tools/ctlcheck/check.py [--exe PATH] [--scenarios a,b] [--seeds N]
     python tools/ctlcheck/check.py --lifecycle
+    python tools/ctlcheck/check.py --input
 
 Writes a report and each difference's details to tools/ctlcheck/out/ (not
 in git). No window takes focus; nothing touches tmux session main or the
@@ -526,6 +527,84 @@ def lifecycle(name, rdir, hwnd, app_dump, report):
     return failed
 
 
+PASTE = "a" * 4095 + "🌍" + "å漢字\t'\"\\$HOME; #{pane_id}\r\nnext\n" * 250 + "end;"
+
+
+def input_checks(name, rdir, hwnd, report):
+    """Read what each raw PTY received, including escapes invisible in a screenshot."""
+    t = f"tmux -L {name}"
+    failed = 0
+    send = user32.SendMessageW
+    send.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+
+    def key(vk, mods=0):
+        send(hwnd, 0x8007, vk, mods)
+
+    def text(s, alt=False):
+        raw = s.encode("utf-16-le")
+        for i in range(0, len(raw), 2):
+            send(hwnd, 0x106 if alt else 0x102, int.from_bytes(raw[i:i + 2], "little"), 0)
+
+    def check(label, left=b"", right=b""):
+        nonlocal failed
+        # Drain the two test panes between cases.
+        data = remote("sleep 0.2; " + "; ".join(
+            f"od -An -v -tx1 {rdir}/keys{i}; echo END; : > {rdir}/keys{i}" for i in (0, 1)))
+        diffs = []
+        for i, want in enumerate((left, right)):
+            got = bytes.fromhex(data.split("END")[i])
+            if got != want:
+                pos = next((j for j, (a, b) in enumerate(zip(want, got)) if a != b), min(len(want), len(got)))
+                diffs.append(f"%{i} at {pos}: want {want[pos:pos+28]!r} ({len(want)}), got {got[pos:pos+28]!r} ({len(got)})")
+        failed += bool(diffs)
+        report.append(("DIFF " if diffs else "same ") + label + "".join("\n  " + d for d in diffs))
+        print(report[-1], flush=True)
+
+    chars = "".join(map(chr, range(32, 127))) + "åß漢字🌍e\u0301"
+    text(chars)
+    check("printable ASCII and Unicode", chars.encode())
+    burst = "0123456789abcdef" * 64
+    text(burst)
+    check("rapid typing in order", burst.encode())
+    text("\r\t\x1b\x01\x08\n\x1c\x1d\x1e\x1f")
+    text("a", alt=True)
+    check("control and Meta", b"\r\t\x1b\x01\x08\n\x1c\x1d\x1e\x1f\x1ba")
+    for vk, mods in [(0x26, 0), (0x25, 2), (0x28, 1), (0x27, 4), (9, 1), (0x74, 0), (0x2e, 0), (8, 0)]:
+        key(vk, mods)
+        if vk in (8, 9):
+            text(chr(vk))
+    check("arrows, modifiers, Shift+Tab, F5, Delete, Backspace", b"\x1b[A\x1b[1;5D\x1b[1;2B\x1b[1;3C\x1b[Z\x1b[15~\x1b[3~\x7f")
+    key(9, 2)  # Ctrl+Tab does not produce WM_CHAR
+    key(ord("A"))
+    text("a")
+    key(13, 1)
+    text("\r")
+    key(13, 2)
+    text("\n")
+    check("bound Ctrl+Tab followed by a letter, Shift+Enter and Ctrl+Enter", b"TABaSHIFTCTRL")
+    paste = PASTE.replace("\r\n", "\n").replace("\n", "\r").encode()
+    key(ord("V"), 2)
+    text("\x16")
+    check("multiline paste", paste)
+    text("\x02x")
+    key(0x26)
+    text("next")
+    check("prefix switch immediately followed by application Up and text", right=b"\x1bOAnext")
+    key(ord("V"), 2)
+    text("\x16")
+    check("bracketed paste", right=b"\x1b[200~" + paste + b"\x1b[201~")
+    kept = remote(f"{t} show-buffer -b svpaste 2>/dev/null || true").strip() == "keep"
+    failed += not kept
+    report.append(("same " if kept else "DIFF ") + "unrelated named buffer preserved")
+    print(report[-1], flush=True)
+    remote(f"{t} detach-client -s cc")
+    text("offline")
+    time.sleep(2)
+    text("online")
+    check("reconnect drops stale input", right=b"online")
+    return failed
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--exe", default=os.path.join(ROOT, "target", "release", "svanterm3000.exe"))
@@ -533,6 +612,7 @@ def main():
     ap.add_argument("--seeds", type=int, default=1, help="runs of each scenario, each with new random output")
     ap.add_argument("--keep", action="store_true", help="leave the window and server when done")
     ap.add_argument("--lifecycle", action="store_true", help="change panes and windows, reconnect, then continue output")
+    ap.add_argument("--input", action="store_true", help="check the bytes received by raw panes after typing and pasting")
     ap.add_argument("--recheck", action="store_true", help="compare the saved differences in out/ again (after changing this script)")
     ap.add_argument("--replay", action="store_true", help="the scenarios straight into tmux and libghostty-vt, no window: do they mean the same?")
     ap.add_argument("--probe", metavar="BYTES", help="what tmux and the app each make of these bytes (escapes as in Python: \x1b[3g)")
@@ -575,7 +655,7 @@ def main():
                 print(f"{state} {scen} {seed} {cols}x{rows}" + ("".join("\n  " + d for d in diffs[:4]) if state == "DIFF" else ""), flush=True)
         return
     name = f"svbench-ctl{uuid.uuid4().hex[:12]}"
-    out = os.path.join(HERE, "out", "lifecycle" if args.lifecycle else "")
+    out = os.path.join(HERE, "out", "input" if args.input else "lifecycle" if args.lifecycle else "")
     os.makedirs(out, exist_ok=True)
     for f in os.listdir(out):
         if os.path.isfile(os.path.join(out, f)):
@@ -587,17 +667,24 @@ def main():
 
     remote(f"mkdir -p {rdir}")
     scp(os.path.join(HERE, "gen.py"), os.path.join(HERE, "cap.py"), f"{HOST}:{rdir}/")
-    # Three panes: one wide on the left, two on the right.
-    program = "stty raw -echo; exec cat" if args.lifecycle else "exec sleep 1000000"
-    remote(
-        f"tmux -L {name} -f /dev/null new-session -d -s cc -x 200 -y 50 '{program}' && "
-        f"tmux -L {name} split-window -h -t cc '{program}' && "
-        f"tmux -L {name} split-window -v -t cc '{program}'"
-    )
+    t = f"tmux -L {name}"
+    if args.input:
+        remote(f"{t} -f /dev/null new-session -d -s cc 'stty raw -echo; exec cat >> {rdir}/keys0' && "
+               f"{t} split-window -hd -t cc 'stty raw -echo; printf \"\\033[?1h\\033[?2004h\"; exec cat >> {rdir}/keys1' && "
+               f"{t} bind-key x select-pane -t %1 && {t} set-buffer -b svpaste keep && "
+               f"{t} bind-key -n C-Tab send-keys -l TAB && {t} bind-key -n S-Enter send-keys -l SHIFT && "
+               f"{t} bind-key -n C-Enter send-keys -l CTRL")
+    else:
+        # Three panes: one wide on the left, two on the right.
+        program = "stty raw -echo; exec cat" if args.lifecycle else "exec sleep 1000000"
+        remote(f"{t} -f /dev/null new-session -d -s cc -x 200 -y 50 '{program}' && "
+               f"{t} split-window -h -t cc '{program}' && {t} split-window -v -t cc '{program}'")
     title = "SVTEST-" + name.removeprefix("svbench-")
     env = dict(os.environ, SVMONITOR="DISPLAY1", SVPANEDUMP=dump, SVNOCLIPBOARD="1")
     si = subprocess.STARTUPINFO()
-    if args.lifecycle:
+    if args.input:
+        env["SVCLIPTEXT"] = PASTE
+    if args.lifecycle or args.input:
         env.update(SVSIZE="960x640", SVRENDERER="gdi")
         si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
         si.wShowWindow = subprocess.SW_HIDE
@@ -630,9 +717,11 @@ def main():
                 time.sleep(0.05)
             raise RuntimeError("no dump from the app")
 
-        if args.lifecycle:
+        if args.input:
+            failed = input_checks(name, rdir, hwnd, report)
+        elif args.lifecycle:
             failed = lifecycle(name, rdir, hwnd, app_dump, report)
-        for scen in [] if args.lifecycle else args.scenarios.split(","):
+        for scen in [] if args.lifecycle or args.input else args.scenarios.split(","):
             for seed in range(args.seeds):
                 panes = [l.split() for l in remote(f"tmux -L {name} list-panes -t cc -F '#{{pane_id}} #{{pane_width}} #{{pane_height}}'").split("\n") if l]
                 remote(f"rm -f {rdir}/done-*")

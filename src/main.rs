@@ -69,6 +69,10 @@ const WM_APP_TOGGLE_MODE: u32 = WM_APP + 4;
 // Bench builds: the shown panes' screens to SVPANEDUMP (tools/ctlcheck).
 #[cfg(feature = "bench")]
 const WM_APP_DUMP_PANES: u32 = WM_APP + 5;
+// tools/ctlcheck can send keys with explicit modifiers without using
+// the user's keyboard or clipboard.
+#[cfg(feature = "bench")]
+const WM_APP_TEST_KEY: u32 = WM_APP + 7;
 // Not in the windows crate's WindowsAndMessaging module.
 const WM_MOUSELEAVE: u32 = 0x02A3;
 // Fires if a program holds the screen (synchronized output) for too long.
@@ -509,7 +513,6 @@ impl App {
                             let _ = f.write_all(&chunk);
                         }
                     }
-                    trace!(output(&chunk));
                     #[cfg(feature = "bench")]
                     let t0 = Instant::now();
                     self.panes.feed(&chunk);
@@ -569,8 +572,10 @@ impl App {
 
     // Keys that don't come through WM_CHAR, or must not be sent as their
     // WM_CHAR. Returns true when handled.
-    fn on_keydown(&mut self, vk: u16) -> bool {
-        let mods = Self::mods();
+    fn on_keydown(&mut self, vk: u16, mods: GhosttyMods) -> bool {
+        // Some shortcuts (Ctrl+Tab) never generate WM_CHAR. Suppression
+        // belongs only to the keydown that requested it.
+        self.suppress_char = false;
         let ctrl = mods as u32 & GHOSTTY_MODS_CTRL != 0;
         let shift = mods as u32 & GHOSTTY_MODS_SHIFT != 0;
         let alt = mods as u32 & GHOSTTY_MODS_ALT != 0;
@@ -1096,7 +1101,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             WM_ERASEBKGND => LRESULT(1),
             WM_KEYDOWN | WM_SYSKEYDOWN => {
                 let mut handled = false;
-                with_app(&mut |app| handled = app.on_keydown(wp.0 as u16));
+                with_app(&mut |app| handled = app.on_keydown(wp.0 as u16, App::mods()));
                 if handled { LRESULT(0) } else { DefWindowProcW(hwnd, msg, wp, lp) }
             }
             WM_CHAR => {
@@ -1256,6 +1261,13 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             }
             WM_APP_TOGGLE_MODE => {
                 toggle_mode();
+                LRESULT(0)
+            }
+            #[cfg(feature = "bench")]
+            WM_APP_TEST_KEY if std::env::var_os("SVNOCLIPBOARD").is_some() => {
+                with_app(&mut |app| {
+                    app.on_keydown(wp.0 as u16, lp.0 as GhosttyMods);
+                });
                 LRESULT(0)
             }
             #[cfg(feature = "bench")]
@@ -1651,6 +1663,35 @@ unsafe fn init_window(hwnd: HWND, ssh: ssh::Ssh, id: ssh::WindowId, control: boo
         SetTimer(Some(hwnd), UNCLOAK_TIMER, UNCLOAK_AFTER_MS, None);
     }
     true
+}
+
+#[test]
+fn shortcut_without_wm_char_keeps_the_next_letter() {
+    unsafe {
+        let hwnd = CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!("SVTEST-keys"), WS_POPUP, 0, 0, 800, 600, None, None, None, None).unwrap();
+        let (ssh, mut commands) = ssh::Ssh::test_channel();
+        assert!(init_window(hwnd, ssh, 1, true, None));
+        commands.try_recv().unwrap();
+        let key = hwnd.0 as isize;
+        APPS.with(|apps| {
+            let mut apps = apps.borrow_mut();
+            let app = apps.get_mut(&key).unwrap();
+            app.held.set(true);
+            assert!(app.on_keydown(VK_TAB.0, GHOSTTY_MODS_CTRL as GhosttyMods));
+            // Ctrl+Tab produces no WM_CHAR on Windows.
+            assert!(!app.on_keydown(b'A' as u16, 0));
+            app.on_char(b'a' as u16, false);
+            assert!(app.on_keydown(VK_BACK.0, 0));
+            app.on_char(8, false);
+            apps.remove(&key);
+        });
+        for expected in ["C-Tab", "a", "BSpace"] {
+            let ssh::Command::Data(_, _, data) = commands.try_recv().unwrap() else { panic!("missing key") };
+            assert_eq!(data, format!("send-keys -K '{expected}'\n").as_bytes());
+        }
+        assert!(commands.try_recv().is_err());
+        DestroyWindow(hwnd).unwrap();
+    }
 }
 
 #[test]

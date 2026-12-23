@@ -297,8 +297,8 @@ const CLIP_HOOKS: [&str; 3] = [
     "set-hook -g after-set-buffer[3000] { if -F '#{&&:#{hook_flag_w},#{client_control_mode}}' { display-message 'svclip #{@svanterm-clip} write #{pane_id} #{hook_flag_b}' } }",
 ];
 
-// A random token for CLIP_HOOKS (kept if the server has one: set -o).
-fn new_clip_token() -> String {
+// Random names for temporary paste buffers and the CLIP_HOOKS token.
+fn random_token() -> String {
     use std::hash::{BuildHasher, Hasher};
     let mut h = std::collections::hash_map::RandomState::new().build_hasher();
     h.write_u128(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
@@ -392,7 +392,7 @@ impl Client {
         self.send("refresh-client -B 'svtitle:%*:#{T:pane-border-format}'", Req::Ignore);
         self.send("display-message -p '#{T:status-format[0]}'", Req::Status);
         self.send("list-panes -s -F '#{pane_id} #{T:pane-border-format}'", Req::Titles);
-        self.send(&format!("set -go @svanterm-clip {}", new_clip_token()), Req::Ignore);
+        self.send(&format!("set -go @svanterm-clip {}", random_token()), Req::Ignore);
         self.send("display-message -p '#{@svanterm-clip}'", Req::ClipToken);
         for hook in CLIP_HOOKS {
             self.send(hook, Req::Ignore);
@@ -414,7 +414,7 @@ impl Client {
             "read" => {
                 // As a terminal answers tmux: the clipboard in a new buffer.
                 if let Some(text) = clipboard_get(self.hwnd) {
-                    self.new_buffer(&text, false);
+                    self.set_buffer(&text, false, None);
                 }
             }
             "write" => {
@@ -426,6 +426,18 @@ impl Client {
                 }
             }
             _ => {}
+        }
+    }
+
+    // Keep each command small and split only at UTF-8 boundaries.
+    fn set_buffer(&mut self, mut text: &str, mut append: bool, name: Option<&str>) {
+        let target = name.map(|n| format!("-b {n} ")).unwrap_or_default();
+        while !text.is_empty() {
+            let (chunk, rest) = text.split_at(text.floor_char_boundary(4096));
+            let a = if append { "-a " } else { "" };
+            self.send(&format!("set-buffer {a}{target}-- {}", quote_text(chunk)), Req::Ignore);
+            text = rest;
+            append = true;
         }
     }
 
@@ -488,6 +500,10 @@ impl Client {
     }
 
     fn output(&mut self, pane: u32, data: &[u8]) {
+        // Count only decoded pane bytes. Layouts and captures contain
+        // commas too, and an %extended-output line may span SSH reads.
+        #[cfg(feature = "bench")]
+        crate::trace::tick(data);
         let now = Instant::now();
         if now.duration_since(self.decayed) >= LAG_DECAY {
             self.decayed = now;
@@ -1222,13 +1238,10 @@ impl Panes for Client {
             return;
         }
         self.scroll_to_bottom();
-        let chars: Vec<char> = text.chars().collect();
-        for (i, chunk) in chars.chunks(4096).enumerate() {
-            let s: String = chunk.iter().collect();
-            let append = if i > 0 { "-a " } else { "" };
-            self.send(&format!("set-buffer {append}-b svpaste -- {}", quote_text(&s)), Req::Ignore);
-        }
-        self.send("paste-buffer -p -d -b svpaste", Req::Ignore);
+        // Buffers are shared across clients, including other SvanTerm windows.
+        let name = format!("svpaste-{}", random_token());
+        self.set_buffer(&text, false, Some(&name));
+        self.send(&format!("paste-buffer -p -d -b {name}"), Req::Ignore);
     }
 
     // tmux brackets it if the pane asked for that.

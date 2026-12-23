@@ -5,8 +5,7 @@ use crate::panes::{CopyMouse, Panes};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
-use super::proto::quote_text;
-use super::{Client, Copy, Pane, Req, clipboard_set};
+use super::{Client, Copy, Pane, clipboard_set};
 
 impl Pane {
     pub(super) fn regrid_copy(&mut self) {
@@ -170,17 +169,7 @@ impl Client {
             return;
         }
         clipboard_set(self.hwnd, text);
-        self.new_buffer(text, append);
-    }
-
-    // The text in a new tmux buffer (or appended to the newest).
-    pub(super) fn new_buffer(&mut self, text: &str, append: bool) {
-        let chars: Vec<char> = text.chars().collect();
-        for (i, chunk) in chars.chunks(4096).enumerate() {
-            let s: String = chunk.iter().collect();
-            let a = if append || i > 0 { "-a " } else { "" };
-            self.send(&format!("set-buffer {a}-- {}", quote_text(&s)), Req::Ignore);
-        }
+        self.set_buffer(text, append, None);
     }
 
     // refresh-now: what the pane printed since copy mode began comes in

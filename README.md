@@ -146,6 +146,7 @@ anything else, neither counted); otherwise it's a DIFF, a real fault.
 ```
 python -I tools\ctlcheck\check.py                      # every scenario, ~5 min
 python -I tools\ctlcheck\check.py --lifecycle          # layouts, sessions and reattaching
+python -I tools\ctlcheck\check.py --input              # keys and pastes received by raw panes
 python -I tools\ctlcheck\check.py --scenarios fuzz --seeds 3
 python -I tools\ctlcheck\check.py --replay             # no window: tmux and libghostty-vt only
 python -I tools\ctlcheck\check.py --bisect "fuzz 0 97 53"
@@ -159,6 +160,12 @@ after reattachment to check saved cursors, tab stops, pending wraps and
 scroll regions. It also resizes a busy pane, cycles zoom, then uses the
 mouse wheel to check that copy mode freezes output and catches up on exit.
 See `tools/ctlcheck/out/lifecycle/report.txt`.
+
+`--input` sends character messages and virtual keys with explicit modifiers
+to a hidden bench window using a fake clipboard. It checks the bytes received
+in two raw panes, including typing across a pane switch, application cursor
+keys, prefix bindings, Unicode, multi-chunk bracketed and plain paste, and
+input during reconnect. See `tools/ctlcheck/out/input/report.txt`.
 
 `--replay` feeds each scenario's bytes straight into a tmux pane and into
 a pane terminal made as control mode makes them (`--bench-vt`, no window
@@ -333,7 +340,9 @@ ClearType settings and the cost of building fonts. In a bench build,
 `SVTRACE=<folder>` writes a file per run when the window closes: for each
 `,` typed (the latency probe's key), how long its echo took to arrive and
 then until the draw call returns. This excludes the wait for the display
-to show the frame. For probes that post keys, `input-qpc` records the
+to show the frame. Control mode counts commas only in decoded pane output,
+so captures and layout messages cannot look like echoes. For probes that
+post keys, `input-qpc` records the
 performance counter when the UI handles each comma. The trace also records
 the largest queue seen at dispatch, batch size and duration, draw counts,
 MB parsed, parse and draw time. Set it before running `tools\latency\ab.ps1`

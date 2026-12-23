@@ -46,10 +46,10 @@ impl Client {
         // pass it to the pane, so it goes there without -K.
         let unbound = table == "root" && binding.is_none() && !is_prefix && !self.bindings.contains_key(&("root".to_string(), "Any".to_string()));
         if unbound && is_special_key(name) {
-            if let Some(id) = self.active_pane() {
-                self.send(&format!("send-keys -t %{id} {}", quote(name)), Req::Ignore);
-                return;
-            }
+            // Let tmux resolve the active pane in command order. A previous
+            // binding may have switched it before we get the notification.
+            self.send(&format!("send-keys {}", quote(name)), Req::Ignore);
+            return;
         }
         if let Some(cmd) = binding {
             let (word, rest) = cmd.split_once(' ').unwrap_or((cmd.as_str(), ""));
@@ -383,6 +383,22 @@ pub(super) fn char_key(c: char, alt: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn concurrent_pastes_use_separate_buffers() {
+        let paste = || {
+            let mut c = Client::new(0, 80, 24, (8, 16), std::rc::Rc::new(|_| {}));
+            let prefix = "x".repeat(4095);
+            c.paste(&format!("{prefix}🌍\r\nnext"));
+            let commands = String::from_utf8(c.take_out()).unwrap();
+            let name = commands.split_whitespace().nth(2).unwrap();
+            assert_eq!(commands, format!(
+                "set-buffer -b {name} -- \"{prefix}\"\nset-buffer -a -b {name} -- \"🌍\\nnext\"\npaste-buffer -p -d -b {name}\n"
+            ));
+            name.to_string()
+        };
+        assert_ne!(paste(), paste());
+    }
 
     #[test]
     fn typed_keys() {

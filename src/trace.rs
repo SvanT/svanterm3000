@@ -81,14 +81,12 @@ pub fn output(chunk: &[u8]) {
         T.with(|t| t.borrow_mut().marks.push((unix_ms(), format!("message {text}"))));
         return;
     }
-    // Control mode: only a pane's output counts (layouts and captured
-    // screens have commas too).
-    let tick = if chunk.windows(8).any(|w| w == b"%output ") {
-        chunk.split(|&b| b == b'\n').any(|l| l.starts_with(b"%output ") && l.contains(&b','))
-    } else {
-        chunk.contains(&b',')
-    };
-    if tick {
+    tick(chunk);
+}
+
+pub fn tick(chunk: &[u8]) {
+    if chunk.contains(&b',') {
+        crate::presentlog::mark("arrived");
         T.with(|t| t.borrow_mut().marks.push((unix_ms(), "tick".into())));
         let now = Instant::now();
         T.with(|t| {
@@ -99,6 +97,17 @@ pub fn output(chunk: &[u8]) {
             }
         });
     }
+}
+
+#[test]
+fn control_echo_only_counts_pane_output() {
+    use crate::panes::Panes;
+    let mut c = crate::tmux::Client::new(0, 80, 24, (8, 16), std::rc::Rc::new(|_| {}));
+    key();
+    c.feed(b"%begin 1 1 0\ntext,with,commas\n%end 1 1 0\n%extended-output %1 0 : ,");
+    T.with(|t| assert!(t.borrow().keys.last().unwrap().1.is_none()));
+    c.feed(b"\n");
+    T.with(|t| assert!(t.borrow().keys.last().unwrap().1.is_some()));
 }
 
 pub fn parsed(bytes: usize, took: Duration) {
