@@ -6,7 +6,19 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 use super::proto::quote_text;
-use super::{Client, Copy, Req, clipboard_set};
+use super::{Client, Copy, Pane, Req, clipboard_set};
+
+impl Pane {
+    pub(super) fn regrid_copy(&mut self) {
+        let Some(c) = self.copy.as_mut() else { return };
+        c.cache.borrow_mut().clear();
+        let g = TermGrid::new(&self.term, &c.cache);
+        let hsize = copymode::Grid::hsize(&g);
+        c.mode.regrid(&g, hsize as i64 - c.hsize as i64);
+        c.hsize = hsize;
+        self.term.set_scrolled(c.mode.oy as u64);
+    }
+}
 
 impl Client {
     // Each copy-mode pane's position: drawn at its top right, as tmux's
@@ -47,7 +59,6 @@ impl Client {
         let Some(p) = self.panes.get_mut(&id) else { return };
         let mut load = false;
         if p.copy.is_none() {
-            p.scroll_wanted = 0;
             p.term.scroll_to_bottom();
             let (cx, cy) = p.term.cursor();
             let cache = RefCell::new(HashMap::new());
@@ -59,8 +70,8 @@ impl Client {
             }
             mode.scroll_exit = flags.contains('e');
             mode.hide_position = flags.contains('H');
-            load = !p.history && p.seeding == 0 && !p.term.alt_screen();
-            p.copy = Some(Box::new(Copy { mode, cache, pending: Vec::new(), overflow: false, hsize, deadline: None, drag_at: None, loading: load, queue: Vec::new() }));
+            load = !p.history && !p.term.alt_screen();
+            p.copy = Some(Box::new(Copy { mode, cache, pending: Vec::new(), stale: false, hsize, deadline: None, drag_at: None, loading: load, queue: Vec::new() }));
         }
         if load {
             self.seed_with(id, true);
@@ -92,9 +103,8 @@ impl Client {
             p.last_search = Some(s.to_string());
         }
         p.term.scroll_to_bottom();
-        if c.overflow {
-            let history = p.history;
-            self.seed_with(id, history);
+        if c.stale {
+            self.seed(id);
         } else if !c.pending.is_empty() {
             p.term.write(&c.pending);
         }
@@ -178,9 +188,10 @@ impl Client {
     pub(super) fn copy_refresh(&mut self, id: u32) {
         let Some(p) = self.panes.get_mut(&id) else { return };
         let Some(c) = p.copy.as_mut() else { return };
-        if c.overflow {
+        if c.stale {
             let history = p.history;
             c.loading = true;
+            c.stale = false;
             self.seed_with(id, history);
             return;
         }

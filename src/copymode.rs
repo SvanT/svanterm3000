@@ -556,13 +556,40 @@ struct Matches {
     starts: Vec<u64>,
     widths: Vec<u32>,
     sx: u32,
+    // Direction while previewing. Enter can reuse this index for a first
+    // search, which starts differently from repeating an existing search.
+    preview: Option<bool>,
 }
 
 impl Matches {
+    fn new(g: &dyn Grid, needle: &str) -> Self {
+        Self { needle: needle.to_string(), starts: Vec::new(), widths: Vec::new(), sx: g.sx(), preview: None }
+    }
+
+    fn scan(&mut self, g: &dyn Grid, rows: std::ops::Range<u32>) {
+        let cis = CopyMode::is_lowercase(&self.needle);
+        for py in rows {
+            let mut px = 0;
+            while let Some((p, w)) = CopyMode::search_lr(g, &self.needle, py, px, self.sx, cis) {
+                self.starts.push(py as u64 * self.sx as u64 + p as u64);
+                self.widths.push(w.max(1));
+                px = p + w.max(1);
+            }
+        }
+    }
+
     fn at(&self, pos: u64) -> Option<usize> {
         let i = self.starts.partition_point(|&s| s <= pos);
         (i > 0 && pos < self.starts[i - 1] + self.widths[i - 1] as u64).then(|| i - 1)
     }
+}
+
+// While typing, show nearby matches immediately. Finish indexing the frozen
+// grid between input messages. Another edit replaces this work entirely.
+struct Preview {
+    down: bool,
+    next: u32,
+    matches: Matches,
 }
 
 /// What a command asks of the caller.
@@ -634,8 +661,8 @@ pub struct CopyMode {
     searchstr: Option<String>,
     // Where an incremental search began (cx, cy, oy).
     search_start: Option<(u32, u32, u32)>,
+    preview: Option<Preview>,
     matches: Option<Matches>,
-    searchindex: Option<usize>,
     /// The count (send-keys -N, or typed digits) for the next command.
     pub prefix: u32,
 }
@@ -679,8 +706,8 @@ impl CopyMode {
             searchtype: SearchType::None,
             searchstr: None,
             search_start: None,
+            preview: None,
             matches: None,
-            searchindex: None,
             prefix: 1,
         };
         c.cy = cy.min(sy.saturating_sub(1));
@@ -709,7 +736,16 @@ impl CopyMode {
         }
         self.oy = self.oy.min(g.hsize());
         self.cy = self.cy.min(g.sy().saturating_sub(1));
-        self.matches = None;
+        if let Some((x, y, back)) = self.search_start.as_mut() {
+            *x = (*x).min(g.sx() - 1);
+            *y = (*y).min(g.sy() - 1);
+            *back = (*back).min(g.hsize());
+        }
+        if let Some(m) = self.matches.take() && let Some(down) = m.preview {
+            self.search_preview(g, down, Some(&m.needle));
+            return;
+        }
+        self.preview = None;
         if let Some(s) = self.searchstr.clone().filter(|_| self.searchtype != SearchType::None) {
             self.search_marks(g, &s);
         }
@@ -1772,38 +1808,30 @@ impl CopyMode {
         !s.chars().any(|c| c.is_ascii_uppercase())
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn search_jump(&mut self, g: &dyn Grid, needle: &str, mut fx: u32, fy: u32, endline: u32, cis: bool, wrap: bool, down: bool) -> bool {
-        let sx = g.sx();
-        let mut found = None;
-        if down {
-            for i in fy..=endline {
-                if let Some((px, _)) = Self::search_lr(g, needle, i, fx, sx, cis) {
-                    found = Some((px, i));
-                    break;
-                }
-                fx = 0;
-            }
+    // Marks are non-overlapping. Search the starting row normally (and
+    // backwards within the destination row) to keep tmux's overlap rules.
+    // The index lets us skip any intervening rows, even on a wrap.
+    fn search_jump(&mut self, g: &dyn Grid, fx: u32, fy: u32, wrap: bool, down: bool) -> bool {
+        let Some(m) = self.matches.as_ref().filter(|m| !m.starts.is_empty()) else { return false };
+        let sx = m.sx as u64;
+        let cis = Self::is_lowercase(&m.needle);
+        let found = if down {
+            Self::search_lr(g, &m.needle, fy, fx, m.sx, cis).map(|(x, _)| (x, fy)).or_else(|| {
+                let i = m.starts.partition_point(|&p| p < (fy as u64 + 1) * sx);
+                let pos = *m.starts.get(i).or_else(|| wrap.then(|| &m.starts[0]))?;
+                Some(((pos % sx) as u32, (pos / sx) as u32))
+            })
         } else {
-            let mut i = fy + 1;
-            while endline < i {
-                if let Some(px) = Self::search_rl(g, needle, i - 1, 0, fx + 1, cis) {
-                    found = Some((px, i - 1));
-                    break;
-                }
-                fx = sx - 1;
-                i -= 1;
-            }
-        }
-        if let Some((px, py)) = found {
-            self.scroll_to(g, px, py);
-            return true;
-        }
-        if wrap {
-            let (x, y) = if down { (0, 0) } else { (sx - 1, g.hsize() + g.sy() - 1) };
-            return self.search_jump(g, needle, x, y, fy, cis, false, down);
-        }
-        false
+            Self::search_rl(g, &m.needle, fy, 0, fx + 1, cis).map(|x| (x, fy)).or_else(|| {
+                let i = m.starts.partition_point(|&p| p < fy as u64 * sx);
+                let end = if i == 0 && wrap { m.starts.len() } else { i };
+                let y = (m.starts[end.checked_sub(1)?] / sx) as u32;
+                Self::search_rl(g, &m.needle, y, 0, m.sx, cis).map(|x| (x, y))
+            })
+        };
+        let Some((x, y)) = found else { return false };
+        self.scroll_to(g, x, y);
+        true
     }
 
     // The match at a cell in view (tmux marks only the visible cells).
@@ -1830,30 +1858,14 @@ impl CopyMode {
 
     // Find every match in the grid.
     fn search_marks(&mut self, g: &dyn Grid, needle: &str) {
-        let cis = Self::is_lowercase(needle);
-        let sx = g.sx();
-        let (mut starts, mut widths) = (Vec::new(), Vec::new());
-        for py in 0..g.hsize() + g.sy() {
-            let mut px = 0;
-            while let Some((p, w)) = Self::search_lr(g, needle, py, px, sx, cis) {
-                starts.push(py as u64 * sx as u64 + p as u64);
-                widths.push(w.max(1));
-                px = p + w.max(1);
-            }
-        }
-        self.matches = Some(Matches { needle: needle.to_string(), starts, widths, sx });
+        let mut m = Matches::new(g, needle);
+        m.scan(g, 0..g.hsize() + g.sy());
+        self.matches = Some(m);
     }
 
     fn clear_marks(&mut self) {
+        self.preview = None;
         self.matches = None;
-        self.searchindex = None;
-    }
-
-    fn search_set_index(&mut self, fx: u32, fy: u32) {
-        self.searchindex = self.matches.as_ref().and_then(|m| {
-            let pos = fy as u64 * m.sx as u64 + fx as u64;
-            m.starts.binary_search(&pos).ok().map(|i| i + 1)
-        });
     }
 
     /// Search for searchstr, down or up (window_copy_search).
@@ -1862,30 +1874,38 @@ impl CopyMode {
         if self.matches.as_ref().is_some_and(|m| m.needle != needle) {
             self.clear_marks();
         }
-        let visible_only = self.matches.is_some();
+        // Enter before the last slice: finish from where the preview left off.
+        if let Some(mut pending) = self.preview.take() {
+            pending.matches.scan(g, pending.next..g.hsize() + g.sy());
+            pending.matches.preview = Some(pending.down);
+            self.matches = Some(pending.matches);
+        }
+        let repeat = if let Some(m) = self.matches.as_mut() {
+            m.preview.take().is_none()
+        } else {
+            self.search_marks(g, &needle);
+            false
+        };
+        self.find_match(g, down, repeat)
+    }
+
+    fn find_match(&mut self, g: &dyn Grid, down: bool, repeat: bool) -> bool {
         let mut fx = self.cx;
         let mut fy = self.py(g);
-        let wrapflag = self.opts.wrap_search;
-        let cis = Self::is_lowercase(&needle);
-        let endline;
+        let wrapflag = self.opts.wrap_search && self.preview.is_none();
         if down {
             if self.opts.vi {
-                if self.matches.is_some() {
+                if repeat {
                     self.move_after_search_mark(g, &mut fx, &mut fy, wrapflag);
                 } else {
                     Self::move_right(g, &mut fx, &mut fy, wrapflag);
                 }
             }
-            endline = g.hsize() + g.sy() - 1;
         } else {
             Self::move_left(g, &mut fx, &mut fy, wrapflag);
-            endline = 0;
         }
-        let found = self.search_jump(g, &needle, fx, fy, endline, cis, wrapflag, down);
+        let found = self.search_jump(g, fx, fy, wrapflag, down);
         if found {
-            if !visible_only {
-                self.search_marks(g, &needle);
-            }
             fx = self.cx;
             fy = self.py(g);
             if down {
@@ -1894,12 +1914,11 @@ impl CopyMode {
                     Self::move_left(g, &mut px, &mut py, false);
                     if (px, py) != (fx, fy) && self.mark_at(g, px, py) == Some(at) {
                         self.move_after_search_mark(g, &mut fx, &mut fy, wrapflag);
-                        self.search_jump(g, &needle, fx, fy, endline, cis, wrapflag, down);
+                        self.search_jump(g, fx, fy, wrapflag, down);
                         fx = self.cx;
                         fy = self.py(g);
                     }
                 }
-                self.search_set_index(fx, fy);
                 if !self.opts.vi {
                     self.move_after_search_mark(g, &mut fx, &mut fy, wrapflag);
                     self.cx = fx;
@@ -1917,12 +1936,7 @@ impl CopyMode {
                         Self::move_left(g, &mut fx, &mut fy, false);
                     }
                 }
-                fx = self.cx;
-                fy = self.py(g);
-                self.search_set_index(fx, fy);
             }
-        } else if !visible_only {
-            self.search_marks(g, &needle);
         }
         found
     }
@@ -2062,10 +2076,19 @@ impl CopyMode {
             Some(t) if !t.is_empty() => {
                 let start = *self.search_start.get_or_insert((self.cx, self.cy, self.oy));
                 (self.cx, self.cy, self.oy) = start;
-                let saved = (self.searchtype, self.searchstr.take());
-                self.searchstr = Some(t.to_string());
-                self.search(g, down);
-                (self.searchtype, self.searchstr) = (saved.0, saved.1);
+                self.clear_marks();
+                let rows = g.hsize() + g.sy();
+                let mut m = Matches::new(g, t);
+                if rows > 512 {
+                    let top = g.hsize() - self.oy;
+                    m.scan(g, top.saturating_sub(128)..rows.min(top + g.sy() + 128));
+                    self.preview = Some(Preview { down, next: 0, matches: Matches::new(g, t) });
+                } else {
+                    m.scan(g, 0..rows);
+                }
+                m.preview = Some(down);
+                self.matches = Some(m);
+                self.find_match(g, down, false);
             }
             _ => {
                 if let Some((x, y, o)) = self.search_start.take() {
@@ -2080,12 +2103,36 @@ impl CopyMode {
         self.update_selection(g, false);
     }
 
-    /// End a preview: back to where it began (the real search follows).
+    // Keep input responsive even on a cold grid. The terminal and its row
+    // cache stay on their owning thread. Only publish the exact count.
+    pub fn preview_step(&mut self, g: &dyn Grid) -> Option<bool> {
+        let p = self.preview.as_mut()?;
+        let start = std::time::Instant::now();
+        let rows = g.hsize() + g.sy();
+        while p.next < rows {
+            let end = (p.next + 64).min(rows);
+            p.matches.scan(g, p.next..end);
+            p.next = end;
+            if p.next < rows && start.elapsed() >= std::time::Duration::from_millis(1) {
+                return Some(true);
+            }
+        }
+        let mut p = self.preview.take().unwrap();
+        if let Some(origin) = self.search_start {
+            (self.cx, self.cy, self.oy) = origin;
+            p.matches.preview = Some(p.down);
+            self.matches = Some(p.matches);
+            self.find_match(g, p.down, false);
+            self.update_selection(g, false);
+        }
+        Some(false)
+    }
+
+    /// Return to the origin for Enter, reusing a complete index.
     pub fn end_preview(&mut self) {
         if let Some((x, y, o)) = self.search_start.take() {
             (self.cx, self.cy, self.oy) = (x, y, o);
         }
-        self.matches = None;
     }
 
     // Mouse.
@@ -2293,7 +2340,9 @@ impl CopyMode {
             return None;
         }
         let mut s = format!("[{}/{}]", self.oy, g.hsize());
-        if let Some(m) = &self.matches {
+        if self.preview.is_some() {
+            s.push_str(" (searching…)");
+        } else if let Some(m) = &self.matches {
             s.push_str(&format!(" ({} results)", m.starts.len()));
         }
         Some(s)
@@ -3014,6 +3063,49 @@ mod tests {
 #[cfg(test)]
 mod preview_tests {
     use super::*;
+
+    #[test]
+    fn large_preview_replaces_cancels_and_wraps() {
+        let mut lines = vec!["other"; 2000];
+        lines[10] = "distant";
+        lines[1998] = "nearby";
+        let g = MemGrid::new(10, 10, &lines);
+        let mut c = CopyMode::new(&g, Options { vi: true, wrap_search: true, word_separators: " ".into() }, 0, 9);
+        c.search_preview(&g, false, Some("near"));
+        assert_eq!(c.py(&g), 1998);
+        assert!(c.preview.is_some());
+        c.search_preview(&g, false, None);
+        assert_eq!(c.py(&g), 1999);
+        assert_eq!(c.preview_step(&g), None);
+
+        c.search_preview(&g, false, Some("other"));
+        c.search_preview(&g, true, Some("distant"));
+        assert!(c.position(&g).unwrap().contains("searching"));
+        while c.preview_step(&g) == Some(true) {}
+        assert_eq!(c.py(&g), 10);
+        assert!(c.position(&g).unwrap().contains("(1 results)"));
+        c.end_preview();
+        c.command(&g, "search-forward", &["distant"]);
+        assert_eq!(c.py(&g), 10);
+        c.search_preview(&g, true, Some("missing"));
+        while c.preview_step(&g) == Some(true) {}
+        assert_eq!(c.py(&g), 10);
+        assert!(c.position(&g).unwrap().contains("(0 results)"));
+    }
+
+    #[test]
+    fn confirm_while_indexing_finds_wrapped_match() {
+        let mut lines = vec!["abc"; 1000];
+        lines[100] = "xxabc\\";
+        lines[101] = "def";
+        let g = MemGrid::new(5, 6, &lines);
+        let mut c = CopyMode::new(&g, Options { vi: true, wrap_search: false, word_separators: " ".into() }, 0, 5);
+        c.search_preview(&g, false, Some("abcdef"));
+        c.end_preview();
+        c.command(&g, "search-backward", &["abcdef"]);
+        assert_eq!((c.cx, c.py(&g)), (2, 100));
+        assert_eq!(c.preview_step(&g), None);
+    }
 
     // A search typed with its preview, then run (as the prompt's Enter
     // does): it ends where the preview showed.

@@ -130,6 +130,10 @@ pub trait Panes {
     fn copy_tick(&mut self) -> Option<std::time::Instant> {
         None
     }
+    /// Run one slice of a search preview. True if it needs another turn.
+    fn search_step(&mut self) -> bool {
+        false
+    }
     /// The mouse cursor at a window cell outside the panes (or during a
     /// drag there), if it's something to click or drag.
     fn chrome_cursor(&self, _col: u16, _row: u16) -> Option<ChromeCursor> {

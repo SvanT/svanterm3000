@@ -59,6 +59,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::*;
 
 const WM_APP_OUTPUT: u32 = WM_APP + 1;
+const WM_APP_SEARCH: u32 = WM_APP + 6;
 const WM_APP_NEW_WINDOW: u32 = WM_APP + 2;
 // Ctrl+Shift+M: every window to the other mode (normal / tmux control).
 const WM_APP_TOGGLE_MODE: u32 = WM_APP + 4;
@@ -189,6 +190,7 @@ struct App {
     hold_armed: Rc<Cell<bool>>,
     // A WM_APP_OUTPUT is queued: the ssh thread posts at most one.
     wake_pending: Arc<AtomicBool>,
+    search_posted: bool,
     // Frame pacing: see request_draw.
     last_draw: Instant,
     draw_due: bool,
@@ -317,11 +319,20 @@ impl App {
         }
     }
 
+    // One queued slice at a time, even if a key changes the query or a
+    // new snapshot arrives before the previous slice runs.
+    fn advance_search(&mut self) {
+        if !self.search_posted && self.panes.search_step() {
+            self.search_posted = unsafe { PostMessageW(Some(self.hwnd), WM_APP_SEARCH, WPARAM(0), LPARAM(0)) }.is_ok();
+        }
+    }
+
     // After input: send it, and draw what it changed here (a selection, a
     // link's underline; in control mode a prompt or a message), which the
     // connection won't answer with.
     fn after_input(&mut self) {
         self.flush();
+        self.advance_search();
         if self.panes.changed() && !self.held.get() {
             self.request_draw();
         }
@@ -523,6 +534,7 @@ impl App {
         #[cfg(feature = "bench")]
         crate::presentlog::mark("parsed");
         self.flush();
+        self.advance_search();
         if self.panes.changed() && !self.held.get() {
             self.request_draw();
             self.settled = self.panes.cursor();
@@ -1051,6 +1063,13 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             }
             WM_APP_OUTPUT => {
                 with_app(&mut |app| app.on_output());
+                LRESULT(0)
+            }
+            WM_APP_SEARCH => {
+                with_app(&mut |app| {
+                    app.search_posted = false;
+                    app.after_input();
+                });
                 LRESULT(0)
             }
             WM_PAINT => {
@@ -1592,6 +1611,7 @@ unsafe fn init_window(hwnd: HWND, ssh: ssh::Ssh, id: ssh::WindowId, control: boo
                     hold_since: at.hold_since,
                     hold_armed: at.hold_armed,
                     wake_pending: at.wake_pending,
+                    search_posted: false,
                     last_draw: Instant::now(),
                     draw_due: false,
                     frame: refresh_interval(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)),

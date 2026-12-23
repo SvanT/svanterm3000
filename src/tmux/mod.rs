@@ -70,8 +70,6 @@ pub struct Pane {
     // tmux's history is in the terminal's scrollback (loaded on the first
     // scroll back; a new seed drops it).
     history: bool,
-    // Rows to scroll once the history is in (up is negative).
-    scroll_wanted: isize,
     // The last search in copy mode, for the next one (as tmux's).
     last_search: Option<String>,
     // Copy mode, if the pane is in it.
@@ -89,9 +87,9 @@ struct Copy {
     mode: CopyMode,
     cache: RefCell<HashMap<u32, Rc<copymode::Row>>>,
     pending: Vec<u8>,
-    // More output came than PENDING_MAX: the pane's screen is captured again
-    // when copy mode ends.
-    overflow: bool,
+    // A resize, pause or overflow means pending bytes can't restore the
+    // live screen. Take a fresh capture when leaving the frozen view.
+    stale: bool,
     // The terminal's rows of history when last read (a reload adds some).
     hsize: u32,
     // A double or triple click selected: copy and leave then (as tmux's
@@ -132,6 +130,12 @@ struct Window {
     active: Option<u32>,
 }
 
+enum SeedPart {
+    Alternate,
+    Screen,
+    State,
+}
+
 // What a reply block answers.
 enum Req {
     Ignore,
@@ -143,9 +147,7 @@ enum Req {
     Status,
     Titles,
     CaptureOptions,
-    SeedAlt(u32),
-    SeedScreen(u32),
-    SeedState { id: u32, history: bool, flags: bool },
+    Seed { id: u32, history: bool, flags: bool, part: SeedPart },
     PromptLabel,
     PromptInput,
     CopyOptions,
@@ -481,9 +483,9 @@ impl Client {
             p.recent += data.len() as u64;
             if let Some(c) = p.copy.as_mut() {
                 // Copy mode shows the pane as it was: the output waits.
-                if p.seeding == 0 && !c.overflow {
+                if p.seeding == 0 && !c.stale {
                     if c.pending.len() + data.len() > PENDING_MAX {
-                        c.overflow = true;
+                        c.stale = true;
                         c.pending = Vec::new();
                     } else {
                         c.pending.extend_from_slice(data);
@@ -493,7 +495,8 @@ impl Client {
             }
             if p.seeding == 0 {
                 p.term.write(data);
-                self.changed = true;
+                // Keep hidden terminals current without preparing a frame.
+                self.changed |= self.current_layout().is_some_and(|(l, _)| l.panes.iter().any(|(id, _)| *id == pane));
             }
         }
         // tmux has taken the title in by now (it parses output before
@@ -603,7 +606,12 @@ impl Client {
                         pane.pausing = false;
                     }
                     self.send(&format!("refresh-client -A '%{p}:continue'"), Req::Ignore);
-                    self.seed(p);
+                    if let Some(copy) = self.panes.get_mut(&p).and_then(|p| p.copy.as_mut()) {
+                        copy.stale = true;
+                        copy.pending.clear();
+                    } else {
+                        self.seed(p);
+                    }
                 }
             }
             "paste-buffer-changed" => self.last_buffer = Some(args.to_string()),
@@ -696,41 +704,54 @@ impl Client {
             Req::CaptureOptions => {
                 self.capture_flags = !error && text(0).split_whitespace().any(|s| s.starts_with("[-") && s.contains('F'));
             }
-            Req::SeedAlt(id) => {
-                if let Some(p) = self.panes.get_mut(&id) {
-                    p.seed.alt = if error { Vec::new() } else { body };
+            Req::Seed { id, history, flags, part } => {
+                // tmux skips the rest of a command sequence on error. Expect
+                // the next part only after success, even if the pane is gone.
+                if !error {
+                    match part {
+                        SeedPart::Alternate => {
+                            if let Some(p) = self.panes.get_mut(&id) {
+                                p.seed.alt = body;
+                            }
+                            self.reqs.push_front(Req::Seed { id, history, flags, part: SeedPart::Screen });
+                            return;
+                        }
+                        SeedPart::Screen => {
+                            if let Some(p) = self.panes.get_mut(&id) {
+                                p.seed.screen = body;
+                            }
+                            self.reqs.push_front(Req::Seed { id, history, flags, part: SeedPart::State });
+                            return;
+                        }
+                        SeedPart::State => {}
+                    }
                 }
-            }
-            Req::SeedScreen(id) => {
-                if let Some(p) = self.panes.get_mut(&id) {
-                    p.seed.screen = body;
-                }
-            }
-            Req::SeedState { id, history, flags } => {
                 let state = text(0);
                 let cell = self.cell;
                 let mut queued = Vec::new();
                 if let Some(p) = self.panes.get_mut(&id) {
                     p.seeding = p.seeding.saturating_sub(1);
-                    apply_seed(p, &state, cell, history, flags);
-                    if let Some(c) = p.copy.as_mut() {
-                        // The pane's history came in (or it was captured
-                        // again): the same text, with more above.
-                        c.cache.borrow_mut().clear();
-                        let g = TermGrid::new(&p.term, &c.cache);
-                        let hsize = copymode::Grid::hsize(&g);
-                        c.mode.regrid(&g, hsize as i64 - c.hsize as i64);
-                        c.hsize = hsize;
-                        c.pending.clear();
-                        c.overflow = false;
-                        if p.seeding == 0 && c.loading {
+                    if error || p.seeding != 0 {
+                        p.seed = Seed::default();
+                        if p.seeding == 0 && let Some(c) = p.copy.as_mut() {
                             c.loading = false;
-                            queued = std::mem::take(&mut c.queue);
+                            c.queue.clear();
+                            c.stale = true;
                         }
-                        p.term.set_scrolled(c.mode.oy as u64);
-                        p.scroll_wanted = 0;
-                    } else if p.history && p.seeding == 0 {
-                        p.term.scroll(std::mem::take(&mut p.scroll_wanted));
+                        return;
+                    }
+                    let size = p.size;
+                    apply_seed(p, &state, cell, history, flags);
+                    if p.copy.is_some() && p.size != size {
+                        // The layout changed while the snapshot was in flight.
+                        p.size = size;
+                        p.term.resize(size.0, size.1, cell.0, cell.1);
+                    }
+                    if let Some(c) = p.copy.as_mut() {
+                        c.pending.clear();
+                        c.loading = false;
+                        queued = std::mem::take(&mut c.queue);
+                        p.regrid_copy();
                     }
                     self.changed = true;
                     self.moved = true;
@@ -1125,6 +1146,17 @@ impl Panes for Client {
 
     fn copy_tick(&mut self) -> Option<Instant> {
         self.copy_timers()
+    }
+
+    fn search_step(&mut self) -> bool {
+        let Some(PromptKind::Command { copy: Some(CopyPrompt { pane, search: Some(_), .. }), .. }) = self.prompt.as_ref().map(|p| &p.kind) else { return false };
+        let id = *pane;
+        match self.with_copy(id, |m, g| m.preview_step(g)).flatten() {
+            Some(true) => return true,
+            Some(false) => self.copy_changed(id),
+            None => {}
+        }
+        false
     }
 
     /// The window got or lost the keyboard: tell the active pane, if its

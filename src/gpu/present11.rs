@@ -213,8 +213,11 @@ impl Presenter for Comp {
         // here for a buffer.
         let mut i = self.free();
         if i.is_none() {
-            let events: Vec<HANDLE> = self.bufs.iter().map(|b| b.available).collect();
+            let events: Vec<HANDLE> = std::iter::once(self.lost_event).chain(self.bufs.iter().map(|b| b.available)).collect();
             unsafe { WaitForMultipleObjects(&events, false, 1000) };
+            if self.lost() {
+                return None;
+            }
             i = self.free();
         }
         let i = i?;

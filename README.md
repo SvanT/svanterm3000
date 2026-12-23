@@ -230,13 +230,23 @@ buffer 5-6 ms later.
 Entering loads the pane's history and visible screen together. A drag
 copies wrapped text as one line, even across the top of the screen.
 SvanTerm uses the wrap flags from `capture-pane -F` where available
-and `capture-pane -J` otherwise. History stays loaded while its window
-is shown. Measured live
+and `capture-pane -J` otherwise. While in copy mode, resizing reflows
+the frozen view locally. If the pane was resized or paused, leaving
+copy mode requests a fresh screen from tmux. Measured live
 (`seq | sed`, a 195-column pane): from the key to the position shown, 52 ms
 with 300 lines, 37-65 ms with 10,000 (+16 MB), 158-164 ms with 100,000
-(+162 MB). With 100,000 lines a search keystroke takes 45-145 ms until the
-screen settles, the first ~360 ms (its rows read from the terminal once);
-searching 10,000 read rows takes ~2.5 ms.
+(+162 MB).
+
+For grids over 512 rows, search previews check the visible rows and
+128 rows on either side first. While the indicator says `searching…`,
+short batches between input messages fill in the remaining matches.
+Editing replaces the pending search. Escape cancels it. Enter uses the
+completed results or finishes the remaining scan immediately.
+
+Run `cargo test --release --locked search_preview_cost -- --ignored --nocapture`
+for a repeatable local comparison with 100,000 rows at 195 columns.
+Across five runs, the median first preview took 0.6 ms and the full count
+took 277 ms. These timings exclude SSH, drawing and message dispatch.
 
 `tools/copymode/diff.py` runs the same commands in tmux's copy mode (a
 throwaway server on the host) and in `src/copymode.rs` and compares the

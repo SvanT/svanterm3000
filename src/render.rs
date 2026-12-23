@@ -370,7 +370,9 @@ impl Renderer {
     /// Whether a frame can be shown now without waiting for a free buffer
     /// (GPU renderer; GDI always can).
     pub fn ready(&mut self) -> bool {
-        self.gpu.as_mut().is_none_or(|g| g.ready())
+        // A lost presenter may never free another buffer. Let prepare()
+        // recover it instead of scheduling more availability checks.
+        self.gpu.as_mut().is_none_or(|g| g.ready() || g.lost())
     }
 
     /// Bench: keep a copy of each frame the GPU presents.

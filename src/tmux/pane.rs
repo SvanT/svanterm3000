@@ -8,7 +8,7 @@ use std::collections::HashSet;
 use std::rc::Rc;
 use std::time::Instant;
 use super::layout::Rect;
-use super::{Client, Pane, Req, Seed, clipboard_set};
+use super::{Client, Pane, Req, Seed, SeedPart, clipboard_set};
 
 impl Client {
     // Make, resize or drop pane terminals to match the windows' layouts.
@@ -29,9 +29,16 @@ impl Client {
                 Some(p) => {
                     p.size = size;
                     p.term.resize(size.0, size.1, self.cell.0, self.cell.1);
-                    // tmux and the terminal may rewrap differently: take
-                    // tmux's screen.
-                    self.seed(id);
+                    if let Some(copy) = p.copy.as_mut() {
+                        // Keep the frozen view and its history locally during a
+                        // drag. Reconcile with tmux once, on leaving copy mode.
+                        copy.stale = true;
+                        copy.pending.clear();
+                        p.regrid_copy();
+                    } else {
+                        // tmux and the terminal may rewrap differently.
+                        self.seed(id);
+                    }
                 }
                 None => {
                     let pane = self.new_pane(size);
@@ -90,7 +97,6 @@ impl Client {
             title: String::new(),
             gesture: ghostty::SelectionGesture::new(),
             history: false,
-            scroll_wanted: 0,
             last_search: None,
             copy: None,
         }
@@ -117,10 +123,9 @@ impl Client {
         let opts = if flags { "-N -F" } else { "-J" };
         let start = if history { "-S - " } else { "" };
         let line = format!(
-            "capture-pane -p -e {opts} -a -q -t %{id} ; capture-pane -p -e {opts} {start}-t %{id} ; display-message -p -t %{id} '#{{alternate_on}} #{{cursor_x}} #{{cursor_y}} #{{cursor_flag}} #{{pane_width}} #{{pane_height}} #{{history_limit}} #{{pane_private_modes}} #{{cursor_shape}} #{{cursor_blinking}} #{{cursor-style}}'\n"
+            "capture-pane -p -e {opts} -a -q -t %{id} ; capture-pane -p -e {opts} {start}-t %{id} ; display-message -p -t %{id} '#{{alternate_on}} #{{cursor_x}} #{{cursor_y}} #{{cursor_flag}} #{{pane_width}} #{{pane_height}} #{{history_limit}} #{{pane_private_modes}} #{{cursor_shape}} #{{cursor_blinking}} #{{cursor-style}} #{{scroll_region_upper}} #{{scroll_region_lower}}'"
         );
-        self.out.extend_from_slice(line.as_bytes());
-        self.reqs.extend([Req::SeedAlt(id), Req::SeedScreen(id), Req::SeedState { id, history, flags }]);
+        self.send(&line, Req::Seed { id, history, flags, part: SeedPart::Alternate });
     }
 
     // Loaded history (~5.5 MB per 10,000 lines of a 64-column pane) is
@@ -133,7 +138,6 @@ impl Client {
                 p.term.scroll_to_bottom();
                 p.term.set_scrollback(0);
                 p.history = false;
-                p.scroll_wanted = 0;
             }
         }
         self.update_positions();
@@ -143,7 +147,6 @@ impl Client {
     pub(super) fn scroll_to_bottom(&mut self) {
         let Some(id) = self.active_pane() else { return };
         if let Some(p) = self.panes.get_mut(&id) {
-            p.scroll_wanted = 0;
             if p.copy.is_none() && p.term.scrolled().0 > 0 {
                 p.term.scroll_to_bottom();
                 self.changed = true;
@@ -198,7 +201,17 @@ pub(super) fn apply_seed(p: &mut Pane, state: &str, cell: (u32, u32), history: b
         v.extend_from_slice(b"\x1b[?1049h\x1b[H");
     }
     replay(&mut v, &seed.screen, flags);
-    v.extend_from_slice(format!("\x1b[{};{}H", cy + 1, cx + 1).as_bytes());
+    // tmux reports zero-based margins and an absolute cursor. Both DECSTBM
+    // and origin mode home the cursor, so position it after restoring them.
+    let mut row = cy;
+    if let (Some(top), Some(bottom)) = (f.get(11).and_then(|s| s.parse::<u32>().ok()), f.get(12).and_then(|s| s.parse::<u32>().ok()))
+        && top < bottom && bottom < h as u32
+    {
+        v.extend_from_slice(format!("\x1b[{};{}r", top + 1, bottom + 1).as_bytes());
+        if modes.contains(&6) {
+            row = cy.saturating_sub(top);
+        }
+    }
     // capture-pane only supplies cells. Restore DECSCUSR even if the
     // editor hasn't changed mode since we attached or resized the pane.
     let mut shape = f.get(8).copied().unwrap_or("default");
@@ -227,6 +240,7 @@ pub(super) fn apply_seed(p: &mut Pane, state: &str, cell: (u32, u32), history: b
     if !modes.contains(&7) {
         v.extend_from_slice(b"\x1b[?7l");
     }
+    v.extend_from_slice(format!("\x1b[{};{}H", row + 1, cx + 1).as_bytes());
     p.term.write(&v);
 }
 
@@ -241,6 +255,128 @@ mod tests {
         let p = c.new_pane((10, 6));
         c.panes.insert(1, p);
         c
+    }
+
+    fn block(c: &mut Client, body: &str) {
+        c.feed(format!("%begin 1 1 1\n{body}%end 1 1 1\n").as_bytes());
+    }
+
+    #[test]
+    fn failed_capture_leaves_next_reply_aligned() {
+        for stage in 0..3 {
+            for gone in [false, true] {
+                let mut c = client();
+                c.seed(1);
+                c.refresh_status();
+                if gone {
+                    c.panes.remove(&1);
+                }
+                for _ in 0..stage {
+                    block(&mut c, "- partial\n");
+                }
+                c.feed(b"%begin 1 2 1\ncan't find pane: %1\n%error 1 2 1\n");
+                block(&mut c, "ready\n");
+                assert_eq!(c.status, "ready");
+                assert!(c.reqs.is_empty());
+                if let Some(p) = c.panes.get(&1) {
+                    assert_eq!(p.seeding, 0);
+                    assert!(p.seed.alt.is_empty() && p.seed.screen.is_empty());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn resize_and_pause_keep_copy_history() {
+        for resize_early in [false, true] {
+            let mut c = client();
+            c.enter_copy(1, "");
+            c.take_out();
+            let resize = b"%layout-change @0 abcd,11x6,0,0,1 abcd,11x6,0,0,1 *\n";
+            if resize_early {
+                c.feed(resize);
+            }
+            block(&mut c, "");
+            block(&mut c, &"- history\n".repeat(106));
+            block(&mut c, "0 0 5 1 10 6 2000 7,25\n");
+            c.copy_scroll(1, "scroll-up", 40);
+            if !resize_early {
+                c.feed(resize);
+            }
+            c.feed(b"%pause %1\n");
+            let p = &c.panes[&1];
+            assert_eq!(p.size, (11, 6));
+            assert_eq!(p.term.scrolled(), (40, 100));
+            assert_eq!(p.copy.as_ref().unwrap().hsize, 100);
+            let sent = String::from_utf8(c.take_out()).unwrap();
+            assert!(!sent.contains("capture-pane"));
+            assert!(sent.contains("%1:continue"));
+            c.exit_copy(1);
+            let sent = String::from_utf8(c.take_out()).unwrap();
+            assert!(sent.starts_with("capture-pane"));
+            assert!(!sent.contains("-S -"));
+        }
+    }
+
+    #[test]
+    fn capture_restores_margins_and_cursor() {
+        let mut c = client();
+        for (modes, origin) in [("7,25", false), ("6,7,25", true)] {
+            c.seed(1);
+            assert!(String::from_utf8(c.take_out()).unwrap().contains("#{scroll_region_upper} #{scroll_region_lower}"));
+            block(&mut c, "");
+            block(&mut c, "- a\n- b\n- c\n- d\n- e\n- f\n");
+            block(&mut c, &format!("0 2 3 1 10 6 2000 {modes} block 0 default 1 3\n"));
+            assert_eq!(c.panes[&1].term.cursor(), (2, 3));
+            c.feed(b"%output %1 \\012\n");
+            assert_eq!(c.panes[&1].term.cursor(), (2, 3));
+            c.feed(b"%output %1 \\033[H\n");
+            assert_eq!(c.panes[&1].term.cursor(), (0, u16::from(origin)));
+        }
+    }
+
+    #[test]
+    fn hidden_output_updates_terminal_without_a_draw() {
+        let mut c = client();
+        drop(c.scene());
+        c.feed(b"%output %1 abc\n");
+        assert_eq!(c.panes[&1].term.cursor(), (3, 0));
+        assert!(!c.changed());
+        c.feed(b"%layout-change @0 abcd,10x6,0,0,1 abcd,10x6,0,0,1 *\n%session-window-changed $0 @0\n");
+        drop(c.scene());
+        c.feed(b"%output %1 d\n");
+        assert!(c.changed());
+    }
+
+    #[test]
+    #[ignore]
+    fn search_preview_cost() {
+        let mut c = client();
+        c.panes.insert(1, c.new_pane((195, 40)));
+        c.enter_copy(1, "");
+        let data: String = (0..100040).map(|i| {
+            let word = if i % 1000 == 0 { "needle" } else { "done" };
+            format!("- build {i} completed for a test project {word}\n")
+        }).collect();
+        block(&mut c, "");
+        block(&mut c, &data);
+        block(&mut c, "0 5 0 1 195 40 100000 7,25\n");
+        assert_eq!(c.panes[&1].copy.as_ref().unwrap().hsize, 100000);
+        for needle in ["n", "ne", "nee", "need", "needl", "needle", "needle-absent"] {
+            let start = Instant::now();
+            c.with_copy(1, |m, g| m.search_preview(g, false, Some(needle)));
+            let local = start.elapsed();
+            let mut longest = std::time::Duration::ZERO;
+            loop {
+                let t = Instant::now();
+                let more = c.with_copy(1, |m, g| m.preview_step(g)).flatten();
+                longest = longest.max(t.elapsed());
+                if more != Some(true) {
+                    break;
+                }
+            }
+            println!("{needle} local {local:?}, longest slice {longest:?}, total {:?}", start.elapsed());
+        }
     }
 
     #[test]
