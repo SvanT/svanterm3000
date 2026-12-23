@@ -30,7 +30,7 @@ pub enum Command {
     /// A new window: open a shell for it, or run `exec` instead (a tmux
     /// client). `control`: the command is a tmux control client (no pty;
     /// Started/Ended instead of messages in the output).
-    Open { id: WindowId, size: (u16, u16), control: bool, exec: Option<String>, events: std::sync::mpsc::Sender<Event>, wake: Box<dyn Fn() + Send + Sync> },
+    Open { id: WindowId, size: (u16, u16), control: bool, exec: Option<String>, events: mpsc::Sender<Event>, wake: Box<dyn Fn() + Send + Sync> },
     /// Close the connection and make the next one for this mode (true:
     /// tmux control mode; see Flow): switching modes, after closing every
     /// window's shell.
@@ -488,7 +488,7 @@ async fn window_task(
     control: bool,
     mut size: (u16, u16),
     mut rx: mpsc::UnboundedReceiver<ShellCommand>,
-    events: std::sync::mpsc::Sender<Event>,
+    events: mpsc::Sender<Event>,
     wake: Arc<dyn Fn() + Send + Sync>,
 ) {
     let mut generation = 0;
@@ -497,11 +497,14 @@ async fn window_task(
             generation += 1;
         }
         let Some(reason) = shell(&conn, exec.as_deref(), generation, &mut size, &mut rx, &events, &wake).await else { return };
-        let _ = events.send(if control {
+        let event = if control {
             Event::Ended(reason)
         } else {
             Event::Output(format!("\r\n\x1b[33m[{reason}, reconnecting in 1s...]\x1b[0m\r\n").into_bytes())
-        });
+        };
+        if events.send(event).await.is_err() {
+            return;
+        }
         wake();
         // Keep the latest size while waiting; input is dropped, as it was
         // while ssh.exe was reconnecting.
@@ -510,7 +513,9 @@ async fn window_task(
             match cmd {
                 Some(ShellCommand::Resize(c, r)) => size = (c, r),
                 Some(ShellCommand::Upload(_)) => {
-                    let _ = events.send(Event::Uploaded(Err("not connected".into())));
+                    if events.send(Event::Uploaded(Err("not connected".into()))).await.is_err() {
+                        return;
+                    }
                     wake();
                 }
                 Some(ShellCommand::Data(..)) => {}
@@ -520,8 +525,10 @@ async fn window_task(
     }
 }
 
-// The most output collected into one chunk for the window.
-const MAX_CHUNK: usize = 1 << 20;
+// Stop coalescing at 128 KiB (plus the last packet). The UI can yield
+// between chunks. A full window queue suspends just the sending task.
+const MAX_CHUNK: usize = 128 << 10;
+pub const EVENT_CAPACITY: usize = 16;
 
 // Commands can still be queued while connecting, or while Started waits
 // for the UI. Never send them to a client that won't expect their replies.
@@ -587,7 +594,7 @@ async fn shell(
     generation: Generation,
     size: &mut (u16, u16),
     rx: &mut mpsc::UnboundedReceiver<ShellCommand>,
-    events: &std::sync::mpsc::Sender<Event>,
+    events: &mpsc::Sender<Event>,
     wake: &Arc<dyn Fn() + Send + Sync>,
 ) -> Option<String> {
     let control = generation != 0;
@@ -614,7 +621,7 @@ async fn shell(
         return Some(format!("ssh: {e}"));
     }
     if control {
-        let _ = events.send(Event::Started(generation));
+        events.send(Event::Started(generation)).await.ok()?;
         wake();
     }
     let (mut rd, wr) = ch.split();
@@ -645,7 +652,7 @@ async fn shell(
                     }
                 }
                 if !out.is_empty() {
-                    let _ = events.send(Event::Output(out));
+                    events.send(Event::Output(out)).await.ok()?;
                     wake();
                 }
                 if closed {
@@ -669,8 +676,10 @@ async fn shell(
                 Some(ShellCommand::Upload(files)) => {
                     let (handle, events, wake) = (handle.clone(), events.clone(), wake.clone());
                     tokio::spawn(async move {
-                        let _ = events.send(Event::Uploaded(upload(handle, files).await));
-                        wake();
+                        let result = upload(handle, files).await;
+                        if events.send(Event::Uploaded(result)).await.is_ok() {
+                            wake();
+                        }
                     });
                 }
                 None => {

@@ -48,7 +48,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
-use std::sync::mpsc::{Receiver, channel};
+use tokio::sync::mpsc::{Receiver, channel};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -59,6 +59,9 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::*;
 
 const WM_APP_OUTPUT: u32 = WM_APP + 1;
+// Return to the input and frame checks between batches, even if output
+// keeps arriving faster than we can parse it.
+const OUTPUT_SLICE: std::time::Duration = std::time::Duration::from_millis(2);
 const WM_APP_SEARCH: u32 = WM_APP + 6;
 const WM_APP_NEW_WINDOW: u32 = WM_APP + 2;
 // Ctrl+Shift+M: every window to the other mode (normal / tmux control).
@@ -486,11 +489,14 @@ impl App {
         false
     }
 
-    fn on_output(&mut self) {
+    fn on_output(&mut self, budget: std::time::Duration) {
         #[cfg(feature = "bench")]
         crate::presentlog::mark("output");
         // Output arriving from here on posts a new wake-up.
         self.wake_pending.store(false, Ordering::Release);
+        #[cfg(feature = "bench")]
+        let waiting = self.events.len();
+        let started = Instant::now();
         let mut any = false;
         while let Ok(event) = self.events.try_recv() {
             match event {
@@ -527,7 +533,12 @@ impl App {
                 }
                 ssh::Event::Uploaded(Err(_)) => {}
             }
+            if started.elapsed() >= budget && !self.events.is_empty() {
+                wake_output(self.hwnd.0 as isize, &self.wake_pending);
+                break;
+            }
         }
+        trace!(batch(waiting, started.elapsed()));
         if any {
             trace!(count(if self.held.get() { trace::BATCH_HELD } else { trace::BATCH_FREE }));
         }
@@ -1062,7 +1073,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 LRESULT(0)
             }
             WM_APP_OUTPUT => {
-                with_app(&mut |app| app.on_output());
+                with_app(&mut |app| app.on_output(OUTPUT_SLICE));
                 LRESULT(0)
             }
             WM_APP_SEARCH => {
@@ -1495,9 +1506,17 @@ struct Attached {
     hold_armed: Rc<Cell<bool>>,
 }
 
+// Share one queued wake-up between the SSH producer and the UI resuming
+// a partial batch. Posted messages can otherwise crowd out user input.
+fn wake_output(h: isize, pending: &AtomicBool) {
+    if !pending.swap(true, Ordering::AcqRel) {
+        let _ = unsafe { PostMessageW(Some(HWND(h as *mut _)), WM_APP_OUTPUT, WPARAM(0), LPARAM(0)) };
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 unsafe fn attach(ssh: &ssh::Ssh, id: ssh::WindowId, h: isize, control: bool, exec: Option<String>, cols: u16, rows: u16, cell: (u32, u32)) -> Attached {
-    let (ev_tx, ev_rx) = channel();
+    let (ev_tx, ev_rx) = channel(ssh::EVENT_CAPACITY);
     let wake_pending = Arc::new(AtomicBool::new(false));
     let wake_flag = wake_pending.clone();
     ssh.send(ssh::Command::Open {
@@ -1506,15 +1525,7 @@ unsafe fn attach(ssh: &ssh::Ssh, id: ssh::WindowId, h: isize, control: bool, exe
         control,
         exec,
         events: ev_tx,
-        // One queued wake-up at a time, not one per packet: a flood would
-        // otherwise fill the queue, and posted messages are handed out
-        // before keyboard input.
-        wake: Box::new(move || {
-            if wake_flag.swap(true, Ordering::AcqRel) {
-                return;
-            }
-            let _ = unsafe { PostMessageW(Some(HWND(h as *mut _)), WM_APP_OUTPUT, WPARAM(0), LPARAM(0)) };
-        }),
+        wake: Box::new(move || wake_output(h, &wake_flag)),
     });
     let reply_ssh = ssh.clone();
     let held = Rc::new(Cell::new(false));
@@ -1643,6 +1654,39 @@ unsafe fn init_window(hwnd: HWND, ssh: ssh::Ssh, id: ssh::WindowId, control: boo
 }
 
 #[test]
+fn output_yields_and_resumes_in_order() {
+    unsafe {
+        let hwnd = CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!("SVTEST-output"), WS_POPUP, 0, 0, 800, 600, None, None, None, None).unwrap();
+        let (ssh, mut commands) = ssh::Ssh::test_channel();
+        assert!(init_window(hwnd, ssh, 1, false, None));
+        let ssh::Command::Open { events, wake, .. } = commands.try_recv().unwrap() else { panic!("missing open") };
+        let key = hwnd.0 as isize;
+        // A zero budget deterministically yields after one event, even
+        // with no further SSH traffic to wake the window.
+        for data in [b"abc".as_slice(), b"\r", b"de"] {
+            events.try_send(ssh::Event::Output(data.to_vec())).unwrap();
+            wake();
+        }
+        let mut msg = MSG::default();
+        for x in [3, 0, 2] {
+            assert!(PeekMessageW(&mut msg, Some(hwnd), WM_APP_OUTPUT, WM_APP_OUTPUT, PM_REMOVE).as_bool());
+            assert!(!PeekMessageW(&mut msg, Some(hwnd), WM_APP_OUTPUT, WM_APP_OUTPUT, PM_REMOVE).as_bool());
+            APPS.with(|apps| {
+                let mut apps = apps.borrow_mut();
+                let app = apps.get_mut(&key).unwrap();
+                app.held.set(true);
+                app.on_output(std::time::Duration::ZERO);
+                assert_eq!(app.panes.cursor(), (x, 0));
+            });
+        }
+        assert!(!PeekMessageW(&mut msg, Some(hwnd), WM_APP_OUTPUT, WM_APP_OUTPUT, PM_REMOVE).as_bool());
+        APPS.with(|apps| apps.borrow_mut().remove(&key));
+        assert!(events.is_closed());
+        DestroyWindow(hwnd).unwrap();
+    }
+}
+
+#[test]
 fn resize_after_undocking() {
     // A hidden STATIC window lets us change the real client area without
     // delivering WM_SIZE to the app. No network or physical hotplug needed.
@@ -1651,7 +1695,7 @@ fn resize_after_undocking() {
         let (ssh, mut commands) = ssh::Ssh::test_channel();
         assert!(init_window(hwnd, ssh, 1, true, None));
         let ssh::Command::Open { events, .. } = commands.try_recv().unwrap() else { panic!("missing open") };
-        events.send(ssh::Event::Started(1)).unwrap();
+        events.try_send(ssh::Event::Started(1)).unwrap();
         wndproc(hwnd, WM_APP_OUTPUT, WPARAM(0), LPARAM(0));
         assert!(matches!(commands.try_recv(), Ok(ssh::Command::Data(1, 1, _))));
         let key = hwnd.0 as isize;
@@ -1685,7 +1729,7 @@ fn resize_after_undocking() {
         wndproc(hwnd, WM_SIZE, WPARAM(0), LPARAM(3840 | (2070 << 16)));
         assert!(commands.try_recv().is_err());
         // A reconnect sends the latest size again, on the new client.
-        events.send(ssh::Event::Started(3)).unwrap();
+        events.try_send(ssh::Event::Started(3)).unwrap();
         wndproc(hwnd, WM_APP_OUTPUT, WPARAM(0), LPARAM(0));
         let ssh::Command::Data(1, 3, data) = commands.try_recv().unwrap() else { panic!("missing tmux restart") };
         assert!(data.starts_with(b"refresh-client -C 100x39\n"));

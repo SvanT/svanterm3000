@@ -326,8 +326,11 @@ ClearType settings and the cost of building fonts. In a bench build,
 `SVTRACE=<folder>` writes a file per run when the window closes: for each
 `,` typed (the latency probe's key), how long its echo took to arrive and
 then until the draw call returns. This excludes the wait for the display
-to show the frame. The trace also records draw counts, MB parsed, parse
-and draw time. Set it before running `tools\latency\ab.ps1` on bench builds.
+to show the frame. For probes that post keys, `input-qpc` records the
+performance counter when the UI handles each comma. The trace also records
+the largest queue seen at dispatch, batch size and duration, draw counts,
+MB parsed, parse and draw time. Set it before running `tools\latency\ab.ps1`
+on bench builds.
 `SVPRESENTLOG=<file>` logs frames, presents, when they reached the screen,
 vblanks and every draw over 2.5 ms (`tools\latency\screen.ps1` reads it),
 `SVBENCHGAP=<ms>` spaces `--bench-render`'s frames (a GPU that presents

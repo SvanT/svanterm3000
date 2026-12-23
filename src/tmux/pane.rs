@@ -279,6 +279,9 @@ pub(super) fn apply_seed(p: &mut Pane, state: &str, cell: (u32, u32), history: b
     } else {
         v.extend_from_slice(format!("\x1b[{};{}H", row + 1, cx + 1).as_bytes());
     }
+    // Free the captured lines before the terminal allocates scrollback
+    // for the same text (up to 100,000 separate allocations here).
+    drop(seed);
     p.term.write(&v);
 }
 

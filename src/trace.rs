@@ -18,6 +18,10 @@ struct Trace {
     bytes: u64,
     chunks: u64,
     parse: Duration,
+    longest_batch: Duration,
+    biggest_batch: usize,
+    batch_bytes: usize,
+    max_waiting: usize,
     span: Option<(Instant, Instant)>,
     draw: Duration,
     stages: Option<crate::render::Stats>,
@@ -53,7 +57,18 @@ pub fn mark(what: String) {
 }
 
 pub fn key() {
+    mark(format!("input-qpc {}", crate::presentlog::now()));
     T.with(|t| t.borrow_mut().keys.push((Instant::now(), None, None)));
+}
+
+pub fn batch(waiting: usize, took: Duration) {
+    T.with(|t| {
+        let mut t = t.borrow_mut();
+        t.longest_batch = t.longest_batch.max(took);
+        t.biggest_batch = t.biggest_batch.max(t.batch_bytes);
+        t.batch_bytes = 0;
+        t.max_waiting = t.max_waiting.max(waiting);
+    });
 }
 
 // A chunk of output: does it carry the last key's echo? A ',' that no key
@@ -91,6 +106,7 @@ pub fn parsed(bytes: usize, took: Duration) {
     T.with(|t| {
         let mut t = t.borrow_mut();
         t.bytes += bytes as u64;
+        t.batch_bytes += bytes;
         t.chunks += 1;
         t.parse += took;
         let start = t.span.map_or(now - took, |s| s.0);
@@ -140,6 +156,8 @@ pub fn dump() {
                 t.draw.as_secs_f64() / secs * 100.0,
             ));
         }
+        out.push_str(&format!("# max waiting at dispatch {} events, largest batch {} bytes, longest batch {} us\n",
+            t.max_waiting, t.biggest_batch, t.longest_batch.as_micros()));
         if let Some(s) = t.stages {
             out.push_str(&format!("# render stages since start: {s:?}\n"));
         }
