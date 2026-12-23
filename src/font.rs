@@ -15,9 +15,8 @@ const FALLBACKS: [&str; 7] = ["Segoe UI Symbol", "Yu Gothic", "Microsoft YaHei",
 // xterm.js's default font size (CSS px) at 1x.
 const FONT_PX: f32 = 15.0;
 
-/// Characters below U+1F000 whose default presentation is emoji (Unicode's
-/// Emoji_Presentation property), e.g. ✅ ⭐ ⚡ ⌚. From U+1F000 up nearly all
-/// pictographs are.
+/// Default emoji presentation. Approximate the supplementary pictographs
+/// without including supplementary CJK or private-use font icons.
 pub fn emoji_presentation(cp: u32) -> bool {
     const RANGES: &[(u32, u32)] = &[
         (0x231A, 0x231B), (0x23E9, 0x23EC), (0x23F0, 0x23F0), (0x23F3, 0x23F3), (0x25FD, 0x25FE),
@@ -28,7 +27,7 @@ pub fn emoji_presentation(cp: u32) -> bool {
         (0x2753, 0x2755), (0x2757, 0x2757), (0x2795, 0x2797), (0x27B0, 0x27B0), (0x27BF, 0x27BF),
         (0x2B1B, 0x2B1C), (0x2B50, 0x2B50), (0x2B55, 0x2B55),
     ];
-    cp >= 0x1F000 || (cp >= RANGES[0].0 && RANGES.iter().any(|&(a, b)| cp >= a && cp <= b))
+    (0x1F000..=0x1FAFF).contains(&cp) || (cp >= RANGES[0].0 && cp <= 0x2B55 && RANGES.iter().any(|&(a, b)| cp >= a && cp <= b))
 }
 
 /// One coverage mask; a color glyph (emoji) is several, drawn in order.
@@ -142,6 +141,19 @@ struct Fallback {
     faces: Option<(IDWriteFontFace, IDWriteFontFace)>,
 }
 
+const CACHE_BUDGET: usize = 64 * 1024 * 1024;
+type ClusterCache = HashMap<Box<[u32]>, Option<Box<Glyph>>>;
+
+// Approximate retained bytes, counting a map entry even for blank glyphs.
+fn glyph_bytes(g: Option<&Glyph>) -> usize {
+    let mut bytes = 32;
+    if let Some(g) = g {
+        bytes += size_of::<Glyph>() + g.layers.capacity() * size_of::<Layer>();
+        bytes += g.layers.iter().map(|l| l.mask.capacity()).sum::<usize>();
+    }
+    bytes
+}
+
 pub struct Fonts {
     factory: IDWriteFactory2,
     regular: IDWriteFontFace,
@@ -158,8 +170,9 @@ pub struct Fonts {
     // Boxed so a glyph never moves: the renderer keeps pointers to them
     // while drawing rows on several threads.
     cache: IdMap<Option<Box<Glyph>>>,
-    // Graphemes of several codepoints, shaped (made on first use).
-    clusters: HashMap<(Box<[u32]>, bool, u8), Option<Box<Glyph>>>,
+    // Separate by style so a hit can borrow the row's slice as the key.
+    clusters: [ClusterCache; 8],
+    cache_bytes: usize,
     collection: IDWriteFontCollection,
     family_name: &'static str,
     /// Bench: glyphs made on first use (cache misses), and the time spent.
@@ -261,7 +274,8 @@ impl Fonts {
                 cell_h,
                 baseline,
                 cache: HashMap::default(),
-                clusters: HashMap::new(),
+                clusters: Default::default(),
+                cache_bytes: 0,
                 #[cfg(feature = "bench")]
                 misses: (0, std::time::Duration::ZERO),
                 collection: coll,
@@ -290,7 +304,9 @@ impl Fonts {
                 .entry(key)
                 .or_insert_with(|| {
                     let mask = crate::boxdraw::mask(cp, w, h, scale, variant);
-                    Some(Box::new(Glyph { layers: vec![Layer { left: 0, top: 0, w, h, mask, cleartype: false, linear: true, color: None }] }))
+                    let g = Glyph { layers: vec![Layer { left: 0, top: 0, w, h, mask, cleartype: false, linear: true, color: None }] };
+                    self.cache_bytes += glyph_bytes(Some(&g));
+                    Some(Box::new(g))
                 })
                 .as_deref();
         }
@@ -307,6 +323,7 @@ impl Fonts {
                     }
                 }
             }
+            self.cache_bytes += glyph_bytes(g.as_ref());
             self.cache.insert(key, g.map(Box::new));
             #[cfg(feature = "bench")]
             {
@@ -323,8 +340,27 @@ impl Fonts {
     #[cfg(feature = "bench")]
     pub fn force_cleartype(&mut self, cleartype: Option<bool>) {
         self.cleartype = cleartype;
-        self.cache.clear();
-        self.clusters.clear();
+        self.clear_cache();
+    }
+
+    #[cfg(feature = "bench")]
+    pub fn force_cache_reset(&mut self) {
+        self.cache_bytes = CACHE_BUDGET;
+    }
+
+    fn clear_cache(&mut self) {
+        self.cache = Default::default();
+        self.clusters = Default::default();
+        self.cache_bytes = 0;
+    }
+
+    /// Only between frames. The renderer must discard GPU glyph pointers too.
+    pub fn trim_cache(&mut self) -> bool {
+        if self.cache_bytes < CACHE_BUDGET {
+            return false;
+        }
+        self.clear_cache();
+        true
     }
 
     pub fn grid_size(&self, w: i32, h: i32) -> (u16, u16) {
@@ -341,8 +377,9 @@ impl Fonts {
     /// A grapheme of several codepoints (a letter and combining marks, an
     /// emoji ZWJ sequence or skin tone, a flag), shaped as one: see shape.rs.
     pub fn cluster(&mut self, cps: &[u32], bold: bool, emoji: bool, span: u8) -> Option<&Glyph> {
-        let key = (Box::<[u32]>::from(cps), bold, span);
-        if !self.clusters.contains_key(&key) {
+        debug_assert!(matches!(span, 1 | 2));
+        let style = bold as usize | (emoji as usize) << 1 | ((span == 2) as usize) << 2;
+        if !self.clusters[style].contains_key(cps) {
             #[cfg(feature = "bench")]
             let t = std::time::Instant::now();
             let mut g = unsafe { self.shaped(cps, bold, 1.0).ok().flatten() };
@@ -354,14 +391,15 @@ impl Fonts {
                     g = unsafe { self.shaped(cps, bold, room / width as f32).ok().flatten() };
                 }
             }
-            self.clusters.insert(key.clone(), g.map(Box::new));
+            self.cache_bytes += size_of_val(cps) + glyph_bytes(g.as_ref());
+            self.clusters[style].insert(cps.into(), g.map(Box::new));
             #[cfg(feature = "bench")]
             {
                 self.misses.0 += 1;
                 self.misses.1 += t.elapsed();
             }
         }
-        self.clusters.get(&key).unwrap().as_deref()
+        self.clusters[style].get(cps).unwrap().as_deref()
     }
 
     unsafe fn shaped(&mut self, cps: &[u32], bold: bool, scale: f32) -> Result<Option<Glyph>> {
@@ -373,7 +411,11 @@ impl Fonts {
         let (mut layers, mut x) = (Vec::new(), 0.0f32);
         for s in &segments {
             if let Some(g) = unsafe { self.run_layers(&s.face, &s.indices, &s.advances, Some(&s.offsets), self.em * scale * s.scale, x)? } {
-                layers.extend(g.layers);
+                if layers.is_empty() {
+                    layers = g.layers;
+                } else {
+                    layers.extend(g.layers);
+                }
             }
             x += s.advances.iter().sum::<f32>();
         }
@@ -433,7 +475,8 @@ impl Fonts {
                 isSideways: false.into(),
                 bidiLevel: 0,
             };
-            let mut layers = Vec::new();
+            // Most glyphs need just one layer, retained for the cache lifetime.
+            let mut layers = Vec::with_capacity(1);
             // Color fonts (COLR): one run per colored layer.
             if let Ok(color_runs) = self.factory.TranslateColorGlyphRun(x, self.baseline, &run, None, DWRITE_MEASURING_MODE_NATURAL, None, 0) {
                 while color_runs.MoveNext().is_ok_and(|more| more.as_bool()) {
@@ -493,5 +536,54 @@ impl Fonts {
             }
             Ok(Some(Layer { left: b.left, top: b.top, w, h, mask, cleartype: cleartype.is_some(), linear: false, color: None }))
         }
+    }
+}
+
+#[test]
+#[ignore]
+fn glyph_cache_cost() {
+    use std::time::Instant;
+    for dpi in [96, 144, 192] {
+        let mut f = Fonts::new(dpi, None).unwrap();
+        println!("{dpi} dpi, {}, {}x{} cells", f.family_name, f.cell_w, f.cell_h);
+        for ch in ['漢', '한', '⚡', '❤', '😀', '\u{e0b0}', '\u{f07b}', '\u{f0004}'] {
+            let cp = ch as u32;
+            for emoji in [false, true] {
+                if emoji && !matches!(ch, '⚡' | '❤' | '😀') {
+                    continue;
+                }
+                let (face, idx) = unsafe { f.face_for(cp, false, emoji).unwrap() };
+                let name = f.fallbacks.iter().find(|fb| fb.faces.as_ref().is_some_and(|(r, _)| *r == face)).map_or(f.family_name, |fb| fb.name);
+                let span = if emoji || matches!(ch, '漢' | '한') { 2 } else { 1 };
+                let room = f.cell_w * span as i32;
+                let g = f.glyph(cp, false, emoji, span, 0);
+                println!("U+{cp:04X} emoji={emoji} {name} index={idx}, width={}/{room} color={}",
+                    g.map_or(0, Glyph::width), g.is_some_and(|g| g.layers.iter().any(|l| l.color.is_some())));
+            }
+        }
+        let samples: Vec<Vec<u32>> = ["e\u{301}", "n\u{303}", "👩‍💻", "👍🏽", "🇸🇪", "👨‍👩‍👧‍👦"]
+            .iter().map(|s| s.chars().map(u32::from).collect()).collect();
+        for _ in 0..3 {
+            let start = Instant::now();
+            for i in 0..1_000_000 {
+                let c = &samples[i % samples.len()];
+                let emoji = emoji_presentation(c[0]);
+                std::hint::black_box(f.cluster(c, false, emoji, if emoji { 2 } else { 1 }));
+            }
+            println!("{dpi} dpi, 1M cluster lookups {:?}", start.elapsed());
+        }
+        for pass in 1..=2 {
+            let start = Instant::now();
+            for i in 0..20000 {
+                f.glyph(0x4e00 + i, false, false, 2, 0);
+                f.cluster(&[0x61 + i % 26, 0x300 + i / 26 % 32, 0x300 + i / 832], false, false, 1);
+            }
+            let elapsed = start.elapsed();
+            let bytes: usize = f.cache.values().chain(f.clusters.iter().flat_map(|m| m.values())).flatten()
+                .flat_map(|g| &g.layers).map(|l| l.mask.capacity()).sum();
+            println!("{dpi} dpi, pass {pass} {elapsed:?}, {} singles, {} clusters, {:.1} MiB masks, {:.1} MiB estimated cache",
+                f.cache.len(), f.clusters.iter().map(HashMap::len).sum::<usize>(), bytes as f64 / 1048576.0, f.cache_bytes as f64 / 1048576.0);
+        }
+        println!("{dpi} dpi, reset before next frame: {}", f.trim_cache());
     }
 }

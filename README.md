@@ -149,9 +149,16 @@ python -I tools\ctlcheck\check.py --lifecycle          # layouts, sessions and r
 python -I tools\ctlcheck\check.py --input              # keys and pastes received by raw panes
 python -I tools\ctlcheck\check.py --scenarios fuzz --seeds 3
 python -I tools\ctlcheck\check.py --replay             # no window: tmux and libghostty-vt only
+python -I tools\ctlcheck\check.py --replay --scenarios unicode
 python -I tools\ctlcheck\check.py --bisect "fuzz 0 97 53"
 python -I tools\ctlcheck\check.py --probe "ab\r\x1b[3bX" --size 12x3
 ```
+
+The optional `unicode` replay puts 22 strings in the last and penultimate
+columns. With one column left, tmux 3.8a and libghostty-vt disagree on
+wrapping ❤️, 🇸🇪, 🏳️‍🌈, 1️⃣ and ⚠️. With two columns left, they disagree on
+the width of ⚡︎ (text presentation). The probe reports these differences
+even without the renderer or control mode.
 
 `--lifecycle` checks the visible panes, their positions and focus as panes
 move, windows change during heavy output, and clients switch sessions.
@@ -315,6 +322,7 @@ target\release\svanterm3000.exe --bench-features features.txt
 target\release\svanterm3000.exe --bench-present present.txt
 target\release\svanterm3000.exe --bench-widths widths.txt
 target\release\svanterm3000.exe --bench-fonts fonts.txt
+cargo test --release --locked glyph_cache_cost -- --ignored --nocapture
 ```
 
 `--bench-render` opens a maximized window and times each stage of a frame
@@ -328,7 +336,15 @@ draw and present calls, including any wait for a free buffer.
 renderer, pixel for pixel, on screens of emoji, CJK, box drawing, every text
 style, cursors, selection and link hover, each drawn in full and changed
 twice, with the system's text rendering and forced grayscale, ClearType RGB
-and BGR.
+and BGR. Set `SVBENCHDPI` to override the font DPI for this check.
+The fallback case forces a glyph cache reset between changes.
+
+`glyph_cache_cost` reports fallback faces, repeated lookup times, and cache
+sizes for 20,000 CJK characters and 20,000 combining sequences at 96, 144
+and 192 DPI. It measures two passes before checking the cache budget. In
+the app, an estimated 64 MiB of cached glyphs triggers a reset before the
+next frame. A full redraw repopulates the CPU cache and GPU atlas together.
+
 `--bench-present` times the pieces of showing a frame: copying it to the
 window on one or several threads, scrolling the window, moving the DIB.
 `--bench-widths` prints how many cells the terminal gives emoji and other

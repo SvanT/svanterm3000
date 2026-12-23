@@ -10,6 +10,25 @@ use std::ptr::null_mut;
 #[link(name = "ghostty-vt")]
 unsafe extern "C" {}
 
+// The grid reference must stay valid for both reads. With too little
+// space Ghostty reports the required length and leaves the buffer untouched.
+pub(crate) unsafe fn read_grapheme(r: &GhosttyGridRef, text: &mut String) {
+    let mut stack = [0u32; 16];
+    let mut n = 0;
+    let mut buf = &mut stack[..];
+    let mut large;
+    let mut rc = unsafe { ghostty_grid_ref_graphemes(r, buf.as_mut_ptr(), buf.len(), &mut n) };
+    if rc == GhosttyResult_GHOSTTY_OUT_OF_SPACE {
+        large = vec![0; n];
+        buf = &mut large;
+        rc = unsafe { ghostty_grid_ref_graphemes(r, buf.as_mut_ptr(), buf.len(), &mut n) };
+    }
+    text.clear();
+    if rc == GhosttyResult_GHOSTTY_SUCCESS {
+        text.extend(buf[..n].iter().filter_map(|&c| char::from_u32(c)));
+    }
+}
+
 /// What the terminal asks of its host while parsing.
 pub struct Effects {
     /// Bytes to send back to the server: query replies (DA1/DA2/XTVERSION/
@@ -270,10 +289,9 @@ impl Terminal {
                     cells.push(None);
                     continue;
                 }
-                let mut cp = [0u32; 8];
-                let mut n = 0usize;
-                ghostty_grid_ref_graphemes(&r, cp.as_mut_ptr(), cp.len(), &mut n);
-                cells.push(Some(if n == 0 { ' ' } else { char::from_u32(cp[0]).unwrap_or(' ') }));
+                let mut cp = 0u32;
+                ghostty_cell_get(cell, GhosttyCellData_GHOSTTY_CELL_DATA_CODEPOINT, &mut cp as *mut _ as *mut c_void);
+                cells.push(Some(if cp == 0 { ' ' } else { char::from_u32(cp).unwrap_or(' ') }));
             }
             crate::links::url_at(&cells, col as usize).map(|(url, a, b)| (url, a as u16, b as u16))
         }
@@ -368,7 +386,6 @@ impl Terminal {
                 ghostty_row_get(row, GhosttyRowData_GHOSTTY_ROW_DATA_WRAP, &mut wrapped as *mut _ as *mut c_void);
             }
             let mut out = crate::copymode::Row::new(wrapped);
-            let mut cps = [0u32; 16];
             let mut s = String::new();
             for x in 0..cols {
                 // The row's cells are side by side in its page.
@@ -388,10 +405,7 @@ impl Terminal {
                 let mut tag: GhosttyCellContentTag = 0;
                 ghostty_cell_get(cell, GhosttyCellData_GHOSTTY_CELL_DATA_CONTENT_TAG, &mut tag as *mut _ as *mut c_void);
                 if tag == GhosttyCellContentTag_GHOSTTY_CELL_CONTENT_CODEPOINT_GRAPHEME {
-                    let mut n = 0usize;
-                    ghostty_grid_ref_graphemes(&r, cps.as_mut_ptr(), cps.len(), &mut n);
-                    s.clear();
-                    s.extend(cps[..n.min(cps.len())].iter().filter_map(|&c| char::from_u32(c)));
+                    read_grapheme(&r, &mut s);
                     out.push_cluster(&s);
                 } else {
                     let mut cp: u32 = 0;
@@ -700,6 +714,14 @@ mod tests {
     fn term(cols: u16, rows: u16) -> Terminal {
         let effects = Effects { reply: Box::new(|_| {}), clipboard_write: Box::new(|_| {}), clipboard_read: Box::new(|| None), render_hold: Box::new(|_| {}), title_changed: Box::new(|| {}) };
         Terminal::new(cols, rows, effects)
+    }
+
+    #[test]
+    fn copy_preserves_long_cluster() {
+        let mut t = term(10, 3);
+        let text = format!("e{}", "\u{301}".repeat(40));
+        t.write(text.as_bytes());
+        assert_eq!(t.read_row(0, 10).text(0), crate::copymode::Text::Str(&text));
     }
 
     #[test]

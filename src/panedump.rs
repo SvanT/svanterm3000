@@ -79,10 +79,9 @@ fn cell(term: GhosttyTerminal, x: u16, y: u16) -> Value {
         let text = if wide == GhosttyCellWide_GHOSTTY_CELL_WIDE_SPACER_TAIL || wide == GhosttyCellWide_GHOSTTY_CELL_WIDE_SPACER_HEAD {
             String::new()
         } else if tag == GhosttyCellContentTag_GHOSTTY_CELL_CONTENT_CODEPOINT_GRAPHEME {
-            let mut cps = [0u32; 32];
-            let mut n = 0usize;
-            ghostty_grid_ref_graphemes(&r, cps.as_mut_ptr(), cps.len(), &mut n);
-            cps[..n.min(cps.len())].iter().filter_map(|&c| char::from_u32(c)).collect()
+            let mut text = String::new();
+            crate::ghostty::read_grapheme(&r, &mut text);
+            text
         } else if tag == GhosttyCellContentTag_GHOSTTY_CELL_CONTENT_BG_COLOR_PALETTE {
             let mut p: GhosttyColorPaletteIndex = 0;
             get(GhosttyCellData_GHOSTTY_CELL_DATA_COLOR_PALETTE, &mut p as *mut _ as *mut c_void);

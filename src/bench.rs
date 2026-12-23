@@ -504,6 +504,12 @@ fn features(cols: usize) -> Vec<Feature> {
             state: same,
         },
         Feature {
+            name: "presentation and fallback",
+            setup: rows(&["❤︎ ❤️ ⚡︎ ⚡️ ☕︎ ☕️ 1️⃣ 👩‍💻 🏳️‍🌈", "⏺ ✻ ⎿ \u{e0b0}\u{f07b} \u{f0004} 𝄞 漢 あ 한", "x\u{301} x\u{302} x\u{303}"]),
+            changes: ["\x1b[2;1H\x1b[1m❤️ ⚡︎ ☕️\x1b[0m\x1b[K".into(), "\x1b[4;1Hx\u{308} x\u{301}\x1b[K".into()],
+            state: same,
+        },
+        Feature {
             name: "wide CJK",
             setup: format!("{}\x1b[5;{}H漢字", rows(&["漢字テスト 한국어 中文字符 ｆｕｌｌｗｉｄｔｈ abc", "かなカナ混じりの行です 1234"]), cols - 1),
             changes: ["\x1b[2;3H\x1b[@字".into(), "\x1b[3;1H\x1b[2K行行行行".into()],
@@ -585,7 +591,9 @@ pub fn features_check(out: &str) {
         RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(proc), hInstance: hinst, lpszClassName: w!("svbench"), ..Default::default() });
         let hwnd = crate::create_window(w!("svbench"), w!("SVTEST-bench-features"), hinst).unwrap();
         pump();
-        let mut fonts = font::Fonts::new(GetDpiForWindow(hwnd), None).unwrap();
+        crate::presentlog::start(hwnd);
+        let dpi = std::env::var("SVBENCHDPI").ok().and_then(|s| s.parse().ok()).unwrap_or_else(|| GetDpiForWindow(hwnd));
+        let mut fonts = font::Fonts::new(dpi, None).unwrap();
         let mut rc = RECT::default();
         let _ = GetClientRect(hwnd, &mut rc);
         let (cols, rows) = ((rc.right / fonts.cell_w) as u16, (rc.bottom / fonts.cell_h) as u16);
@@ -600,7 +608,7 @@ pub fn features_check(out: &str) {
         renderer.resize(rc.right, rc.bottom);
         let mut reference = render::Renderer::in_memory();
         reference.resize(rc.right, rc.bottom);
-        let mut report = format!("{}x{} px, {cols}x{rows} cells; px differing from the CPU renderer: full draw / after change 1 / after change 2\n\n", rc.right, rc.bottom);
+        let mut report = format!("{dpi} dpi, {}x{} px, {cols}x{rows} cells; px differing from the CPU renderer: full draw / after change 1 / after change 2\n\n", rc.right, rc.bottom);
         let mut bad = 0;
         for (mode, forced) in [("system", None), ("grayscale", Some(None)), ("ClearType RGB", Some(Some(false))), ("ClearType BGR", Some(Some(true)))] {
             if let Some(ct) = forced {
@@ -635,6 +643,10 @@ pub fn features_check(out: &str) {
                 compare(&mut renderer, &mut reference, &term, &mut rs, &mut fonts, f.state[0].0);
                 for (i, change) in f.changes.iter().enumerate() {
                     term.write(change.as_bytes());
+                    // Exercise a CPU cache reset with glyphs already on the GPU.
+                    if i == 1 && f.name == "presentation and fallback" {
+                        fonts.force_cache_reset();
+                    }
                     // The app draws everything again when focus changes.
                     let refocused = f.state[i + 1].1 != f.state[i].1;
                     apply(&mut renderer, &mut reference, f.state[i + 1]);

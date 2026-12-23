@@ -139,9 +139,8 @@ impl Cursor {
 struct CellDraw {
     // Looked up just before drawing (null: nothing to draw).
     glyph: *const Glyph,
-    // The whole grapheme when it's more than one character and a variation
-    // selector (combining marks, emoji sequences): shaped as one.
-    cluster: Option<Box<[u32]>>,
+    // Range in the row's codepoints for graphemes that need shaping.
+    cluster: std::ops::Range<usize>,
     px: i32,
     span: i32,
     fg: Rgb,
@@ -156,6 +155,16 @@ struct CellDraw {
 // The glyph pointer is only read while drawing, from boxed cache entries.
 unsafe impl Send for CellDraw {}
 unsafe impl Sync for CellDraw {}
+
+impl CellDraw {
+    fn lookup<'a>(&self, fonts: &'a mut Fonts, codepoints: &[u32], variant: u8) -> Option<&'a Glyph> {
+        if self.cluster.is_empty() {
+            fonts.glyph(self.cp?, self.bold, self.emoji, self.span as u8, variant)
+        } else {
+            fonts.cluster(&codepoints[self.cluster.clone()], self.bold, self.emoji, self.span as u8)
+        }
+    }
+}
 
 #[derive(Clone, Copy)]
 struct Rgb(u32);
@@ -437,6 +446,10 @@ impl Renderer {
         unsafe {
             mark!(t_update);
             let mut full = full;
+            if fonts.trim_cache() {
+                self.fonts_changed();
+                full = true;
+            }
             if let Some(g) = self.gpu.as_mut() {
                 full |= g.set_size(cols as u32, rows as u32); // a new size loses the cells
                 if g.nearly_full() {
@@ -573,6 +586,7 @@ impl Renderer {
                 rd.action = Action::Keep;
                 if need[yi] {
                     rd.cells.clear();
+                    rd.codepoints.clear();
                     rd.runs.clear();
                 }
             }
@@ -652,7 +666,7 @@ impl Renderer {
                         if cp.is_some() || d.underline || cursor != CursorOverlay::None {
                             shade[yi] |= cp.is_some_and(crate::boxdraw::is_shade);
                             let emoji = cp.is_some_and(crate::font::emoji_presentation);
-                            rd.cells.push(CellDraw { glyph: std::ptr::null(), cluster: None, px, span: span as i32, fg, cp, bold: d.bold, emoji, underline: d.underline, strike: false, cursor });
+                            rd.cells.push(CellDraw { glyph: std::ptr::null(), cluster: 0..0, px, span: span as i32, fg, cp, bold: d.bold, emoji, underline: d.underline, strike: false, cursor });
                         }
                     }
                 }
@@ -856,7 +870,7 @@ unsafe fn read_cells(cells: GhosttyRenderStateRowCells, rd: &mut RowData, ctx: &
             let mut len: u32 = 0;
             ghostty_render_state_row_cells_get(cells, GhosttyRenderStateRowCellsData_GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_LEN, &mut len as *mut _ as *mut c_void);
             let mut cp = None;
-            let mut cluster = None;
+            let mut cluster = 0..0;
             let mut emoji = false;
             if len == 1 && flags & (1 << 5) == 0 {
                 // The raw cell already holds a single codepoint. Only a
@@ -867,16 +881,23 @@ unsafe fn read_cells(cells: GhosttyRenderStateRowCells, rd: &mut RowData, ctx: &
                 emoji = crate::font::emoji_presentation(c);
                 shade |= crate::boxdraw::is_shade(c);
             } else if len > 1 && flags & (1 << 5) == 0 {
-                let mut cps = [0u32; 16];
+                let start = rd.codepoints.len();
+                rd.codepoints.resize(start + len as usize, 0);
+                let cps = &mut rd.codepoints[start..];
                 let mut buf = GhosttyCodepointBuffer { ptr: cps.as_mut_ptr(), cap: cps.len(), len: 0 };
-                ghostty_render_state_row_cells_get(cells, GhosttyRenderStateRowCellsData_GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_BUF, &mut buf as *mut _ as *mut c_void);
-                let n = (buf.len as usize).min(cps.len());
-                emoji = crate::font::emoji_presentation(cps[0]) || cps[1..n].contains(&0xFE0F);
-                cp = Some(cps[0]);
-                if cps[1..n].iter().any(|&c| c != 0xFE0E && c != 0xFE0F) {
-                    cluster = Some(Box::<[u32]>::from(&cps[..n]));
+                let rc = ghostty_render_state_row_cells_get(cells, GhosttyRenderStateRowCellsData_GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_BUF, &mut buf as *mut _ as *mut c_void);
+                if rc == GhosttyResult_GHOSTTY_SUCCESS && buf.len == cps.len() {
+                    cp = Some(cps[0]);
+                    emoji = match cps[1] {
+                        0xFE0E => false,
+                        0xFE0F => true,
+                        _ => crate::font::emoji_presentation(cps[0]),
+                    };
+                    if cps[1..].iter().any(|&c| c != 0xFE0E && c != 0xFE0F) {
+                        cluster = start..start + cps.len();
+                    }
+                    shade |= crate::boxdraw::is_shade(cps[0]);
                 }
-                shade |= crate::boxdraw::is_shade(cps[0]);
             }
             let hovered = ctx.hover.is_some_and(|(r, a, b)| r == y && x >= a && x <= b);
             let underline = (style.flags >> 8) & 7 != 0 || hovered;
@@ -884,7 +905,8 @@ unsafe fn read_cells(cells: GhosttyRenderStateRowCells, rd: &mut RowData, ctx: &
             if cp.is_some() || underline || strike || cursor != CursorOverlay::None {
                 rd.cells.push(CellDraw { glyph: std::ptr::null(), cluster, px, span, fg, cp, bold, emoji, underline, strike, cursor });
             }
-            x += span as u16;
+            // The iterator visits the spacer after a wide glyph separately.
+            x += 1;
         }
     }
     shade
@@ -1007,6 +1029,11 @@ impl Renderer {
         // being cut off). Glyphs and blend tables are looked up (and
         // made) here.
         mark!(t_text);
+        // Per-color blend tables are 1 KiB each. Rebuild only colors in
+        // use if a stream of truecolor output fills the cache.
+        if self.luts.len() >= crate::gpu::MAX_LUTS as usize {
+            self.luts.clear();
+        }
         let mut todo: Vec<usize> = Vec::new();
         for (yi, rd) in frame[..rows].iter_mut().enumerate() {
             if rd.action != Action::Render {
@@ -1016,10 +1043,7 @@ impl Renderer {
             let py = yi as i32 * ch;
             for d in rd.cells.iter_mut() {
                 let variant = (d.px & 1 | (py & 1) << 1) as u8;
-                let g = match &d.cluster {
-                    Some(c) => fonts.cluster(c, d.bold, d.emoji, d.span as u8),
-                    None => d.cp.and_then(|cp| fonts.glyph(cp, d.bold, d.emoji, d.span as u8, variant)),
-                };
+                let g = d.lookup(fonts, &rd.codepoints, variant);
                 d.glyph = g.map_or(std::ptr::null(), |g| g as *const Glyph);
                 if let Some(g) = unsafe { d.glyph.as_ref() } {
                     for l in g.layers.iter().filter(|l| !l.linear) {
@@ -1115,10 +1139,7 @@ impl Renderer {
             let py = yi as i32 * ch;
             for d in rd.cells.iter() {
                 let variant = (d.px & 1 | (py & 1) << 1) as u8;
-                let g = match &d.cluster {
-                    Some(c) => fonts.cluster(c, d.bold, d.emoji, d.span as u8),
-                    None => d.cp.and_then(|cp| fonts.glyph(cp, d.bold, d.emoji, d.span as u8, variant)),
-                };
+                let g = d.lookup(fonts, &rd.codepoints, variant);
                 let flags = d.underline as u32 | (d.strike as u32) << 1 | ((d.span == 2) as u32) << 3 | (d.cursor as u32) << 4;
                 cells.push(crate::gpu::CellIn { col: (d.px / cw) as u32, glyph: g.map_or(std::ptr::null(), |g| g as *const Glyph), fg: d.fg.0, flags });
             }
@@ -1153,9 +1174,31 @@ enum Action {
 #[derive(Default)]
 struct RowData {
     cells: Vec<CellDraw>,
+    codepoints: Vec<u32>,
     runs: Vec<(i32, i32, u32)>,
     fp: u64,
     action: Action,
+}
+
+#[test]
+fn unicode_cell_positions() {
+    let effects = crate::ghostty::Effects {
+        reply: Box::new(|_| {}), clipboard_write: Box::new(|_| {}), clipboard_read: Box::new(|| None),
+        render_hold: Box::new(|_| {}), title_changed: Box::new(|| {}),
+    };
+    let mut term = Terminal::new(12, 3, effects);
+    term.write(format!("漢A字B\x1b[1;11H界\x1b[2;1H⚡︎⚡️\u{f0004}\x1b[3;1He{}!", "\u{301}".repeat(40)).as_bytes());
+    let mut fonts = Fonts::new(96, None).unwrap();
+    let mut r = Renderer::in_memory();
+    r.resize(12 * fonts.cell_w, 3 * fonts.cell_h);
+    r.draw(&term, &mut RenderState::new(), &mut fonts, None, true);
+    let cells: Vec<_> = r.frame[0].cells.iter().filter_map(|d| Some((char::from_u32(d.cp?)?, d.px / fonts.cell_w, d.span))).collect();
+    assert_eq!(cells, [('漢', 0, 2), ('A', 2, 1), ('字', 3, 2), ('B', 5, 1), ('界', 10, 2)]);
+    let presentation: Vec<_> = r.frame[1].cells.iter().filter_map(|d| d.cp.map(|cp| (cp, d.emoji))).collect();
+    assert_eq!(presentation, [(0x26a1, false), (0x26a1, true), (0xf0004, false)]);
+    let row = &r.frame[2];
+    assert_eq!(row.cells[0].cluster.len(), 41);
+    assert_eq!(row.cells[1].px, fonts.cell_w);
 }
 
 // Everything that decides a row's pixels, hashed (FxHash's mixing).
@@ -1169,7 +1212,7 @@ fn fingerprint(rd: &RowData, phase: Option<i32>) -> u64 {
         let flags = d.span as u64 | (d.bold as u64) << 2 | (d.emoji as u64) << 3 | (d.underline as u64) << 4 | (d.strike as u64) << 5 | (d.cursor as u64) << 6;
         h = mix(h, (d.px as u64) << 40 | flags << 32 | d.fg.0 as u64);
         h = mix(h, d.cp.map_or(u64::MAX, |c| c as u64));
-        for &c in d.cluster.iter().flatten() {
+        for &c in &rd.codepoints[d.cluster.clone()] {
             h = mix(h, c as u64);
         }
     }

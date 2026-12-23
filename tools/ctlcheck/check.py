@@ -271,7 +271,7 @@ def compare(tm, app):
         t, a = trim(t), trim(a)
         if show(t) != show(a):
             text_rows += 1
-            if text_rows <= 8:
+            if text_rows <= 16:
                 diffs.append(f"row {y} text:\n    tmux {show(t)!r}\n    app  {show(a)!r}")
             continue
         bad = [(x, tc, ts, as_) for x, ((tc, ts), (_, as_)) in enumerate(zip(t, a)) if ts != as_]
@@ -280,7 +280,7 @@ def compare(tm, app):
             if style_rows <= 8:
                 x, c, ts, as_ = bad[0]
                 diffs.append(f"row {y} style ({len(bad)} chars), first at char {x} {c!r}:\n    tmux {ts!r}\n    app  {as_!r}")
-    if text_rows > 8:
+    if text_rows > 16:
         diffs.append(f"... {text_rows} rows with different text in all")
     if style_rows > 8:
         diffs.append(f"... {style_rows} rows with different styles in all")
@@ -644,7 +644,9 @@ def main():
         # Each scenario whole, at the live run's pane sizes, with no window:
         # whether tmux and libghostty-vt agree on what it means.
         for scen in args.scenarios.split(","):
-            for seed, (cols, rows) in enumerate([(97, 53), (97, 27), (97, 25)]):
+            # The Unicode probe needs four rows per case for both margins.
+            sizes = [(40, 90)] if scen == "unicode" else [(97, 53), (97, 27), (97, 25)]
+            for seed, (cols, rows) in enumerate(sizes):
                 data = subprocess.run([sys.executable, "-I", os.path.join(HERE, "gen.py"), scen, str(seed), str(cols), str(rows)], capture_output=True, check=True).stdout
                 rp = Replay(args.exe, cols, rows)
                 try:
@@ -652,7 +654,8 @@ def main():
                 finally:
                     rp.close()
                 state = "same" if not diffs else "KNOWN" if scen in KNOWN else "DIFF"
-                print(f"{state} {scen} {seed} {cols}x{rows}" + ("".join("\n  " + d for d in diffs[:4]) if state == "DIFF" else ""), flush=True)
+                detail = diffs if scen == "unicode" else diffs[:4]
+                print(f"{state} {scen} {seed} {cols}x{rows}" + ("".join("\n  " + d for d in detail) if state == "DIFF" else ""), flush=True)
         return
     name = f"svbench-ctl{uuid.uuid4().hex[:12]}"
     out = os.path.join(HERE, "out", "input" if args.input else "lifecycle" if args.lifecycle else "")

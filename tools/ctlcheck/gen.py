@@ -99,6 +99,19 @@ def sgr_lines(r, cols, rows):
     return "".join(out) + CSI + "0m"
 
 
+def unicode_edges(_r, cols, rows):
+    # Put the same string at the margin with one and two columns left.
+    # The marker makes a wrap or cell-width difference visible in capture-pane.
+    cases = ["e\u0301", "a\u0308\u0301", "漢", "한", "ａ", "❤️", "❤︎", "⚡︎", "☕️", "👍🏽", "🇸🇪", "👩‍💻",
+             "🏳️‍🌈", "1️⃣", "👨‍👩‍👧‍👦", "⏺", "✻", "⎿", "\ue0b0", "\uf07b", "\U000f0004", "⚠️"]
+    out = []
+    for i, s in enumerate(cases[:rows // 4]):
+        for offset in range(2):
+            y = 4 * i + 2 * offset + 1
+            out.append(f"{CSI}{y};1H{i}: {s}|{CSI}{y};{cols-offset}H{s}!")
+    return "".join(out)
+
+
 def wide(r, cols, rows):
     out = []
     for _ in range(1500):
@@ -423,7 +436,7 @@ def il_column(r, cols, rows):
     return "".join(out)
 
 
-SCENARIOS = {"table": table, "sgr": sgr_lines, "sgrempty": sgr_empty, "ilcolumn": il_column, "wrapbg": wrap_bg, "originmargin": origin_margin, "notintmux": not_in_tmux, "repwrap": rep_wrap, "repcontrol": rep_control, "altmix": alt_mix, "acsuc": acs_uc, "nowrapcombine": nowrap_combine, "altagain": alt_again, "scscreen": sc_screen, "extraparams": extra_params, "scwrap": sc_wrap, "iloutside": il_outside, "wide": wide, "cursor": cursor_ops, "alt": alt, "flood": flood, "fuzz": fuzz}
+SCENARIOS = {"table": table, "sgr": sgr_lines, "sgrempty": sgr_empty, "ilcolumn": il_column, "wrapbg": wrap_bg, "originmargin": origin_margin, "notintmux": not_in_tmux, "repwrap": rep_wrap, "repcontrol": rep_control, "altmix": alt_mix, "acsuc": acs_uc, "nowrapcombine": nowrap_combine, "altagain": alt_again, "scscreen": sc_screen, "extraparams": extra_params, "scwrap": sc_wrap, "iloutside": il_outside, "wide": wide, "unicode": unicode_edges, "cursor": cursor_ops, "alt": alt, "flood": flood, "fuzz": fuzz}
 
 
 def main():
