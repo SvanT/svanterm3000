@@ -570,6 +570,7 @@ impl App {
                     any = true;
                 }
                 ssh::Event::Ended(reason) => {
+                    crate::presentlog::mark("shell-ended");
                     trace!(mark(format!("message {reason}")));
                     self.panes.ended(&reason);
                     any = true;
@@ -1700,10 +1701,14 @@ fn open_window() -> bool {
 
 unsafe fn init_window(hwnd: HWND, ssh: ssh::Ssh, id: ssh::WindowId, control: bool, exec: Option<String>) -> bool {
     unsafe {
+        #[cfg(feature = "bench")]
+        crate::presentlog::start(hwnd);
+        crate::presentlog::mark("fonts-start");
         let Ok(fonts) = font::Fonts::new(GetDpiForWindow(hwnd), Some(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST))) else {
             let _ = DestroyWindow(hwnd);
             return false;
         };
+        crate::presentlog::mark("fonts-ready");
         let mut rc = RECT::default();
         let _ = GetClientRect(hwnd, &mut rc);
         let (cols, rows) = fonts.grid_size(rc.right, rc.bottom);

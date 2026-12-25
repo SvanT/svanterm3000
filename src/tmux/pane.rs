@@ -7,22 +7,23 @@ use std::cell::Cell as StdCell;
 use std::collections::HashSet;
 use std::rc::Rc;
 use std::time::Instant;
-use super::layout::Rect;
 use super::{Client, Pane, Req, Seed, SeedPart, clipboard_set, reply_lines};
 
 impl Client {
     // Make, resize or drop pane terminals to match the windows' layouts.
     pub(super) fn sync_panes(&mut self) {
         let mut alive = HashSet::new();
-        let mut todo: Vec<(u32, Rect)> = Vec::new();
-        for win in self.windows.values() {
+        let mut todo = Vec::new();
+        for (&w, win) in &self.windows {
             for &(id, r) in win.layout.iter().flat_map(|l| l.panes.iter()) {
                 alive.insert(id);
-                todo.push((id, r));
+                todo.push((Some(w) != self.current, id, r));
             }
         }
         self.panes.retain(|id, _| alive.contains(id));
-        for (id, r) in todo {
+        // tmux replies in order. Put every visible split ahead of hidden panes.
+        todo.sort_by_key(|&(hidden, _, _)| hidden);
+        for (_, id, r) in todo {
             let size = (r.w.max(1), r.h.max(1));
             match self.panes.get_mut(&id) {
                 Some(p) if p.size == size => {}
@@ -316,6 +317,42 @@ mod tests {
 
     fn block(c: &mut Client, body: &str) {
         c.feed(format!("%begin 1 1 1\n{body}%end 1 1 1\n").as_bytes());
+    }
+
+    #[test]
+    fn attach_waits_for_capture_flags_and_seeds_visible_window_first() {
+        let mut c = Client::new(0, 10, 7, (8, 16), Rc::new(|_| {}));
+        c.started();
+        let initial = String::from_utf8(c.take_out()).unwrap();
+        c.feed(b"%session-changed $0 cc\n%window-add @0\n%window-renamed @0 a\n%window-renamed @1 b\n");
+        c.feed(b"%layout-change @0 abcd,10x6,0,0,1 abcd,10x6,0,0,1 *\n%window-pane-changed @1 %2\n");
+        assert!(c.take_out().is_empty());
+        while !matches!(c.reqs.front(), Some(Req::Windows)) {
+            let reply = match c.reqs.front().unwrap() {
+                Req::CaptureOptions => "capture-pane (capturep) [-aCeFHIJLMNpPqRT]\n",
+                _ => "",
+            };
+            block(&mut c, reply);
+        }
+        block(&mut c, "@0 0 %1 abcd,10x6,0,0,1\n@1 1 %2 abcd,10x6,0,0,2\n");
+        let out = String::from_utf8(c.take_out()).unwrap();
+        let seeds: Vec<_> = out.lines().filter(|l| l.starts_with("capture-pane")).collect();
+        assert_eq!(seeds.len(), 2);
+        assert!(seeds[0].starts_with("capture-pane -p -e -N -F -a -q -t %2 "));
+        assert!(seeds[1].starts_with("capture-pane -p -e -N -F -a -q -t %1 "));
+        assert_eq!((initial + &out).matches("list-panes -s").count(), 1);
+    }
+
+    #[test]
+    fn hidden_seed_updates_terminal_without_a_draw() {
+        let mut c = client();
+        c.seed(1);
+        drop(c.scene());
+        block(&mut c, "");
+        block(&mut c, "- ready\n");
+        block(&mut c, "0 5 0 1 10 6 1000\n");
+        assert_eq!(c.panes[&1].term.cursor(), (5, 0));
+        assert!(!c.changed());
     }
 
     #[test]

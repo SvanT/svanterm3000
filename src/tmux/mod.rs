@@ -385,13 +385,13 @@ impl Client {
         self.send(&format!("refresh-client -B 'svstyles::{STYLES}'"), Req::Ignore);
         self.send(&format!("display-message -p '{COPY_OPTIONS}'"), Req::CopyOptions);
         self.send(&format!("refresh-client -B 'svcopy::{COPY_OPTIONS}'"), Req::Ignore);
-        self.send("list-keys", Req::Keys);
         self.send("list-commands capture-pane", Req::CaptureOptions);
         self.send("list-windows -F '#{window_id} #{window_active} #{pane_id} #{window_visible_layout}'", Req::Windows);
+        self.send("list-keys", Req::Keys);
         self.send("refresh-client -B 'svstatus::#{T:status-format[0]}'", Req::Ignore);
         self.send("refresh-client -B 'svtitle:%*:#{T:pane-border-format}'", Req::Ignore);
-        self.send("display-message -p '#{T:status-format[0]}'", Req::Status);
-        self.send("list-panes -s -F '#{pane_id} #{T:pane-border-format}'", Req::Titles);
+        self.refresh_status();
+        self.request_titles();
         self.send(&format!("set -go @svanterm-clip {}", random_token()), Req::Ignore);
         self.send("display-message -p '#{@svanterm-clip}'", Req::ClipToken);
         for hook in CLIP_HOOKS {
@@ -544,10 +544,20 @@ impl Client {
     }
 
     fn request_titles(&mut self) {
-        self.send("list-panes -s -F '#{pane_id} #{T:pane-border-format}'", Req::Titles);
+        if !self.reqs.iter().any(|r| matches!(r, Req::Titles)) {
+            self.send("list-panes -s -F '#{pane_id} #{T:pane-border-format}'", Req::Titles);
+        }
     }
 
     fn notice(&mut self, name: &str, args: &str) {
+        // The initial resize can announce every layout before capture flags
+        // are known. The following list-windows includes them and tells us
+        // which window to restore first.
+        if self.windows.is_empty() && matches!(name, "layout-change" | "window-add" | "window-pane-changed")
+            && self.reqs.iter().any(|r| matches!(r, Req::Windows))
+        {
+            return;
+        }
         let mut words = args.split(' ');
         match name {
             "layout-change" => {
@@ -607,7 +617,12 @@ impl Client {
                 }
                 self.session = id;
             }
-            "window-renamed" | "session-renamed" | "session-window-renamed" => self.refresh_status(),
+            "window-renamed" | "session-renamed" | "session-window-renamed" => {
+                // A burst of automatic renames on attach needs one status line.
+                if !self.reqs.iter().any(|r| matches!(r, Req::Status)) {
+                    self.refresh_status();
+                }
+            }
             "subscription-changed" => {
                 let Some((head, value)) = args.split_once(" : ") else { return };
                 let mut h = head.split(' ');
@@ -707,6 +722,7 @@ impl Client {
                 }
             }
             Req::Windows => {
+                crate::presentlog::mark("tmux-windows");
                 for l in reply_lines(&body) {
                     let l = String::from_utf8_lossy(l);
                     let mut w = l.split(' ');
@@ -743,7 +759,7 @@ impl Client {
                 self.capture_flags = !error && text().split_whitespace().any(|s| s.starts_with("[-") && s.contains('F'));
             }
             Req::Seed { id, serial, history, flags, part } => {
-                let shown = history && self.pane_shown(id);
+                let shown = self.pane_shown(id);
                 let pane = self.panes.get_mut(&id).filter(|p| p.seeding == Some(serial));
                 // tmux skips the rest of a command sequence on error. Expect
                 // the next part only after success, even if the pane is gone.
@@ -784,6 +800,7 @@ impl Client {
                     // Copy mode may have ended and the window gone out of
                     // view before the history arrived. Keep only the screen.
                     apply_seed(p, &state, cell, history && (shown || p.copy.is_some()), flags);
+                    crate::presentlog::mark_n("pane-ready", id.into());
                     if p.copy.is_some() && p.size != size {
                         // The layout changed while the snapshot was in flight.
                         p.size = size;
@@ -795,9 +812,11 @@ impl Client {
                         queued = std::mem::take(&mut c.queue);
                         p.regrid_copy();
                     }
-                    self.changed = true;
-                    self.moved = true;
-                    self.update_positions();
+                    if shown {
+                        self.changed = true;
+                        self.moved = true;
+                        self.update_positions();
+                    }
                 }
                 for (cmd, n) in queued {
                     self.copy_command(id, cmd, &[], false, Some(n));

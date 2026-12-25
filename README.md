@@ -371,7 +371,12 @@ the largest queue seen at dispatch, batch size and duration, draw counts,
 MB parsed, parse and draw time. Set it before running `tools\latency\ab.ps1`
 on bench builds.
 `SVPRESENTLOG=<file>` logs frames, presents, when they reached the screen,
-vblanks and every draw over 2.5 ms (`tools\latency\screen.ps1` reads it),
+vblanks and every draw over 2.5 ms (`tools\latency\screen.ps1` reads it).
+For startup and reconnects, the same log marks font setup, SSH connection
+and shell startup, the tmux window list and each restored pane. Look for
+the first `F` after `M pane-ready <ticks> <pane id>` for the visible pane.
+Earlier frames may still be blank. On reattach, measure from `M shell-ended`
+to include the one-second retry delay.
 `SVBENCHGAP=<ms>` spaces `--bench-render`'s frames (a GPU that presents
 straight to the screen waits for the vblank otherwise), and
 `SVLOSE=<ms>` loses the GPU device that long after each start,

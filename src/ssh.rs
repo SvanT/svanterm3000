@@ -191,9 +191,14 @@ impl Connection {
         tokio::spawn(tune(h.clone(), flow, control));
         // -R: ask the server to listen on "localhost", like OpenSSH without
         // a bind address. A port another client already holds fails quietly.
+        // Send the requests together, but wait for all replies before the
+        // first shell can use the forwards.
+        let mut requests = tokio::task::JoinSet::new();
         for &port in &self.forwards.remote {
-            let _ = h.tcpip_forward("localhost", port as u32).await;
+            let h = h.clone();
+            requests.spawn(async move { h.tcpip_forward("localhost", port as u32).await });
         }
+        while requests.join_next().await.is_some() {}
         *self.current.lock().unwrap() = Some(h.clone());
         Ok(h)
     }
@@ -598,10 +603,12 @@ async fn shell(
     wake: &Arc<dyn Fn() + Send + Sync>,
 ) -> Option<String> {
     let control = generation != 0;
+    crate::presentlog::mark("connection-start");
     let handle = match conn.get().await {
         Ok(h) => h,
         Err(e) => return Some(e),
     };
+    crate::presentlog::mark("connection-ready");
     let ch = match handle.channel_open_session().await {
         Ok(ch) => ch,
         Err(e) => return Some(format!("ssh: {e}")),
@@ -620,6 +627,7 @@ async fn shell(
     if let Err(e) = started {
         return Some(format!("ssh: {e}"));
     }
+    crate::presentlog::mark("shell-started");
     if control {
         events.send(Event::Started(generation)).await.ok()?;
         wake();
