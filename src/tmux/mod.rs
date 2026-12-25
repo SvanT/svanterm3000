@@ -1134,8 +1134,13 @@ impl Panes for Client {
         if bytes.is_empty() {
             return;
         }
-        let hex: Vec<String> = bytes.iter().map(|b| format!("{b:02x}")).collect();
-        self.send(&format!("send-keys -t %{id} -H {}", hex.join(" ")), Req::Ignore);
+        use std::fmt::Write;
+        let mut cmd = String::with_capacity(32 + 3 * bytes.len());
+        write!(cmd, "send-keys -t %{id} -H").unwrap();
+        for b in bytes {
+            write!(cmd, " {b:02x}").unwrap();
+        }
+        self.send(&cmd, Req::Ignore);
     }
 
     /// Up or Down by name: tmux encodes them for the pane (send-keys

@@ -75,6 +75,11 @@ const WM_APP_DUMP_PANES: u32 = WM_APP + 5;
 const WM_APP_TEST_KEY: u32 = WM_APP + 7;
 // Not in the windows crate's WindowsAndMessaging module.
 const WM_MOUSELEAVE: u32 = 0x02A3;
+const MOUSE_BUTTONS: [GhosttyMouseButton; 3] = [
+    GhosttyMouseButton_GHOSTTY_MOUSE_BUTTON_LEFT,
+    GhosttyMouseButton_GHOSTTY_MOUSE_BUTTON_MIDDLE,
+    GhosttyMouseButton_GHOSTTY_MOUSE_BUTTON_RIGHT,
+];
 // Fires if a program holds the screen (synchronized output) for too long.
 const HOLD_TIMER: usize = 1;
 const HOLD_TIMEOUT_MS: u32 = 1000;
@@ -153,7 +158,6 @@ fn load_config() -> std::result::Result<Config, String> {
 }
 
 // The left button pressed for copy mode (control mode, see on_button).
-#[derive(Clone, Copy)]
 struct CopyPress {
     pane: u32,
     // The pane's cell pressed, and the last one dragged to.
@@ -162,6 +166,22 @@ struct CopyPress {
     // 1, 2 or 3: a single, double or triple click.
     clicks: u8,
     dragging: bool,
+}
+
+impl CopyPress {
+    // The button-up may be farther along than the last motion message.
+    fn drag_to(&mut self, panes: &mut dyn panes::Panes, x: u16, y: u16) -> bool {
+        if self.last == (x, y) {
+            return false;
+        }
+        if !self.dragging {
+            panes.copy_mouse(self.pane, panes::CopyMouse::DragStart, self.at.0, self.at.1);
+            self.dragging = true;
+        }
+        self.last = (x, y);
+        panes.copy_mouse(self.pane, panes::CopyMouse::Drag, x, y);
+        true
+    }
 }
 
 struct App {
@@ -182,6 +202,10 @@ struct App {
     high_surrogate: Option<u16>,
     suppress_char: bool,
     mouse: ghostty::MouseEncoder,
+    // Fractional wheel deltas belong to one pane and one Shift state.
+    wheel: Option<(u32, bool, i32)>,
+    last_hover_cell: Option<(u16, u16)>,
+    mouse_point: (i32, i32),
     // Mouse buttons down: bit 0 left, 1 middle, 2 right.
     buttons: u8,
     // Whether the current press goes to the program (mouse tracking) rather
@@ -358,6 +382,7 @@ impl App {
         crate::presentlog::mark("app-draw");
         self.last_draw = Instant::now();
         self.draw_due = false;
+        self.last_hover_cell = None;
         #[cfg(feature = "bench")]
         let t0 = Instant::now();
         #[cfg(feature = "bench")]
@@ -662,6 +687,10 @@ impl App {
     // left button selects, a click opens a link and the wheel scrolls.
     // bit: 0 left, 1 middle, 2 right.
     fn on_button(&mut self, bit: u8, down: bool, x: i32, y: i32) {
+        if !down && self.buttons & (1 << bit) == 0 {
+            return; // already released on capture loss
+        }
+        self.mouse_point = (x, y);
         let shift = Self::mods() as u32 & GHOSTTY_MODS_SHIFT != 0;
         let (col, row) = self.cell_at(x, y);
         let (cw, ch) = (self.fonts.cell_w, self.fonts.cell_h);
@@ -675,6 +704,7 @@ impl App {
                 }
                 self.buttons |= 1 << bit;
                 self.chrome_drag = true;
+                self.last_chrome = None;
                 self.mouse_pane = None;
             } else {
                 self.buttons &= !(1 << bit);
@@ -712,7 +742,7 @@ impl App {
             return;
         };
         if self.reporting {
-            let button = [GhosttyMouseButton_GHOSTTY_MOUSE_BUTTON_LEFT, GhosttyMouseButton_GHOSTTY_MOUSE_BUTTON_MIDDLE, GhosttyMouseButton_GHOSTTY_MOUSE_BUTTON_RIGHT][bit as usize];
+            let button = MOUSE_BUTTONS[bit as usize];
             let action = if down { GhosttyMouseAction_GHOSTTY_MOUSE_ACTION_PRESS } else { GhosttyMouseAction_GHOSTTY_MOUSE_ACTION_RELEASE };
             self.pane_report(id, action, Some(button), x, y);
             self.last_motion = self.motion_at(id, x, y);
@@ -723,7 +753,10 @@ impl App {
             self.after_input();
             return;
         }
-        let Some(r) = self.panes.pane_rect(id) else { return };
+        let Some(r) = self.panes.pane_rect(id) else {
+            self.copy_press = None;
+            return;
+        };
         let (pc, pr, px, py) = pane_point(r, x, y, cw, ch);
         // Control mode: the left button works tmux's copy mode, as tmux's
         // default mouse bindings (Shift: the local selection, as always).
@@ -747,11 +780,12 @@ impl App {
             return;
         }
         if !down {
-            if let Some(cp) = self.copy_press.take() {
+            if let Some(mut cp) = self.copy_press.take() {
+                cp.drag_to(self.panes.as_mut(), pc, pr);
                 if cp.dragging {
-                    self.panes.copy_mouse(cp.pane, panes::CopyMouse::DragEnd, cp.last.0, cp.last.1);
+                    self.panes.copy_mouse(cp.pane, panes::CopyMouse::DragEnd, pc, pr);
                     self.copy_timer();
-                } else if cp.clicks == 1 && cp.at == (pc, pr) {
+                } else if cp.clicks == 1 {
                     // A plain click on a link opens it, as without copy mode.
                     if let Some(uri) = self.panes.term(id).and_then(|t| t.link_at(pc, pr, r.w)) {
                         open_link(&uri);
@@ -792,6 +826,41 @@ impl App {
         }
     }
 
+    // Capture can move to another window without a button-up. Release
+    // reported buttons, but don't open a link, copy text or drop a pane.
+    fn cancel_mouse(&mut self) {
+        let held = std::mem::take(&mut self.buttons);
+        if held == 0 {
+            return;
+        }
+        if self.chrome_drag {
+            self.panes.chrome_mouse(panes::ChromeMouse::Cancel, 0, 0);
+            self.chrome_drag = false;
+        } else if let Some(id) = self.mouse_pane {
+            if self.reporting {
+                let (x, y) = self.mouse_point;
+                for (i, button) in MOUSE_BUTTONS.into_iter().enumerate() {
+                    if held & (1 << i) != 0 {
+                        self.pane_report(id, GhosttyMouseAction_GHOSTTY_MOUSE_ACTION_RELEASE, Some(button), x, y);
+                    }
+                }
+            } else if let Some(cp) = self.copy_press.take() {
+                if cp.dragging || cp.clicks > 1 {
+                    self.panes.copy_mouse(id, panes::CopyMouse::Cancel, 0, 0);
+                    self.copy_timer();
+                }
+            } else if let Some((term, gesture)) = self.panes.pane(id) {
+                gesture.reset(term);
+            }
+        }
+        self.reporting = false;
+        self.mouse_pane = None;
+        self.last_motion = None;
+        self.last_click = None;
+        self.press_cell = None;
+        self.after_input();
+    }
+
     // Where a motion report would be: its pane, cell (or pixel, when the
     // program asked for pixels: mode 1016) and the buttons held.
     fn motion_at(&self, id: u32, x: i32, y: i32) -> Option<(u32, i32, i32, u8)> {
@@ -816,7 +885,12 @@ impl App {
     // would open it (not while a program has the mouse, not mid-drag).
     fn update_hover(&mut self, x: i32, y: i32) {
         let (col, row) = self.cell_at(x, y);
-        let hover = if self.buttons == 0 && x >= 0 && y >= 0 {
+        let cell = (self.buttons == 0 && x >= 0 && y >= 0).then_some((col, row));
+        if cell.is_some() && self.last_hover_cell == cell && !self.panes.changed() {
+            return;
+        }
+        self.last_hover_cell = cell;
+        let hover = if cell.is_some() {
             self.panes.pane_at(col, row).and_then(|(id, r)| {
                 let t = self.panes.term(id)?;
                 if t.mouse_tracking() {
@@ -844,6 +918,7 @@ impl App {
     }
 
     fn on_move(&mut self, x: i32, y: i32) {
+        self.mouse_point = (x, y);
         self.update_hover(x, y);
         let (col, row) = self.cell_at(x, y);
         if self.chrome_drag {
@@ -876,28 +951,20 @@ impl App {
                 return;
             }
             self.last_motion = at;
-            let held = [GhosttyMouseButton_GHOSTTY_MOUSE_BUTTON_LEFT, GhosttyMouseButton_GHOSTTY_MOUSE_BUTTON_MIDDLE, GhosttyMouseButton_GHOSTTY_MOUSE_BUTTON_RIGHT]
+            let held = MOUSE_BUTTONS
                 .into_iter()
                 .enumerate()
                 .find(|(i, _)| self.buttons & (1 << i) != 0)
                 .map(|(_, b)| b);
             self.pane_report(id, GhosttyMouseAction_GHOSTTY_MOUSE_ACTION_MOTION, held, x, y);
             self.after_input();
-        } else if let Some(mut cp) = self.copy_press.filter(|_| !self.reporting && self.buttons & 1 != 0) {
+        } else if let Some(cp) = self.copy_press.as_mut().filter(|_| !self.reporting && self.buttons & 1 != 0) {
             // Copy mode: dragging selects (once off the cell pressed).
             let (pc, pr, _, _) = pane_point(r, x, y, cw, ch);
-            if (pc, pr) == cp.last {
-                return;
+            if cp.drag_to(self.panes.as_mut(), pc, pr) {
+                self.copy_timer();
+                self.after_input();
             }
-            if !cp.dragging {
-                self.panes.copy_mouse(cp.pane, panes::CopyMouse::DragStart, cp.at.0, cp.at.1);
-                cp.dragging = true;
-            }
-            cp.last = (pc, pr);
-            self.copy_press = Some(cp);
-            self.panes.copy_mouse(cp.pane, panes::CopyMouse::Drag, pc, pr);
-            self.copy_timer();
-            self.after_input();
         } else if !self.reporting && self.buttons & 1 != 0 {
             let (pc, pr, px, py) = pane_point(r, x, y, cw, ch);
             let now = self.started.elapsed().as_nanos() as u64;
@@ -915,11 +982,19 @@ impl App {
         }
     }
 
-    // notches > 0 is up.
-    fn on_wheel(&mut self, notches: i32, x: i32, y: i32) {
+    fn on_wheel(&mut self, delta: i32, x: i32, y: i32) {
         let shift = Self::mods() as u32 & GHOSTTY_MODS_SHIFT != 0;
         let (col, row) = self.cell_at(x, y);
         let Some((id, _)) = self.panes.pane_at(col, row) else { return };
+        let total = delta + match self.wheel {
+            Some((pane, shifted, rest)) if pane == id && shift == shifted => rest,
+            _ => 0,
+        };
+        self.wheel = Some((id, shift, total % WHEEL_DELTA as i32));
+        let notches = total / WHEEL_DELTA as i32;
+        if notches == 0 {
+            return;
+        }
         if !shift && self.panes.copy_wheel(id, notches) {
             self.after_input();
             return;
@@ -998,6 +1073,11 @@ impl App {
     // new connection; what the old mode had going (a press, a hold)
     // is dropped.
     fn switch_mode(&mut self, control: bool, exec: Option<String>, title: &HSTRING) {
+        if self.buttons != 0 && unsafe { GetCapture() } == self.hwnd {
+            let _ = unsafe { ReleaseCapture() };
+        }
+        self.chrome_drag = false;
+        self.wheel = None;
         let cell = (self.fonts.cell_w as u32, self.fonts.cell_h as u32);
         let at = unsafe { attach(&self.ssh, self.id, self.hwnd.0 as isize, control, exec, self.cols, self.rows, cell) };
         self.panes = at.panes;
@@ -1132,6 +1212,10 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 with_app(&mut |app| app.on_button(bit, down, x, y));
                 LRESULT(0)
             }
+            WM_CANCELMODE | WM_CAPTURECHANGED => {
+                with_app(&mut |app| app.cancel_mouse());
+                DefWindowProcW(hwnd, msg, wp, lp)
+            }
             WM_MOUSELEAVE => {
                 with_app(&mut |app| app.update_hover(-1, -1));
                 LRESULT(0)
@@ -1167,8 +1251,8 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             WM_MOUSEWHEEL => {
                 let mut pt = POINT { x: lp.0 as i16 as i32, y: (lp.0 >> 16) as i16 as i32 };
                 let _ = ScreenToClient(hwnd, &mut pt);
-                let notches = ((wp.0 >> 16) as i16 as i32) / WHEEL_DELTA as i32;
-                with_app(&mut |app| app.on_wheel(notches, pt.x, pt.y));
+                let delta = (wp.0 >> 16) as i16 as i32;
+                with_app(&mut |app| app.on_wheel(delta, pt.x, pt.y));
                 LRESULT(0)
             }
             WM_DROPFILES => {
@@ -1628,6 +1712,9 @@ unsafe fn init_window(hwnd: HWND, ssh: ssh::Ssh, id: ssh::WindowId, control: boo
                     high_surrogate: None,
                     suppress_char: false,
                     mouse: ghostty::MouseEncoder::new(),
+                    wheel: None,
+                    last_hover_cell: None,
+                    mouse_point: (0, 0),
                     buttons: 0,
                     reporting: false,
                     held: at.held,
@@ -1663,6 +1750,77 @@ unsafe fn init_window(hwnd: HWND, ssh: ssh::Ssh, id: ssh::WindowId, control: boo
         SetTimer(Some(hwnd), UNCLOAK_TIMER, UNCLOAK_AFTER_MS, None);
     }
     true
+}
+
+#[test]
+fn mouse_modifiers_and_capture_loss() {
+    unsafe {
+        let hwnd = CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!("SVTEST-selection"), WS_POPUP, 0, 0, 800, 600, None, None, None, None).unwrap();
+        let (ssh, mut commands) = ssh::Ssh::test_channel();
+        assert!(init_window(hwnd, ssh, 1, false, None));
+        commands.try_recv().unwrap();
+        let mut app = APPS.with(|apps| apps.borrow_mut().remove(&(hwnd.0 as isize)).unwrap());
+        app.cloaked = false;
+        app.held.set(true);
+        app.panes.feed("漢字abc\x1b[?1002h\x1b[?1006h".as_bytes());
+        // Change only this test thread's keyboard state.
+        let mut saved = [0; 256];
+        GetKeyboardState(&mut saved).unwrap();
+        let mut keys = [0; 256];
+        keys[VK_SHIFT.0 as usize] = 128;
+        SetKeyboardState(&keys).unwrap();
+        app.on_button(0, true, 0, 1);
+        app.on_move(4 * app.fonts.cell_w - 1, 1);
+        app.on_button(0, false, 4 * app.fonts.cell_w - 1, 1);
+        let selected = app.panes.selection_text();
+        let local = commands.try_recv().is_err();
+        keys[VK_SHIFT.0 as usize] = 0;
+        keys[VK_CONTROL.0 as usize] = 128;
+        SetKeyboardState(&keys).unwrap();
+        app.on_button(0, true, 1, 1);
+        let _ = ReleaseCapture();
+        app.cancel_mouse();
+        app.on_button(0, false, 1, 1);
+        SetKeyboardState(&saved).unwrap();
+        DestroyWindow(hwnd).unwrap();
+        assert!(local);
+        assert_eq!(selected.as_deref(), Some("漢字"));
+        for expected in [b"\x1b[<16;1;1M", b"\x1b[<16;1;1m"] {
+            let ssh::Command::Data(_, _, data) = commands.try_recv().unwrap() else { panic!("missing mouse report") };
+            assert_eq!(data, expected);
+        }
+        assert!(commands.try_recv().is_err());
+    }
+}
+
+#[test]
+#[ignore]
+fn mouse_pipeline_cost() {
+    unsafe {
+        let hwnd = CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!("SVTEST-mouse"), WS_POPUP, 0, 0, 2400, 1080, None, None, None, None).unwrap();
+        let (ssh, _commands) = ssh::Ssh::test_channel();
+        assert!(init_window(hwnd, ssh, 1, false, None));
+        let mut app = APPS.with(|apps| apps.borrow_mut().remove(&(hwnd.0 as isize)).unwrap());
+        app.held.set(true); // time input alone
+        let cw = app.fonts.cell_w;
+        println!("{}x{} cells, {} pixels per column", app.cols, app.rows, cw);
+        for line in ["plain text with no link", "see https://example.com/abc for details"] {
+            app.panes.feed(format!("\r{line}\x1b[K").as_bytes());
+            drop(app.panes.scene());
+            for step in [1, cw] {
+                let start = Instant::now();
+                for i in 0..20000 {
+                    app.on_move(i * step % (app.cols as i32 * cw), 1);
+                    if app.panes.changed() {
+                        drop(app.panes.scene());
+                    }
+                }
+                println!("{line}, step {step}px: {:?} per move", start.elapsed() / 20000);
+            }
+        }
+        drop(app);
+        DestroyWindow(hwnd).unwrap();
+    }
 }
 
 #[test]

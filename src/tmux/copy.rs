@@ -158,8 +158,9 @@ impl Client {
                 p.term.set_scrolled(c.mode.oy as u64);
             }
         }
+        // scene() refreshes the position overlay once for the frame, even
+        // if several wheel or drag events arrived before it.
         self.changed = true;
-        self.update_positions();
     }
 
     /// Copied text: to the clipboard and a new tmux buffer (or the newest
@@ -208,6 +209,7 @@ impl Client {
         };
         match ev {
             CopyMouse::Down => {}
+            CopyMouse::Cancel => self.exit_copy(id),
             CopyMouse::Double | CopyMouse::Triple => {
                 if !in_copy {
                     self.enter_copy(id, "H");

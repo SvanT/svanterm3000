@@ -47,6 +47,7 @@ pub enum CopyMouse {
     DragStart,
     Drag,
     DragEnd,
+    Cancel,
 }
 
 /// A link under the mouse: its pane, the pane's row and columns (inclusive).
@@ -59,6 +60,7 @@ pub enum ChromeMouse {
     Down,
     Move,
     Up,
+    Cancel,
 }
 
 /// The mouse cursor there.

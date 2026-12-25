@@ -513,6 +513,41 @@ mod tests {
 
     #[test]
     #[ignore]
+    fn mouse_pipeline_cost() {
+        let mut c = client();
+        c.panes.insert(1, c.new_pane((195, 40)));
+        c.enter_copy(1, "");
+        let data: String = (0..10040).map(|i| format!("- {i:060}\n")).collect();
+        block(&mut c, "");
+        block(&mut c, &data);
+        block(&mut c, "0 5 0 1 195 40 10000 7,25\n");
+        assert_eq!(c.panes[&1].copy.as_ref().unwrap().hsize, 10000);
+        c.resize(195, 41, (13, 27));
+        c.feed(b"%session-changed $0 cc\n%layout-change @0 abcd,195x40,0,0,1 abcd,195x40,0,0,1 *\n%session-window-changed $0 @0\n");
+        let mut fonts = crate::font::Fonts::new(144, None).unwrap();
+        let mut r = crate::render::Renderer::in_memory();
+        r.resize(195 * fonts.cell_w, 41 * fonts.cell_h);
+        assert_eq!(c.scene().panes.len(), 1);
+        r.draw_scene(&mut c.scene(), &mut fonts, true);
+        for _ in 0..3 {
+            let mut input = std::time::Duration::ZERO;
+            let mut draw = Vec::new();
+            for _ in 0..200 {
+                let start = Instant::now();
+                assert!(c.copy_wheel(1, 1));
+                input += start.elapsed();
+                let start = Instant::now();
+                r.draw_scene(&mut c.scene(), &mut fonts, false);
+                draw.push(start.elapsed());
+            }
+            draw.sort();
+            println!("copy wheel {:?} per notch, CPU draw p50 {:?} p95 {:?}", input / 200, draw[100], draw[190]);
+        }
+        assert_eq!(c.panes[&1].term.scrolled().0, 3000);
+    }
+
+    #[test]
+    #[ignore]
     fn history_load_cost() {
         for (cols, rows, history) in [(140, 18, 10000), (140, 18, 100000), (195, 40, 100000)] {
             let data: String = (0..history + rows).map(|i| format!("- {i:060}\n")).collect();

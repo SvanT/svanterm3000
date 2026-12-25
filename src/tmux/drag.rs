@@ -150,6 +150,13 @@ impl Client {
                 self.release();
                 true
             }
+            ChromeMouse::Cancel => {
+                self.drag = None;
+                self.changed = true;
+                self.moved = true;
+                self.rebuild_decor();
+                true
+            }
         }
     }
 

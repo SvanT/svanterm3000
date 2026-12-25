@@ -107,7 +107,7 @@ impl Row {
         }
     }
 
-    fn push_text(&self, x: u32, out: &mut String) {
+    pub(crate) fn push_text(&self, x: u32, out: &mut String) {
         match self.text(x) {
             Text::Pad => {}
             Text::Char(c) => out.push(c),

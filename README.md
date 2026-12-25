@@ -146,7 +146,7 @@ anything else, neither counted); otherwise it's a DIFF, a real fault.
 ```
 python -I tools\ctlcheck\check.py                      # every scenario, ~5 min
 python -I tools\ctlcheck\check.py --lifecycle          # layouts, sessions and reattaching
-python -I tools\ctlcheck\check.py --input              # keys and pastes received by raw panes
+python -I tools\ctlcheck\check.py --input              # keys, pastes, mouse reports and selection
 python -I tools\ctlcheck\check.py --scenarios fuzz --seeds 3
 python -I tools\ctlcheck\check.py --replay             # no window: tmux and libghostty-vt only
 python -I tools\ctlcheck\check.py --replay --scenarios unicode
@@ -172,7 +172,9 @@ See `tools/ctlcheck/out/lifecycle/report.txt`.
 to a hidden bench window using a fake clipboard. It checks the bytes received
 in two raw panes, including typing across a pane switch, application cursor
 keys, prefix bindings, Unicode, multi-chunk bracketed and plain paste, and
-input during reconnect. See `tools/ctlcheck/out/input/report.txt`.
+input during reconnect. It also checks SGR mouse reports across a split,
+fractional wheel deltas, cancelled drags and the text copied to tmux when
+button-up lands beyond the last mouse move. See `tools/ctlcheck/out/input/report.txt`.
 
 `--replay` feeds each scenario's bytes straight into a tmux pane and into
 a pane terminal made as control mode makes them (`--bench-vt`, no window
@@ -323,6 +325,7 @@ target\release\svanterm3000.exe --bench-present present.txt
 target\release\svanterm3000.exe --bench-widths widths.txt
 target\release\svanterm3000.exe --bench-fonts fonts.txt
 cargo test --release --locked glyph_cache_cost -- --ignored --nocapture
+cargo test --release --locked mouse_pipeline_cost -- --ignored --test-threads=1 --nocapture
 ```
 
 `--bench-render` opens a maximized window and times each stage of a frame
@@ -344,6 +347,10 @@ sizes for 20,000 CJK characters and 20,000 combining sequences at 96, 144
 and 192 DPI. It measures two passes before checking the cache budget. In
 the app, an estimated 64 MiB of cached glyphs triggers a reset before the
 next frame. A full redraw repopulates the CPU cache and GPU atlas together.
+
+`mouse_pipeline_cost` times pointer movement by pixel and by cell, with
+and without links. It also measures copy-mode scrolling through 10,000
+lines, timing wheel handling separately from CPU rendering into memory.
 
 `--bench-present` times the pieces of showing a frame: copying it to the
 window on one or several threads, scrolling the window, moving the DIB.

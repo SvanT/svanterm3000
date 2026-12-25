@@ -277,24 +277,9 @@ impl Terminal {
             }
             return Some((uri, a, b));
         }
-        unsafe {
-            let mut cells = Vec::with_capacity(cols as usize);
-            for x in 0..cols {
-                let Some(r) = self.grid_ref(x, row) else { cells.push(Some(' ')); continue };
-                let mut cell: GhosttyCell = 0;
-                ghostty_grid_ref_cell(&r, &mut cell);
-                let mut wide: GhosttyCellWide = 0;
-                ghostty_cell_get(cell, GhosttyCellData_GHOSTTY_CELL_DATA_WIDE, &mut wide as *mut _ as *mut c_void);
-                if wide == GhosttyCellWide_GHOSTTY_CELL_WIDE_SPACER_TAIL || wide == GhosttyCellWide_GHOSTTY_CELL_WIDE_SPACER_HEAD {
-                    cells.push(None);
-                    continue;
-                }
-                let mut cp = 0u32;
-                ghostty_cell_get(cell, GhosttyCellData_GHOSTTY_CELL_DATA_CODEPOINT, &mut cp as *mut _ as *mut c_void);
-                cells.push(Some(if cp == 0 { ' ' } else { char::from_u32(cp).unwrap_or(' ') }));
-            }
-            crate::links::url_at(&cells, col as usize).map(|(url, a, b)| (url, a as u16, b as u16))
-        }
+        let base = self.grid_ref(0, row)?;
+        let cells = unsafe { Self::row_at(base, cols.min(self.size().0)) };
+        crate::links::url_at(&cells, col)
     }
 
     /// Clipboard text as the terminal wants it pasted: bracketed when the
@@ -380,6 +365,13 @@ impl Terminal {
             if ghostty_terminal_grid_ref(self.raw, point, &mut base) != GhosttyResult_GHOSTTY_SUCCESS {
                 return crate::copymode::Row::new(false);
             }
+            Self::row_at(base, cols)
+        }
+    }
+
+    // The first cell of a valid row with at least cols columns.
+    unsafe fn row_at(base: GhosttyGridRef, cols: u16) -> crate::copymode::Row {
+        unsafe {
             let mut row: GhosttyRow = 0;
             let mut wrapped = false;
             if ghostty_grid_ref_row(&base, &mut row) == GhosttyResult_GHOSTTY_SUCCESS {
@@ -682,6 +674,10 @@ impl SelectionGesture {
         }
     }
 
+    pub fn reset(&mut self, term: &Terminal) {
+        unsafe { ghostty_selection_gesture_reset(self.gesture, term.raw()) }
+    }
+
     pub fn free(&mut self, term: &Terminal) {
         unsafe {
             ghostty_selection_gesture_event_free(self.press);
@@ -714,6 +710,17 @@ mod tests {
     fn term(cols: u16, rows: u16) -> Terminal {
         let effects = Effects { reply: Box::new(|_| {}), clipboard_write: Box::new(|_| {}), clipboard_read: Box::new(|| None), render_hold: Box::new(|_| {}), title_changed: Box::new(|| {}) };
         Terminal::new(cols, rows, effects)
+    }
+
+    #[test]
+    fn link_covers_wide_tail_and_keeps_combining_marks() {
+        let mut t = term(36, 3);
+        let url = "https://a/e\u{301}漢";
+        t.write(format!("漢 {url}.").as_bytes());
+        for col in [3, 13, 14, 15] {
+            assert_eq!(t.link_span(col, 0, 36), Some((url.into(), 3, 15)));
+        }
+        assert_eq!(t.link_at(16, 0, 36), None);
     }
 
     #[test]

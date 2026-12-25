@@ -10,51 +10,52 @@ fn end_char(c: char) -> bool {
     !c.is_whitespace() && !"\"':,.!?{}|\\^~[]`()<>".contains(c)
 }
 
-/// The URL covering column `col` in `cells` (one entry per terminal column;
-/// a wide character's second column is `None`), as the URL and its column
-/// range.
-pub fn url_at(cells: &[Option<char>], col: usize) -> Option<(String, usize, usize)> {
-    // Columns as text, remembering each character's column.
-    let mut text: Vec<(char, usize)> = Vec::with_capacity(cells.len());
-    for (i, c) in cells.iter().enumerate() {
-        if let Some(c) = c {
-            text.push((*c, i));
-        }
-    }
-    let chars: Vec<char> = text.iter().map(|t| t.0).collect();
+use crate::copymode::{Row, Text};
+
+/// Search in terminal columns. Only build a string for the link we hit.
+pub fn url_at(row: &Row, col: u16) -> Option<(String, u16, u16)> {
+    let col = u32::from(col);
     let mut i = 0;
-    while i < chars.len() {
-        let rest: String = chars[i..chars.len().min(i + 8)].iter().collect();
-        let lower = rest.to_ascii_lowercase();
-        let scheme_len = if lower.starts_with("https://") {
-            8
-        } else if lower.starts_with("http://") {
-            7
-        } else {
+    while i <= col && i < row.cellsize() {
+        let schemes = match row.text(i) {
+            Text::Char('h') => ["https://", "http://"],
+            Text::Char('H') => ["HTTPS://", "HTTP://"],
+            _ => {
+                i += 1;
+                continue;
+            }
+        };
+        let Some(scheme) = schemes.iter().find(|s| s.chars().enumerate().all(|(n, c)| row.text(i + n as u32) == Text::Char(c))) else {
             i += 1;
             continue;
         };
-        // xterm.js only accepts all-lowercase or all-uppercase schemes.
-        let scheme: String = chars[i..i + scheme_len - 3].iter().collect();
-        if scheme != scheme.to_lowercase() && scheme != scheme.to_uppercase() {
-            i += 1;
-            continue;
-        }
-        let mut j = i + scheme_len;
-        while j < chars.len() && body_char(chars[j]) {
-            j += 1;
-        }
-        // The last character must be an allowed ending; back off until it is.
-        while j > i + scheme_len && !end_char(chars[j - 1]) {
-            j -= 1;
-        }
-        if j > i + scheme_len {
-            let (start_col, end_col) = (text[i].1, text[j - 1].1);
-            if col >= start_col && col <= end_col {
-                return Some((chars[i..j].iter().collect(), start_col, end_col));
+        let start = i;
+        i += scheme.len() as u32;
+        let mut end = None;
+        while i < row.cellsize() {
+            let c = match row.text(i) {
+                Text::Char(c) => c,
+                Text::Str(s) => s.chars().next()?,
+                Text::Pad => {
+                    i += 1;
+                    continue;
+                }
+            };
+            if !body_char(c) {
+                break;
+            }
+            i += 1 + u32::from(row.padding(i + 1));
+            if end_char(c) {
+                end = Some(i);
             }
         }
-        i = j.max(i + 1);
+        if let Some(end) = end.filter(|&e| col < e) {
+            let mut url = String::new();
+            for x in start..end {
+                row.push_text(x, &mut url);
+            }
+            return Some((url, start as u16, (end - 1) as u16));
+        }
     }
     None
 }
@@ -63,8 +64,12 @@ pub fn url_at(cells: &[Option<char>], col: usize) -> Option<(String, usize, usiz
 mod tests {
     use super::*;
 
-    fn cells(s: &str) -> Vec<Option<char>> {
-        s.chars().map(Some).collect()
+    fn cells(s: &str) -> Row {
+        let mut row = Row::new(false);
+        for c in s.chars() {
+            row.push(c);
+        }
+        row
     }
 
     #[test]
@@ -90,7 +95,11 @@ mod tests {
     #[test]
     fn wide_characters_keep_columns() {
         // "漢" takes two columns, so the URL starts at column 3.
-        let row = vec![Some('漢'), None, Some(' '), Some('h'), Some('t'), Some('t'), Some('p'), Some(':'), Some('/'), Some('/'), Some('a'), Some('.'), Some('b')];
+        let mut row = cells("漢");
+        row.push_pad();
+        for c in " http://a.b".chars() {
+            row.push(c);
+        }
         let (url, start, end) = url_at(&row, 5).unwrap();
         assert_eq!((url.as_str(), start, end), ("http://a.b", 3, 12));
     }

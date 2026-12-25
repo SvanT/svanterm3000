@@ -530,7 +530,7 @@ def lifecycle(name, rdir, hwnd, app_dump, report):
 PASTE = "a" * 4095 + "🌍" + "å漢字\t'\"\\$HOME; #{pane_id}\r\nnext\n" * 250 + "end;"
 
 
-def input_checks(name, rdir, hwnd, report):
+def input_checks(name, rdir, hwnd, app_dump, report):
     """Read what each raw PTY received, including escapes invisible in a screenshot."""
     t = f"tmux -L {name}"
     failed = 0
@@ -602,6 +602,60 @@ def input_checks(name, rdir, hwnd, report):
     time.sleep(2)
     text("online")
     check("reconnect drops stale input", right=b"online")
+
+    # SGR mouse reporting with button motion, as used by editors. Read
+    # the pane-relative bytes, including a drag across the split.
+    for pid in (0, 1):
+        remote(f"{t} respawn-pane -k -t %{pid} 'stty raw -echo; printf \"\\033[?1002h\\033[?1006h\"; exec cat >> {rdir}/keys{pid}'")
+    time.sleep(0.5)
+    panes = app_dump()
+    rect = wintypes.RECT()
+    if not user32.GetClientRect(hwnd, ctypes.byref(rect)):
+        raise ctypes.WinError()
+    left = 1 | (1 << 16)
+    right = (rect.right - 1) | (1 << 16)
+    last = panes["0"]["w"]
+    send(hwnd, 0x201, 1, left)
+    send(hwnd, 0x200, 1, right)
+    send(hwnd, 0x200, 1, right)
+    send(hwnd, 0x202, 0, right)
+    check("drag stays in original pane, once per cell", f"\x1b[<0;1;1M\x1b[<32;{last};1M\x1b[<0;{last};1m".encode())
+    send(hwnd, 0x204, 2, right)
+    send(hwnd, 0x205, 0, right)
+    last = panes["1"]["w"]
+    check("right button in second pane", right=f"\x1b[<2;{last};1M\x1b[<2;{last};1m".encode())
+
+    pt = wintypes.POINT(1, 1)
+    if not user32.ClientToScreen(hwnd, ctypes.byref(pt)):
+        raise ctypes.WinError()
+    for delta in [30, 30, 30, 30, -240, 60, -60]:
+        send(hwnd, 0x20A, (delta & 0xffff) << 16, (pt.y & 0xffff) << 16 | (pt.x & 0xffff))
+    check("fractional and multi-notch wheel", b"\x1b[<64;1;1M" + b"\x1b[<65;1;1M" * 2)
+
+    send(hwnd, 0x201, 1, left)
+    send(hwnd, 0x001f, 0, 0)  # WM_CANCELMODE
+    send(hwnd, 0x200, 0, right)
+    send(hwnd, 0x202, 0, right)
+    check("cancel releases the original button exactly once", b"\x1b[<0;1;1M\x1b[<0;1;1m")
+
+    # No mouse tracking. Release beyond the last move, as happens when
+    # Windows coalesces motion. Check the tmux buffer, leaving Windows alone.
+    sample = "abc漢字e\u0301xyz"
+    remote(f"{t} respawn-pane -k -t %0 'stty raw -echo; printf \"\\033[?1002l\\033[?1006l\\033[H{sample}\"; exec cat' && {t} set-buffer untouched")
+    time.sleep(0.5)
+    for cancel in (True, False):
+        send(hwnd, 0x201, 1, left)
+        send(hwnd, 0x200, 1, left + 24)
+        if cancel:
+            send(hwnd, 0x001f, 0, 0)
+        send(hwnd, 0x202, 0, left + 220)
+        got = remote(f"sleep 0.3; {t} show-buffer").rstrip()
+        want = "untouched" if cancel else sample
+        ok = got == want and not app_dump()["0"]["copy"]
+        failed += not ok
+        label = "cancel selection" if cancel else "wide selection through button release"
+        report.append(("same " if ok else f"DIFF expected {want!r}, got {got!r} ") + label)
+        print(report[-1], flush=True)
     return failed
 
 
@@ -612,7 +666,7 @@ def main():
     ap.add_argument("--seeds", type=int, default=1, help="runs of each scenario, each with new random output")
     ap.add_argument("--keep", action="store_true", help="leave the window and server when done")
     ap.add_argument("--lifecycle", action="store_true", help="change panes and windows, reconnect, then continue output")
-    ap.add_argument("--input", action="store_true", help="check the bytes received by raw panes after typing and pasting")
+    ap.add_argument("--input", action="store_true", help="check keys, pastes, mouse reports and selection in tmux panes")
     ap.add_argument("--recheck", action="store_true", help="compare the saved differences in out/ again (after changing this script)")
     ap.add_argument("--replay", action="store_true", help="the scenarios straight into tmux and libghostty-vt, no window: do they mean the same?")
     ap.add_argument("--probe", metavar="BYTES", help="what tmux and the app each make of these bytes (escapes as in Python: \x1b[3g)")
@@ -721,7 +775,7 @@ def main():
             raise RuntimeError("no dump from the app")
 
         if args.input:
-            failed = input_checks(name, rdir, hwnd, report)
+            failed = input_checks(name, rdir, hwnd, app_dump, report)
         elif args.lifecycle:
             failed = lifecycle(name, rdir, hwnd, app_dump, report)
         for scen in [] if args.lifecycle or args.input else args.scenarios.split(","):
