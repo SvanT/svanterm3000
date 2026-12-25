@@ -147,6 +147,7 @@ anything else, neither counted); otherwise it's a DIFF, a real fault.
 python -I tools\ctlcheck\check.py                      # every scenario, ~5 min
 python -I tools\ctlcheck\check.py --lifecycle          # layouts, sessions and reattaching
 python -I tools\ctlcheck\check.py --resize             # resize a hidden window with three live panes
+python -I tools\ctlcheck\check.py --multi              # two client sizes on one tmux session
 python -I tools\ctlcheck\check.py --input              # keys, pastes, mouse reports and selection
 python -I tools\ctlcheck\check.py --scenarios fuzz --seeds 3
 python -I tools\ctlcheck\check.py --replay             # no window: tmux and libghostty-vt only
@@ -177,6 +178,13 @@ editor pane. See `tools/ctlcheck/out/resize/report.txt` and `present.log`
 in the same directory. Count `tmux-size`, `tmux-seed` and `pane-ready`
 to compare requested layouts, requested snapshots and applied snapshots.
 `gpu-buffer` and `gpu-cells` mark presentation and cell buffer allocations.
+
+`--multi` opens two cloaked windows in one process on the same session.
+It checks the sizes reported by tmux, the visible part of each split,
+cursor tracking at odd and even widths, zoom, window switches and mouse
+reports from a clipped pane. The report and frame log are in
+`tools/ctlcheck/out/multi/`. The `app-draw`, `gpu-ready` and `gpu-lost`
+markers include the window handle so the two clients can be distinguished.
 
 `--input` sends character messages and virtual keys with explicit modifiers
 to a hidden bench window using a fake clipboard. It checks the bytes received

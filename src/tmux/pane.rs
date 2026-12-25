@@ -9,6 +9,13 @@ use std::rc::Rc;
 use std::time::Instant;
 use super::{Client, Pane, Req, Seed, SeedPart, clipboard_set, reply_lines};
 
+impl Pane {
+    pub(super) fn copy_cursor(&self) -> Option<(u16, u16)> {
+        let m = &self.copy.as_ref()?.mode;
+        Some((m.cx.min(self.size.0.saturating_sub(1) as u32) as u16, m.cy as u16))
+    }
+}
+
 impl Client {
     // Make, resize or drop pane terminals to match the windows' layouts.
     pub(super) fn sync_panes(&mut self) {
@@ -578,6 +585,45 @@ mod tests {
             c.feed(b"%output %1 \\033[H\n");
             assert_eq!(c.panes[&1].term.cursor(), (0, u16::from(origin)));
         }
+    }
+
+    #[test]
+    fn smaller_client_pans_to_cursor_without_exposing_blank_edges() {
+        let mut c = client();
+        c.resize(5, 4, (8, 16)); // 5x3 cells plus the status line
+        c.reply(Req::Windows, false, b"@0 1 %1 abcd,10x6,0,0,1\n".to_vec());
+        c.panes.get_mut(&1).unwrap().term.write(b"\x1b[6;1H12345678");
+        drop(c.scene());
+        let r = c.pane_rect(1).unwrap();
+        assert_eq!(r.first(), (5, 3));
+        assert_eq!(r.cell(4, 2), (9, 5));
+        assert!(c.pane_at(4, 2).is_some());
+
+        c.panes.get_mut(&1).unwrap().history = true;
+        c.enter_copy(1, "");
+        c.copy_command(1, "cursor-left", &[], false, Some(2));
+        assert_eq!(c.scene().cursor, Some((1, 2))); // stay put while in view
+        c.copy_command(1, "start-of-line", &[], false, None);
+        assert_eq!(c.scene().cursor, Some((0, 2)));
+        c.exit_copy(1);
+        drop(c.scene());
+        assert_eq!(c.pane_rect(1).unwrap().first(), (5, 3));
+    }
+
+    #[test]
+    fn clipped_split_tracks_output_without_redrawing_until_selected() {
+        let mut c = client();
+        c.panes.insert(2, c.new_pane((10, 6)));
+        c.reply(Req::Windows, false, b"@0 1 %1 abcd,21x6,0,0{10x6,0,0,1,10x6,11,0,2}\n".to_vec());
+        drop(c.scene());
+        assert!(c.pane_rect(2).is_none());
+        c.feed(b"%output %2 hello\n");
+        assert!(!c.changed());
+        c.feed(b"%window-pane-changed @0 %2\n");
+        assert!(c.changed());
+        drop(c.scene());
+        assert_eq!(c.pane_at(0, 0).unwrap().0, 2);
+        assert_eq!(c.cursor(), (5, 0));
     }
 
     #[test]

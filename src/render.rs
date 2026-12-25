@@ -295,7 +295,7 @@ impl Renderer {
                 self.swapped = true;
                 self.gpu_since = Some(std::time::Instant::now());
                 self.on_screen.clear();
-                crate::presentlog::mark("gpu-ready");
+                crate::presentlog::mark_n("gpu-ready", self.hwnd as u64);
                 #[cfg(feature = "bench")]
                 {
                     let hwnd = HWND(self.hwnd as *mut _);
@@ -347,7 +347,7 @@ impl Renderer {
             self.losses = 0;
         }
         self.losses += 1;
-        crate::presentlog::mark("gpu-lost");
+        crate::presentlog::mark_n("gpu-lost", self.hwnd as u64);
         // Lost again and again: GDI.
         if self.losses >= 3 {
             self.swapped = false;

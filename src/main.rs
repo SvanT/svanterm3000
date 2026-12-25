@@ -383,7 +383,7 @@ impl App {
             return;
         }
         #[cfg(feature = "bench")]
-        crate::presentlog::mark("app-draw");
+        crate::presentlog::mark_n("app-draw", self.hwnd.0 as u64);
         self.last_draw = Instant::now();
         self.draw_due = false;
         self.last_hover_cell = None;
@@ -1378,7 +1378,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             #[cfg(feature = "bench")]
             WM_APP_DUMP_PANES => {
                 if let Ok(path) = std::env::var("SVPANEDUMP") {
-                    with_app(&mut |app| panedump::write(app.panes.as_ref(), &path));
+                    with_app(&mut |app| panedump::write(app.panes.as_ref(), &path, (app.cols, app.rows), (app.fonts.cell_w, app.fonts.cell_h)));
                 }
                 LRESULT(0)
             }
@@ -1511,6 +1511,8 @@ pub unsafe fn create_window(class: PCWSTR, title: PCWSTR, hinst: HINSTANCE) -> R
     // (measured with gpuprobe lat ...-redir), and GDI can draw a window until
     // its swap chain takes over (gpuprobe handoff).
     let ex = WINDOW_EX_STYLE(0);
+    #[cfg(feature = "bench")]
+    let ex = if std::env::var_os("SVHIDDEN").is_some() { WS_EX_TOOLWINDOW } else { ex };
     unsafe {
         // SVWHOLE=1: a borderless window over the whole monitor, taskbar
         // included; SVWHOLE=mark: also marked not fullscreen (the taskbar
@@ -1578,6 +1580,12 @@ unsafe fn before_showing(hwnd: HWND) {
 /// Show a window made cloaked (see before_showing).
 fn uncloak(hwnd: HWND) {
     use windows::Win32::Graphics::Dwm::{DWMWA_CLOAK, DwmSetWindowAttribute};
+    // Keep secondary test windows hidden too. STARTUPINFO only affects the first.
+    #[cfg(feature = "bench")]
+    if std::env::var_os("SVHIDDEN").is_some() {
+        unsafe { let _ = KillTimer(Some(hwnd), UNCLOAK_TIMER); }
+        return;
+    }
     let off = BOOL(0);
     unsafe {
         let _ = DwmSetWindowAttribute(hwnd, DWMWA_CLOAK, &off as *const BOOL as *const _, std::mem::size_of::<BOOL>() as u32);

@@ -8,6 +8,7 @@ screen.
     python tools/ctlcheck/check.py [--exe PATH] [--scenarios a,b] [--seeds N]
     python tools/ctlcheck/check.py --lifecycle
     python tools/ctlcheck/check.py --resize
+    python tools/ctlcheck/check.py --multi
     python tools/ctlcheck/check.py --input
 
 Writes a report and each difference's details to tools/ctlcheck/out/ (not
@@ -419,6 +420,107 @@ def probe(exe, text, size):
 # --- running it ----------------------------------------------------------
 
 
+def second_window(hwnd, title):
+    user32.FindWindowExW.argtypes = [wintypes.HWND, wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCWSTR]
+    user32.FindWindowExW.restype = wintypes.HWND
+    user32.PostMessageW(hwnd, 0x8002, 0, 0)
+    for _ in range(100):
+        other = user32.FindWindowExW(None, None, "svanterm", title)
+        if other == hwnd:
+            other = user32.FindWindowExW(None, hwnd, "svanterm", title)
+        if other:
+            return other
+        time.sleep(0.05)
+    raise RuntimeError("no second window")
+
+
+def multi(name, rdir, small, large, app_dump, report):
+    """Two clients on one session, including a view smaller than the layout."""
+    t = f"tmux -L {name}"
+    cw, ch = next(iter(app_dump(small).values()))["cell"]
+    failed = 0
+
+    def size(hwnd, cols, rows):
+        # Borderless test windows. Leave one extra row for the status line.
+        if not user32.SetWindowPos(wintypes.HWND(hwnd), None, 0, 0, cols * cw, (rows + 1) * ch, 0x16):
+            raise ctypes.WinError(ctypes.get_last_error())
+        time.sleep(0.2)
+
+    def check(label, *commands):
+        nonlocal failed
+        cmd = " && ".join(f"{t} {c}" for c in commands)
+        tm = json.loads(remote(f"{cmd} && sleep .2 && python3 {rdir}/cap.py {name} cc"))
+        active = next(p for p in tm.values() if p["active"])
+        width = max(p["left"] + p["w"] for p in tm.values())
+        height = max(p["top"] + p["h"] for p in tm.values())
+        diffs = []
+        for hwnd in (large, small):
+            panes = app_dump(hwnd)
+            if not panes:
+                diffs.append("empty view")
+                continue
+            cols, rows = next(iter(panes.values()))["grid"]
+            rows -= 1
+            cx, cy = active["cursor"]
+            dx = max(0, min(width - cols, active["left"] + cx - cols // 2))
+            dy = max(0, min(height - rows, active["top"] + cy - rows // 2))
+            for pid, p in tm.items():
+                x, y = p["left"] - dx, p["top"] - dy
+                left, top = max(x, 0), max(y, 0)
+                w, h = min(cols, x + p["w"]) - left, min(rows, y + p["h"]) - top
+                if w <= 0 or h <= 0:
+                    if pid in panes:
+                        diffs.append(f"%{pid} should be clipped out")
+                    continue
+                a = panes.get(pid)
+                if not a:
+                    diffs.append(f"%{pid} missing")
+                    continue
+                want = (x, y, [left, top, w, h], p["active"])
+                got = (a["left"], a["top"], a["view"], a["active"])
+                if got != want:
+                    diffs.append(f"%{pid} expected {want}, got {got}")
+                diffs.extend(compare(p, a)[:2])
+            if panes.keys() - tm.keys():
+                diffs.append("unexpected pane")
+        failed += bool(diffs)
+        report.append(("DIFF " if diffs else "same ") + label + "".join("\n  " + d for d in diffs))
+        print(report[-1], flush=True)
+
+    size(small, 51, 15)
+    size(large, 120, 40)
+    # tmux does not expose client_height on all control clients. Check
+    # both dimensions by asking it to fit the smallest and largest clients.
+    for flag, expected in [("-a", "51x15"), ("-A", "120x40")]:
+        actual = remote(f"{t} resize-window -t cc {flag} && {t} display -pt cc '#{{window_width}}x#{{window_height}}'").strip()
+        if actual != expected:
+            raise RuntimeError(f"expected {expected}, tmux sized window to {actual}")
+    check("two sizes", "set-window-option -t cc window-size latest", "select-pane -t %0")
+    # Pin the layout so client activity can't change the edge cases below.
+    remote(f"{t} resize-window -t cc -x 120 -y 40")
+    check("zoom", "resize-pane -Z -t %0")
+    for x, y in [(1, 1), (64, 18), (96, 34), (120, 40)]:
+        data = f"\x1b[{y};{x}H".encode().hex(" ")
+        check(f"cursor {x},{y}", f"send-keys -t %0 -H {data}")
+    check("unzoom and focus", "resize-pane -Z -t %0", "select-pane -t %2")
+    check("switch window", "new-window -n other 'exec sleep 120'")
+    size(small, 50, 16)
+    check("switch back", "select-window -t cc:0", "select-pane -t %1")
+    check("mouse target", f"""respawn-pane -k -t %1 'stty raw -echo; printf "\\033[?1000h\\033[?1006h\\033[8;40H"; exec cat > {rdir}/mouse'""")
+    pane = app_dump(small)["1"]
+    x, y = pane["view"][:2]
+    point = ((y * ch + 1) << 16) | (x * cw + 1)
+    user32.PostMessageW(small, 0x201, 1, point)
+    user32.PostMessageW(small, 0x202, 0, point)
+    got = remote(f"sleep .3; cat {rdir}/mouse")
+    pos = f"\x1b[<0;{x - pane['left'] + 1};{y - pane['top'] + 1}"
+    ok = got == pos + "M" + pos + "m"
+    failed += not ok
+    report.append("same clipped mouse" if ok else f"DIFF mouse expected {pos!r}, got {got!r}")
+    print(report[-1], flush=True)
+    return failed
+
+
 def lifecycle(name, rdir, hwnd, app_dump, report, resize=False):
     """Compare live layouts, then keep writing after a fresh attach."""
     t = f"tmux -L {name}"
@@ -698,6 +800,7 @@ def main():
     ap.add_argument("--keep", action="store_true", help="leave the window and server when done")
     ap.add_argument("--lifecycle", action="store_true", help="change panes and windows, reconnect, then continue output")
     ap.add_argument("--resize", action="store_true", help="resize the Windows client with three live panes")
+    ap.add_argument("--multi", action="store_true", help="check two differently sized clients on one session")
     ap.add_argument("--input", action="store_true", help="check keys, pastes, mouse reports and selection in tmux panes")
     ap.add_argument("--recheck", action="store_true", help="compare the saved differences in out/ again (after changing this script)")
     ap.add_argument("--replay", action="store_true", help="the scenarios straight into tmux and libghostty-vt, no window: do they mean the same?")
@@ -744,7 +847,8 @@ def main():
                 print(f"{state} {scen} {seed} {cols}x{rows}" + ("".join("\n  " + d for d in detail) if state == "DIFF" else ""), flush=True)
         return
     name = f"svbench-ctl{uuid.uuid4().hex[:12]}"
-    out = os.path.join(HERE, "out", "input" if args.input else "resize" if args.resize else "lifecycle" if args.lifecycle else "")
+    mode = next((k for k in ("multi", "input", "resize", "lifecycle") if getattr(args, k)), "")
+    out = os.path.join(HERE, "out", mode)
     os.makedirs(out, exist_ok=True)
     for f in os.listdir(out):
         if os.path.isfile(os.path.join(out, f)):
@@ -765,7 +869,7 @@ def main():
                f"{t} bind-key -n C-Enter send-keys -l CTRL")
     else:
         # Three panes: one wide on the left, two on the right.
-        program = "stty raw -echo; exec cat" if args.lifecycle or args.resize else "exec sleep 1000000"
+        program = "stty raw -echo; exec cat" if mode else "exec sleep 1000000"
         remote(f"{t} -f /dev/null new-session -d -s cc -x 200 -y 50 '{program}' && "
                f"{t} split-window -h -t cc '{program}' && {t} split-window -v -t cc '{program}'")
     title = "SVTEST-" + name.removeprefix("svbench-")
@@ -773,9 +877,11 @@ def main():
     si = subprocess.STARTUPINFO()
     if args.input:
         env["SVCLIPTEXT"] = PASTE
-    if args.lifecycle or args.input or args.resize:
+    if mode:
         env["SVSIZE"] = "960x640"
-        if args.resize:
+        if args.multi:
+            env.update(SVWHOLE="1", SVHIDDEN="1")
+        if args.resize or args.multi:
             user32.SetThreadDpiAwarenessContext(ctypes.c_void_p(-4))
             env["SVPRESENTLOG"] = os.path.join(out, "present.log")
         else:
@@ -800,10 +906,10 @@ def main():
             raise RuntimeError("no window")
         time.sleep(3)  # attach, resize, seed
 
-        def app_dump():
+        def app_dump(window=hwnd):
             if os.path.exists(dump):
                 os.remove(dump)
-            user32.PostMessageW(hwnd, WM_APP_DUMP_PANES, 0, 0)
+            user32.PostMessageW(window, WM_APP_DUMP_PANES, 0, 0)
             for _ in range(100):
                 if os.path.exists(dump):
                     with open(dump, encoding="utf-8") as f:
@@ -811,11 +917,17 @@ def main():
                 time.sleep(0.05)
             raise RuntimeError("no dump from the app")
 
-        if args.input:
+        if args.multi:
+            other = second_window(hwnd, title)
+            try:
+                failed = multi(name, rdir, hwnd, other, app_dump, report)
+            finally:
+                user32.PostMessageW(other, WM_CLOSE, 0, 0)
+        elif args.input:
             failed = input_checks(name, rdir, hwnd, app_dump, report)
         elif args.lifecycle or args.resize:
             failed = lifecycle(name, rdir, hwnd, app_dump, report, args.resize)
-        for scen in [] if args.lifecycle or args.input or args.resize else args.scenarios.split(","):
+        for scen in [] if mode else args.scenarios.split(","):
             for seed in range(args.seeds):
                 panes = [l.split() for l in remote(f"tmux -L {name} list-panes -t cc -F '#{{pane_id}} #{{pane_width}} #{{pane_height}}'").split("\n") if l]
                 remote(f"rm -f {rdir}/done-*")

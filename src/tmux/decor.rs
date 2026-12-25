@@ -38,23 +38,16 @@ impl Client {
     /// another, smaller app window on the session shows part of it.
     pub(super) fn view_offset(&self) -> (u16, u16) {
         let Some((l, active)) = self.current_layout() else { return (0, 0) };
-        let (cx, cy) = active
-            .and_then(|a| {
-                let r = l.panes.iter().find(|(id, _)| *id == a)?.1;
-                let (x, y) = self.panes.get(&a).map_or((0, 0), |p| p.term.cursor());
-                Some((r.x + x, r.y + y))
-            })
-            .unwrap_or((0, 0));
-        let off = |c: u16, size: u16, view: u16| {
-            if size <= view || c < view / 2 {
-                0
-            } else if c > size - view / 2 {
-                size - view
-            } else {
-                c - view / 2
-            }
+        let Some((id, r)) = l.panes.iter().find(|(id, _)| Some(*id) == active) else { return (0, 0) };
+        let Some(p) = self.panes.get(id) else { return (0, 0) };
+        let (x, y) = p.copy_cursor().unwrap_or_else(|| p.term.cursor());
+        let off = |c: u16, size: u16, view: u16, old: u16| {
+            // Keep a mouse selection steady. In copy mode only pan when
+            // the cursor would leave the view.
+            let start = if p.copy.is_some() && c >= old && c - old < view { old } else { c.saturating_sub(view / 2) };
+            start.min(size.saturating_sub(view))
         };
-        (off(cx, l.w, self.cols), off(cy, l.h, self.pane_rows()))
+        (off(r.x + x, l.w, self.cols, self.offset.0), off(r.y + y, l.h, self.pane_rows(), self.offset.1))
     }
 
     /// Where a pane at `r` in the layout is in the window, if in view.

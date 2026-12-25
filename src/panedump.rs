@@ -8,7 +8,7 @@ use crate::panes::Panes;
 use serde_json::{Value, json};
 use std::ffi::c_void;
 
-pub fn write(panes: &dyn Panes, path: &str) {
+pub fn write(panes: &dyn Panes, path: &str, grid: (u16, u16), cell: (i32, i32)) {
     let out = panes.shown().into_iter().filter_map(|id| {
         let place = panes.pane_rect(id)?;
         let mut p = pane(id, panes.term(id)?);
@@ -17,6 +17,9 @@ pub fn write(panes: &dyn Panes, path: &str) {
         p["scrolled"] = json!(panes.term(id)?.scrolled().0);
         p["left"] = json!(place.x);
         p["top"] = json!(place.y);
+        p["grid"] = json!(grid);
+        p["cell"] = json!(cell);
+        p["view"] = json!([place.view.x, place.view.y, place.view.w, place.view.h]);
         Some(p)
     }).collect();
     let tmp = format!("{path}.tmp");

@@ -536,8 +536,11 @@ impl Client {
             }
             if p.seeding.is_none() {
                 p.term.write(data);
-                // Keep hidden terminals current without preparing a frame.
-                self.changed |= self.pane_shown(pane);
+                // A smaller client may see only some of the splits. The
+                // active pane's cursor can pan the view, even from outside.
+                if !self.changed {
+                    self.changed = self.active_pane() == Some(pane) || self.pane_rect(pane).is_some();
+                }
             }
         }
         // tmux has taken the title in by now (it parses output before
@@ -1070,8 +1073,9 @@ impl Panes for Client {
                     }
                     marks.push(ghostty::Mark { row: s.row as u16, a: s.a as u16, b: s.b as u16, fg, bg, tint: None });
                 }
-                let (x, y) = (c.mode.cx.min(p.size.0.saturating_sub(1) as u32) as u16, c.mode.cy as u16);
-                if is_active && !prompt && x >= sx && y >= sy && x - sx < pl.view.w && y - sy < pl.view.h {
+                if is_active && !prompt && let Some((x, y)) = p.copy_cursor()
+                    && x >= sx && y >= sy && x - sx < pl.view.w && y - sy < pl.view.h
+                {
                     copy_cursor = Some((pl.view.x + x - sx, pl.view.y + y - sy));
                 }
             }
