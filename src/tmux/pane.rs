@@ -236,12 +236,22 @@ pub(super) fn apply_seed(p: &mut Pane, state: &str, cell: (u32, u32), history: b
         }
     }
     if alt {
-        replay(&mut v, &seed.alt, flags, w, None);
-        // 1049 saves this position for when the editor exits.
-        if let (Some(x), Some(y)) = (f.get(13).and_then(|s| s.parse::<u16>().ok()), f.get(14).and_then(|s| s.parse::<u16>().ok()))
-            && x < w && y < h
-        {
-            v.extend_from_slice(format!("\x1b[{};{}H", y + 1, x + 1).as_bytes());
+        // capture-pane -a keeps the shell's old height. On shrinking, tmux
+        // removes rows below its saved cursor first, then scrolls just far
+        // enough to keep that cursor on screen when the editor exits.
+        let saved_x = f.get(13).and_then(|s| s.parse::<u16>().ok());
+        let saved_y = f.get(14).and_then(|s| s.parse::<u16>().ok());
+        let mut normal = seed.alt.as_slice();
+        // Only -F preserves physical rows. Older tmux joins wrapped lines.
+        if flags && let Some(y) = saved_y {
+            let last = y.max(h.saturating_sub(1)) as usize;
+            if let Some(end) = memchr::memchr_iter(b'\n', normal).nth(last) {
+                normal = &normal[..=end];
+            }
+        }
+        replay(&mut v, normal, flags, w, None);
+        if let (Some(x), Some(y)) = (saved_x, saved_y) {
+            v.extend_from_slice(format!("\x1b[{};{}H", y.saturating_add(1).min(h), x.saturating_add(1).min(w)).as_bytes());
         }
         v.extend_from_slice(b"\x1b[?1049h\x1b[H");
     }
@@ -317,6 +327,27 @@ mod tests {
 
     fn block(c: &mut Client, body: &str) {
         c.feed(format!("%begin 1 1 1\n{body}%end 1 1 1\n").as_bytes());
+    }
+
+    #[test]
+    fn resize_sends_latest_grid_after_reply_or_reconnect() {
+        let mut c = client();
+        c.resize(20, 10, (8, 16));
+        assert!(c.take_out().starts_with(b"refresh-client -C 20x9\n"));
+        c.resize(30, 12, (8, 16));
+        c.resize(40, 14, (8, 16));
+        assert!(c.take_out().is_empty());
+        block(&mut c, "");
+        assert!(c.take_out().starts_with(b"refresh-client -C 40x13\n"));
+        block(&mut c, "status\n");
+        c.resize(50, 16, (8, 16));
+        c.resize(40, 14, (8, 16));
+        block(&mut c, "");
+        assert!(c.take_out().is_empty());
+        c.resize(60, 18, (8, 16));
+        c.resize(70, 20, (8, 16));
+        c.started();
+        assert!(c.take_out().starts_with(b"refresh-client -C 70x19\n"));
     }
 
     #[test]
@@ -477,6 +508,21 @@ mod tests {
         block(&mut c, "1 6 0 1 10 6 2000 7,25 block 0 default 0 5 5 2 8\n");
         c.feed(b"%output %1 \\033[?1049l!\n");
         assert_eq!(c.panes[&1].term.cursor(), (6, 2));
+    }
+
+    #[test]
+    fn smaller_editor_keeps_the_saved_shell_cursor_and_surrounding_rows() {
+        for (saved, top, row) in [(0, '0', 0), (3, '0', 3), (7, '4', 3), (9, '6', 3)] {
+            let mut c = client();
+            c.seed(1);
+            block(&mut c, "- 0\n- 1\n- 2\n- 3\n- 4\n- 5\n- 6\n- 7\n- 8\n- 9\n");
+            block(&mut c, "- editor\n- \n- \n- \n");
+            block(&mut c, &format!("1 6 0 1 10 4 2000 7,25 block 0 default 0 3 1 {saved} 8\n"));
+            c.feed(b"%output %1 \\033[?1049l!\n");
+            let term = &c.panes[&1].term;
+            assert_eq!(term.read_row(0, 10).text(0), crate::copymode::Text::Char(top));
+            assert_eq!(term.cursor(), (2, row));
+        }
     }
 
     #[test]

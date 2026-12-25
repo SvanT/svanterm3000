@@ -7,6 +7,7 @@ screen.
 
     python tools/ctlcheck/check.py [--exe PATH] [--scenarios a,b] [--seeds N]
     python tools/ctlcheck/check.py --lifecycle
+    python tools/ctlcheck/check.py --resize
     python tools/ctlcheck/check.py --input
 
 Writes a report and each difference's details to tools/ctlcheck/out/ (not
@@ -418,7 +419,7 @@ def probe(exe, text, size):
 # --- running it ----------------------------------------------------------
 
 
-def lifecycle(name, rdir, hwnd, app_dump, report):
+def lifecycle(name, rdir, hwnd, app_dump, report, resize=False):
     """Compare live layouts, then keep writing after a fresh attach."""
     t = f"tmux -L {name}"
     failed = 0
@@ -460,6 +461,36 @@ def lifecycle(name, rdir, hwnd, app_dump, report):
         report.append(("DIFF " if diffs else "same ") + label + "".join("\n  " + d for d in diffs))
         print(report[-1], flush=True)
         return tm
+
+    if resize:
+        # Resize the actual hidden Windows client, not just the remote panes.
+        def size(w, h):
+            if not user32.SetWindowPos(wintypes.HWND(hwnd), None, 0, 0, w, h, 0x16):  # no move, z-order or activation
+                raise ctypes.WinError(ctypes.get_last_error())
+
+        def grid(panes):
+            return (max(p["left"] + p["w"] for p in panes.values()),
+                    max(p["top"] + p["h"] for p in panes.values()))
+
+        original = grid(check("wrapped text and editor", write(0, b"\x1b[32m" + b"0123456789" * 25 + b"\x1b[m"),
+                              write(1, b"shell\x1b[?1049h\x1b[Heditor\x1b[3;6H>"), write(2, b"BOTTOM")))
+        def drag(label, sizes):
+            start = time.perf_counter()
+            for w, h in sizes:
+                size(w, h)
+            print(f"{label}: {len(sizes)} resizes in {(time.perf_counter() - start) * 1000:.1f} ms", flush=True)
+            time.sleep(0.35)
+            return grid(check(label, write(2, b".")))
+
+        large = drag("grow", [(1680, 990)])
+        small = drag("drag smaller", [(1680 - i * 10, 990 - i * 5) for i in range(1, 81)])
+        larger = drag("drag larger", [(880 + i * 10, 590 + i * 5) for i in range(1, 81)])
+        restored = drag("restore", [(960, 640)])
+        if restored != original or larger != large or not all(a < b < c for a, b, c in zip(small, original, large)):
+            raise RuntimeError(f"unexpected grid sizes {original}, {large}, {small}, {larger}, {restored}")
+        check("shrink editor pane", "resize-pane -t %1 -y 4")
+        check("continue after resizing", write(0, b"-end"), write(1, b"\x1b[?1049l!"), write(2, b"-end"))
+        return failed
 
     check("initial panes", write(0, b"LEFT"), write(1, b"TOP"), write(2, b"BOTTOM"))
     check("resize and focus", "resize-pane -t %0 -x 35", "select-pane -t %1")
@@ -666,6 +697,7 @@ def main():
     ap.add_argument("--seeds", type=int, default=1, help="runs of each scenario, each with new random output")
     ap.add_argument("--keep", action="store_true", help="leave the window and server when done")
     ap.add_argument("--lifecycle", action="store_true", help="change panes and windows, reconnect, then continue output")
+    ap.add_argument("--resize", action="store_true", help="resize the Windows client with three live panes")
     ap.add_argument("--input", action="store_true", help="check keys, pastes, mouse reports and selection in tmux panes")
     ap.add_argument("--recheck", action="store_true", help="compare the saved differences in out/ again (after changing this script)")
     ap.add_argument("--replay", action="store_true", help="the scenarios straight into tmux and libghostty-vt, no window: do they mean the same?")
@@ -712,7 +744,7 @@ def main():
                 print(f"{state} {scen} {seed} {cols}x{rows}" + ("".join("\n  " + d for d in detail) if state == "DIFF" else ""), flush=True)
         return
     name = f"svbench-ctl{uuid.uuid4().hex[:12]}"
-    out = os.path.join(HERE, "out", "input" if args.input else "lifecycle" if args.lifecycle else "")
+    out = os.path.join(HERE, "out", "input" if args.input else "resize" if args.resize else "lifecycle" if args.lifecycle else "")
     os.makedirs(out, exist_ok=True)
     for f in os.listdir(out):
         if os.path.isfile(os.path.join(out, f)):
@@ -733,7 +765,7 @@ def main():
                f"{t} bind-key -n C-Enter send-keys -l CTRL")
     else:
         # Three panes: one wide on the left, two on the right.
-        program = "stty raw -echo; exec cat" if args.lifecycle else "exec sleep 1000000"
+        program = "stty raw -echo; exec cat" if args.lifecycle or args.resize else "exec sleep 1000000"
         remote(f"{t} -f /dev/null new-session -d -s cc -x 200 -y 50 '{program}' && "
                f"{t} split-window -h -t cc '{program}' && {t} split-window -v -t cc '{program}'")
     title = "SVTEST-" + name.removeprefix("svbench-")
@@ -741,8 +773,13 @@ def main():
     si = subprocess.STARTUPINFO()
     if args.input:
         env["SVCLIPTEXT"] = PASTE
-    if args.lifecycle or args.input:
-        env.update(SVSIZE="960x640", SVRENDERER="gdi")
+    if args.lifecycle or args.input or args.resize:
+        env["SVSIZE"] = "960x640"
+        if args.resize:
+            user32.SetThreadDpiAwarenessContext(ctypes.c_void_p(-4))
+            env["SVPRESENTLOG"] = os.path.join(out, "present.log")
+        else:
+            env["SVRENDERER"] = "gdi"
         si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
         si.wShowWindow = subprocess.SW_HIDE
     with open(os.path.join(ROOT, "config.json"), encoding="utf-8") as f:
@@ -776,9 +813,9 @@ def main():
 
         if args.input:
             failed = input_checks(name, rdir, hwnd, app_dump, report)
-        elif args.lifecycle:
-            failed = lifecycle(name, rdir, hwnd, app_dump, report)
-        for scen in [] if args.lifecycle or args.input else args.scenarios.split(","):
+        elif args.lifecycle or args.resize:
+            failed = lifecycle(name, rdir, hwnd, app_dump, report, args.resize)
+        for scen in [] if args.lifecycle or args.input or args.resize else args.scenarios.split(","):
             for seed in range(args.seeds):
                 panes = [l.split() for l in remote(f"tmux -L {name} list-panes -t cc -F '#{{pane_id}} #{{pane_width}} #{{pane_height}}'").split("\n") if l]
                 remote(f"rm -f {rdir}/done-*")

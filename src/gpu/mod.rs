@@ -135,6 +135,7 @@ pub struct Grid {
     reach: (u32, u32),
     cols: u32,
     rows: u32,
+    cell_capacity: usize,
     // Changed rows packed in the same order as their row numbers.
     pending_cells: Vec<[u32; 4]>,
     dirty: Vec<u32>,
@@ -267,6 +268,7 @@ impl Grid {
             reach: (0, 1),
             cols: 0,
             rows: 0,
+            cell_capacity: 0,
             pending_cells: Vec::new(),
             dirty: Vec::new(),
         };
@@ -339,7 +341,11 @@ impl Grid {
             return false;
         }
         (self.cols, self.rows) = (cols, rows);
-        self.backend.cells_capacity((cols * rows).max(1) as usize);
+        let count = (cols * rows).max(1) as usize;
+        if count > self.cell_capacity {
+            self.cell_capacity = count.next_power_of_two();
+            self.backend.cells_capacity(self.cell_capacity);
+        }
         true
     }
 

@@ -319,20 +319,27 @@ impl Backend for D3d11 {
         if (w, h) == (self.w, self.h) || w == 0 || h == 0 {
             return;
         }
+        crate::presentlog::mark("gpu-resize");
         self.out.release();
         unsafe {
             self.ctx.ClearState();
             self.ctx.Flush();
         }
         if !self.out.resize(w, h) {
+            self.lost = true;
             return;
         }
         (self.w, self.h) = (w, h);
+        crate::presentlog::mark("gpu-resized");
         self.history.clear(); // new buffers: drawn whole
     }
 
     fn cells_capacity(&mut self, count: usize) {
+        crate::presentlog::mark("gpu-cells");
         self.cells = structured(&self.dev, count, 16).ok();
+        if self.cells.is_none() {
+            self.lost = true;
+        }
     }
 
     fn write_cells(&mut self, first: usize, cells: &[[u32; 4]]) {

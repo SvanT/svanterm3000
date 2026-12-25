@@ -1189,6 +1189,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 LRESULT(0)
             }
             WM_PAINT => {
+                crate::presentlog::mark("paint");
                 let mut ps = PAINTSTRUCT::default();
                 BeginPaint(hwnd, &mut ps);
                 let _ = EndPaint(hwnd, &ps);
@@ -1971,8 +1972,18 @@ fn resize_after_undocking() {
         let ssh::Command::Open { events, .. } = commands.try_recv().unwrap() else { panic!("missing open") };
         events.try_send(ssh::Event::Started(1)).unwrap();
         wndproc(hwnd, WM_APP_OUTPUT, WPARAM(0), LPARAM(0));
-        assert!(matches!(commands.try_recv(), Ok(ssh::Command::Data(1, 1, _))));
+        // Acknowledge the initial commands and each resize before the next
+        // display transition, as the live control client would.
+        let ssh::Command::Data(1, 1, initial) = commands.try_recv().unwrap() else { panic!("missing tmux startup") };
         let key = hwnd.0 as isize;
+        let acknowledge = |data: &[u8]| APPS.with(|apps| {
+            let mut apps = apps.borrow_mut();
+            let app = apps.get_mut(&key).unwrap();
+            for _ in data.iter().filter(|&&b| b == b'\n') {
+                app.panes.feed(b"%begin 1 1 1\n%end 1 1 1\n");
+            }
+        });
+        acknowledge(&initial);
         let (cw, ch) = APPS.with(|apps| {
             let apps = apps.borrow();
             let fonts = &apps[&key].fonts;
@@ -1981,19 +1992,35 @@ fn resize_after_undocking() {
         let mut check = |cols: u16, rows: u16, event: u32, wp: usize| {
             let (w, h) = (i32::from(cols) * cw + 1, i32::from(rows) * ch + 1);
             SetWindowPos(hwnd, None, 0, 0, w, h, SWP_NOZORDER | SWP_NOACTIVATE).unwrap();
-            wndproc(hwnd, event, WPARAM(wp), LPARAM(0));
+            let rect = RECT { left: 0, top: 0, right: w, bottom: h };
+            let lp = if event == WM_DPICHANGED { &rect as *const RECT as isize } else { 0 };
+            wndproc(hwnd, event, WPARAM(wp), LPARAM(lp));
             APPS.with(|apps| {
                 let apps = apps.borrow();
                 let app = &apps[&key];
                 assert_eq!((app.renderer.w, app.renderer.h), (w, h));
                 assert_eq!((app.cols, app.rows), (cols, rows));
+                assert_eq!(app.fonts.dpi, GetDpiForWindow(hwnd));
             });
             assert!(matches!(commands.try_recv(), Ok(ssh::Command::Resize(1, c, r)) if (c, r) == (cols, rows)));
             let ssh::Command::Data(1, 1, data) = commands.try_recv().unwrap() else { panic!("missing tmux resize") };
             assert!(data.starts_with(format!("refresh-client -C {cols}x{}\n", rows - 1).as_bytes()));
+            acknowledge(&data);
         };
         check(196, 55, WM_DISPLAYCHANGE, 0);
         KillTimer(Some(hwnd), DISPLAY_TIMER).unwrap();
+
+        // Simulate arriving from a monitor with a different scale. The
+        // suggested rectangle is already in place, so there's no WM_SIZE.
+        let dpi = GetDpiForWindow(hwnd);
+        APPS.with(|apps| {
+            let mut apps = apps.borrow_mut();
+            let app = apps.get_mut(&key).unwrap();
+            assert!(app.refresh_fonts(if dpi == 192 { 96 } else { 192 }, MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)));
+        });
+        check(140, 42, WM_DPICHANGED, (dpi | (dpi << 16)) as usize);
+        check(190, 53, WM_SIZE, SIZE_MAXIMIZED as usize);
+        check(135, 38, WM_SIZE, SIZE_RESTORED as usize);
 
         // Resume before the desktop settles. The delayed check must pick
         // up the later size, and a stale WM_SIZE must not undo the repair.

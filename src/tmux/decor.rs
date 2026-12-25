@@ -10,8 +10,15 @@ use super::{Client, Req, drag};
 impl Client {
     // The size tmux lays the window out in: the window less the status line
     // (a control client has none of its own).
-    pub(super) fn send_size(&mut self) {
-        self.send(&format!("refresh-client -C {}x{}", self.cols, self.pane_rows()), Req::Ignore);
+    pub(super) fn send_size(&mut self) -> bool {
+        // A drag can change the grid many times per round trip. The reply
+        // checks the latest dimensions, so skip intermediate layouts.
+        if self.reqs.iter().any(|r| matches!(r, Req::Size(..))) {
+            return false;
+        }
+        let (cols, rows) = (self.cols, self.pane_rows());
+        self.send(&format!("refresh-client -C {cols}x{rows}"), Req::Size(cols, rows));
+        true
     }
 
     /// Rows for panes.

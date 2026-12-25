@@ -154,6 +154,7 @@ enum Req {
     Styles,
     Keys,
     Windows,
+    Size(u16, u16),
     Status,
     Titles,
     CaptureOptions,
@@ -372,6 +373,14 @@ impl Client {
     }
 
     fn send(&mut self, line: &str, req: Req) {
+        #[cfg(feature = "bench")]
+        match req {
+            Req::Status => crate::presentlog::mark("tmux-status"),
+            Req::Titles => crate::presentlog::mark("tmux-titles"),
+            Req::Seed { id, .. } => crate::presentlog::mark_n("tmux-seed", id.into()),
+            Req::Size(..) => crate::presentlog::mark("tmux-size"),
+            _ => {}
+        }
         self.out.extend_from_slice(line.as_bytes());
         self.out.push(b'\n');
         self.reqs.push_back(req);
@@ -740,6 +749,11 @@ impl Client {
                 self.moved = true;
                 self.rebuild_decor();
             }
+            Req::Size(cols, rows) => {
+                if (cols, rows) != (self.cols, self.pane_rows()) && self.send_size() {
+                    self.refresh_status();
+                }
+            }
             Req::Status => {
                 self.status = text();
                 self.rebuild_decor();
@@ -986,8 +1000,9 @@ impl Panes for Client {
         }
         self.cols = cols;
         self.rows = rows;
-        self.send_size();
-        self.refresh_status();
+        if self.send_size() {
+            self.refresh_status();
+        }
         self.moved = true;
         self.rebuild_decor();
     }

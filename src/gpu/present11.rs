@@ -55,6 +55,7 @@ pub(super) struct Comp {
     // The composition surface's handle (closed when dropped).
     handle: HANDLE,
     bufs: Vec<CompBuf>,
+    size: (u32, u32),
     // The buffer target() handed out, to present next.
     current: Option<usize>,
     // Frames presented (the next frame is frames + 1).
@@ -129,11 +130,12 @@ impl Comp {
             }
             let lost_event = mgr.GetLostEvent().ok()?;
             let ctx = dev.GetImmediateContext().ok()?;
-            Some(Comp { dev: dev.clone(), ctx, mgr, surf, dcomp: Some(dcomp), handle, bufs: Vec::new(), current: None, frames: 0, lost_event })
+            Some(Comp { dev: dev.clone(), ctx, mgr, surf, dcomp: Some(dcomp), handle, bufs: Vec::new(), size: (0, 0), current: None, frames: 0, lost_event })
         }
     }
 
     fn make_buffer(&self, w: u32, h: u32) -> Result<CompBuf> {
+        crate::presentlog::mark("gpu-buffer");
         unsafe {
             let desc = D3D11_TEXTURE2D_DESC {
                 Width: w,
@@ -165,8 +167,22 @@ impl Comp {
 
     // The free buffer to draw next: the one drawn most recently (fewest
     // rows to bring up to date).
-    fn free(&self) -> Option<usize> {
-        (0..self.bufs.len()).filter(|&i| self.available(i)).max_by_key(|&i| self.bufs[i].frame.map_or(0, |f| f + 1))
+    fn free(&mut self) -> Option<usize> {
+        let n = self.bufs.len();
+        let free = (0..n).filter(|&i| self.available(i)).max_by_key(|&i| self.bufs[i].frame);
+        // Most intermediate sizes during a drag are presented only once.
+        // Add another buffer only when Windows still holds all of ours.
+        if free.is_none() && n > 0 && n < comp_buffers() {
+            let Ok(buf) = self.make_buffer(self.size.0, self.size.1) else {
+                // Windows may keep the only buffer on screen indefinitely.
+                // Let the renderer recover instead of polling a busy buffer.
+                self.bufs.clear();
+                return None;
+            };
+            self.bufs.push(buf);
+            return Some(n);
+        }
+        free
     }
 
     // What Windows reported about the presents so far: S lines and marks
@@ -200,26 +216,17 @@ impl Presenter for Comp {
     fn resize(&mut self, w: u32, h: u32) -> bool {
         self.bufs.clear();
         self.current = None;
-        for _ in 0..comp_buffers() {
-            match self.make_buffer(w, h) {
-                Ok(b) => self.bufs.push(b),
-                Err(_) => {
-                    self.bufs.clear();
-                    return false;
-                }
-            }
-        }
+        self.size = (w, h);
+        let Ok(first) = self.make_buffer(w, h) else { return false };
+        self.bufs.push(first);
         unsafe { self.surf.SetSourceRect(&RECT { left: 0, top: 0, right: w as i32, bottom: h as i32 }) }.is_ok()
     }
 
     fn target(&mut self) -> Option<(ID3D11RenderTargetView, Option<u32>)> {
-        if self.bufs.is_empty() {
-            return None;
-        }
         // Callers that didn't ask ready() (the bench, a full redraw) wait
         // here for a buffer.
         let mut i = self.free();
-        if i.is_none() {
+        if i.is_none() && !self.bufs.is_empty() {
             let events: Vec<HANDLE> = std::iter::once(self.lost_event).chain(self.bufs.iter().map(|b| b.available)).collect();
             unsafe { WaitForMultipleObjects(&events, false, 1000) };
             if self.lost() {
@@ -273,7 +280,7 @@ impl Presenter for Comp {
     }
 
     fn lost(&mut self) -> bool {
-        unsafe { WaitForSingleObject(self.lost_event, 0) == WAIT_OBJECT_0 }
+        self.bufs.is_empty() || unsafe { WaitForSingleObject(self.lost_event, 0) == WAIT_OBJECT_0 }
     }
 
     fn release(&mut self) {

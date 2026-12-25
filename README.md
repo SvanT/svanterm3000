@@ -146,6 +146,7 @@ anything else, neither counted); otherwise it's a DIFF, a real fault.
 ```
 python -I tools\ctlcheck\check.py                      # every scenario, ~5 min
 python -I tools\ctlcheck\check.py --lifecycle          # layouts, sessions and reattaching
+python -I tools\ctlcheck\check.py --resize             # resize a hidden window with three live panes
 python -I tools\ctlcheck\check.py --input              # keys, pastes, mouse reports and selection
 python -I tools\ctlcheck\check.py --scenarios fuzz --seeds 3
 python -I tools\ctlcheck\check.py --replay             # no window: tmux and libghostty-vt only
@@ -167,6 +168,15 @@ after reattachment to check saved cursors, tab stops, pending wraps and
 scroll regions. It also resizes a busy pane, cycles zoom, then uses the
 mouse wheel to check that copy mode freezes output and catches up on exit.
 See `tools/ctlcheck/out/lifecycle/report.txt`.
+
+`--resize` grows the Windows client, shrinks and enlarges it in 80 steps
+each way, then restores its original size. It compares all three panes
+with tmux after each drag, including wrapped output and an alternate
+screen. It also checks the shell and cursor after leaving the smaller
+editor pane. See `tools/ctlcheck/out/resize/report.txt` and `present.log`
+in the same directory. Count `tmux-size`, `tmux-seed` and `pane-ready`
+to compare requested layouts, requested snapshots and applied snapshots.
+`gpu-buffer` and `gpu-cells` mark presentation and cell buffer allocations.
 
 `--input` sends character messages and virtual keys with explicit modifiers
 to a hidden bench window using a fake clipboard. It checks the bytes received
@@ -381,7 +391,7 @@ to include the one-second retry delay.
 straight to the screen waits for the vblank otherwise), and
 `SVLOSE=<ms>` loses the GPU device that long after each start,
 `SVSHAREDEVICE=0` gives each window its own Direct3D 11 device,
-`SVCOMPBUFS=<n>` sets the composition swapchain's buffers per window and
+`SVCOMPBUFS=<n>` caps the composition swapchain's buffers per window and
 `SVATLASROWS=<rows>` the glyph atlas's first height.
 `SVCONNECT=<addr:port>` connects through a test relay instead of the
 server (the server's host key is still checked; see
