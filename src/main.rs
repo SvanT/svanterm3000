@@ -225,6 +225,7 @@ struct App {
     // Frame pacing: see request_draw.
     last_draw: Instant,
     draw_due: bool,
+    minimized: bool,
     frame: std::time::Duration,
     monitor: isize,
     last_input: Instant,
@@ -370,6 +371,9 @@ impl App {
     }
 
     fn draw(&mut self, full: bool) {
+        if self.minimized {
+            return;
+        }
         // GPU renderer: no buffer free yet (the last frame waits for its
         // vblank): try again shortly rather than block in Present, so input
         // and output keep being handled. Shown at the same vblank either way.
@@ -444,6 +448,9 @@ impl App {
     // flood, for the same latency (measured on a 60 Hz monitor, where
     // waiting for the next frame would add up to 16.7 ms).
     fn request_draw(&mut self) {
+        if self.minimized {
+            return;
+        }
         let now = Instant::now();
         let next = self.last_draw + self.frame;
         let echo = match self.echo_from {
@@ -473,11 +480,23 @@ impl App {
     fn sync_window(&mut self, settings_changed: bool) -> bool {
         let mut rc = RECT::default();
         let (monitor, dpi) = unsafe {
-            if IsIconic(self.hwnd).as_bool() || GetClientRect(self.hwnd, &mut rc).is_err() || rc.right <= 0 || rc.bottom <= 0 {
+            // Only suspend this window's drawing. Keep consuming output,
+            // and leave the process-wide video decoder running on battery.
+            if IsIconic(self.hwnd).as_bool() {
+                self.minimized = true;
+                self.draw_due = false;
+                if self.renderer.blinking() {
+                    let _ = KillTimer(Some(self.hwnd), CURSOR_TIMER);
+                    self.renderer.stop_blinking();
+                }
+                return false;
+            }
+            if GetClientRect(self.hwnd, &mut rc).is_err() || rc.right <= 0 || rc.bottom <= 0 {
                 return false;
             }
             (MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST), GetDpiForWindow(self.hwnd))
         };
+        let restored = std::mem::take(&mut self.minimized);
         let moved = monitor.0 as isize != self.monitor;
         if moved {
             self.monitor = monitor.0 as isize;
@@ -488,7 +507,7 @@ impl App {
         let (w, h) = (rc.right, rc.bottom);
         let (cols, rows) = self.fonts.grid_size(w, h);
         if !fonts_changed && (w, h) == (self.renderer.w, self.renderer.h) && (cols, rows) == (self.cols, self.rows) {
-            return false;
+            return restored; // output may have changed without a resize
         }
         self.renderer.resize(w, h);
         if (cols, rows) != (self.cols, self.rows) {
@@ -1724,6 +1743,7 @@ unsafe fn init_window(hwnd: HWND, ssh: ssh::Ssh, id: ssh::WindowId, control: boo
                     search_posted: false,
                     last_draw: Instant::now(),
                     draw_due: false,
+                    minimized: IsIconic(hwnd).as_bool(),
                     frame: refresh_interval(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)),
                     monitor: MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST).0 as isize,
                     last_input: Instant::now(),
@@ -1881,6 +1901,56 @@ fn output_yields_and_resumes_in_order() {
         assert!(!PeekMessageW(&mut msg, Some(hwnd), WM_APP_OUTPUT, WM_APP_OUTPUT, PM_REMOVE).as_bool());
         APPS.with(|apps| apps.borrow_mut().remove(&key));
         assert!(events.is_closed());
+        DestroyWindow(hwnd).unwrap();
+    }
+}
+
+#[test]
+fn minimized_output_waits_for_restore_to_draw() {
+    unsafe {
+        let hwnd = CreateWindowExW(WS_EX_TOOLWINDOW, w!("STATIC"), w!("SVTEST-minimize"), WS_POPUP, -32000, -32000, 800, 600, None, None, None, None).unwrap();
+        let (ssh, mut commands) = ssh::Ssh::test_channel();
+        assert!(init_window(hwnd, ssh, 1, false, None));
+        let ssh::Command::Open { events, .. } = commands.try_recv().unwrap() else { panic!("missing open") };
+        let key = hwnd.0 as isize;
+        let before = APPS.with(|apps| {
+            let mut apps = apps.borrow_mut();
+            let app = apps.get_mut(&key).unwrap();
+            app.cloaked = false;
+            app.renderer = render::Renderer::in_memory();
+            app.renderer.resize(800, 600);
+            app.panes.feed(b"\x1b[5 q");
+            app.draw(true);
+            assert!(app.renderer.blinking());
+            app.draw_due = true;
+            app.last_draw
+        });
+        let _ = ShowWindow(hwnd, SW_SHOWMINNOACTIVE);
+        assert!(IsIconic(hwnd).as_bool());
+        wndproc(hwnd, WM_SIZE, WPARAM(SIZE_MINIMIZED as usize), LPARAM(0));
+        events.try_send(ssh::Event::Output(b"live".to_vec())).unwrap();
+        wndproc(hwnd, WM_APP_OUTPUT, WPARAM(0), LPARAM(0));
+        APPS.with(|apps| {
+            let mut apps = apps.borrow_mut();
+            let app = apps.get_mut(&key).unwrap();
+            assert_eq!(app.panes.cursor(), (4, 0));
+            assert!(!app.draw_due);
+            app.draw(true);
+            assert_eq!(app.last_draw, before);
+            assert!(!app.renderer.blinking());
+        });
+        // Restoring at the original size must redraw even without WM_PAINT.
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        assert!(!IsIconic(hwnd).as_bool());
+        let mut rc = RECT::default();
+        GetClientRect(hwnd, &mut rc).unwrap();
+        assert_eq!((rc.right, rc.bottom), (800, 600));
+        wndproc(hwnd, WM_SIZE, WPARAM(SIZE_RESTORED as usize), LPARAM(0));
+        let app = APPS.with(|apps| apps.borrow_mut().remove(&key).unwrap());
+        assert!(app.last_draw > before);
+        assert!(!app.panes.changed());
+        assert!(app.renderer.blinking());
+        assert!(commands.try_recv().is_err());
         DestroyWindow(hwnd).unwrap();
     }
 }

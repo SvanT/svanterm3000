@@ -425,6 +425,11 @@ impl Renderer {
         self.blink_off = !self.blink_off;
     }
 
+    pub fn stop_blinking(&mut self) {
+        self.blinking = None;
+        self.blink_off = false;
+    }
+
     /// Draw what changed since the last frame and show it: the panes (one
     /// terminal covering the window, or tmux's panes) and decoration
     /// (borders, titles, the status line). `full` forces a complete redraw
