@@ -385,6 +385,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn upload_paste_keeps_original_target_and_cleans_up_on_error() {
+        let mut c = Client::new(0, 80, 24, (8, 16), std::rc::Rc::new(|_| {}));
+        c.paste_uploaded(17, "/tmp/test ");
+        let commands = String::from_utf8(c.take_out()).unwrap();
+        let name = commands.split_whitespace().nth(2).unwrap();
+        assert!(commands.ends_with(&format!("paste-buffer -p -d -b {name} -t %17\n")));
+        c.feed(b"%begin 1 1 1\n%end 1 1 1\n%begin 1 2 1\ncan't find pane: %17\n%error 1 2 1\n");
+        assert_eq!(c.take_out(), format!("delete-buffer -b {name}\n").as_bytes());
+        assert!(c.message.as_ref().unwrap().contains("%17"));
+    }
+
+    #[test]
     fn concurrent_pastes_use_separate_buffers() {
         let paste = || {
             let mut c = Client::new(0, 80, 24, (8, 16), std::rc::Rc::new(|_| {}));

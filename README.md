@@ -85,6 +85,23 @@ target\release\svanterm3000.exe --exec "sh /tmp/some-test.sh" --title SVTEST-x
 `--exec` runs that command instead of a login shell, and `--title` gives the
 window a unique title for test tools.
 
+## Pasting files and screenshots
+
+Ctrl+V uploads files copied in Explorer or a screenshot over SFTP and
+pastes the remote paths. Dropping files onto the window works too. Each
+upload gets its own directory under `/tmp`. Names are sanitized for the
+shell and duplicates get a suffix such as `-2` before the extension.
+
+In tmux control mode, the paths go to the pane that was active when the
+upload started, even if you switch panes. A reconnect cancels the paste.
+If a file fails, SvanTerm skips the entire paste, tries to remove the
+partial upload and shows the error in the title bar for six seconds.
+
+For bench builds, set `SVNOCLIPBOARD=1` and supply test inputs with
+`SVCLIPFILES` (semicolon-separated local paths), `SVCLIPDIB` (a packed
+Windows bitmap) or `SVCLIPTEXT`. This leaves the Windows clipboard alone.
+File and bitmap tests still upload to the configured SSH host.
+
 ## tmux control mode (in progress)
 
 With `"tmux": { "mode": "control", "session": "main" }` in `config.json`

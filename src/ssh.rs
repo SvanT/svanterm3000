@@ -22,14 +22,13 @@ use tokio::sync::mpsc;
 
 pub type WindowId = u64;
 
-// Each tmux client has its own reply queue. Zero is normal mode, or a
-// window that hasn't received its first control-mode Started event yet.
+// A new shell must not inherit input or uploads from the previous one.
 pub type Generation = u64;
 
 pub enum Command {
     /// A new window: open a shell for it, or run `exec` instead (a tmux
     /// client). `control`: the command is a tmux control client (no pty;
-    /// Started/Ended instead of messages in the output).
+    /// the terminal is on the server).
     Open { id: WindowId, size: (u16, u16), control: bool, exec: Option<String>, events: mpsc::Sender<Event>, wake: Box<dyn Fn() + Send + Sync> },
     /// Close the connection and make the next one for this mode (true:
     /// tmux control mode; see Flow): switching modes, after closing every
@@ -37,26 +36,36 @@ pub enum Command {
     Reconnect(bool),
     Data(WindowId, Generation, Vec<u8>),
     Resize(WindowId, u16, u16),
-    /// Upload (file name, contents) pairs to /tmp/upload-XXXXXXXX/.
-    Upload(WindowId, Vec<(String, Vec<u8>)>),
+    Upload(WindowId, UploadTarget, Upload),
     /// The window closed: end its shell.
     Close(WindowId),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UploadTarget {
+    pub generation: Generation,
+    pub pane: u32,
+}
+
+pub enum Upload {
+    Files(Vec<std::path::PathBuf>),
+    Image(crate::clipboard::Image),
 }
 
 enum ShellCommand {
     Data(Generation, Vec<u8>),
     Resize(u16, u16),
-    Upload(Vec<(String, Vec<u8>)>),
+    Upload(UploadTarget, Upload),
 }
 
 pub enum Event {
     Output(Vec<u8>),
-    /// Control mode: the command started (output from here on is new).
+    /// The shell started (output from here on is new).
     Started(Generation),
-    /// Control mode: it ended, why; it's started again 1s later.
+    /// The shell ended, why; it's started again 1s later.
     Ended(String),
     /// Remote paths of an upload, in order, or why it failed.
-    Uploaded(Result<Vec<String>, String>),
+    Uploaded(UploadTarget, Result<Vec<String>, String>),
 }
 
 #[derive(Clone)]
@@ -470,8 +479,8 @@ pub fn spawn(target: Target, forwards: Forwards, control: bool) -> Ssh {
                         Command::Resize(id, c, r) => {
                             windows.get(&id).map(|w| w.send(ShellCommand::Resize(c, r)));
                         }
-                        Command::Upload(id, files) => {
-                            windows.get(&id).map(|w| w.send(ShellCommand::Upload(files)));
+                        Command::Upload(id, target, files) => {
+                            windows.get(&id).map(|w| w.send(ShellCommand::Upload(target, files)));
                         }
                         // Dropping the sender ends the window's task.
                         Command::Close(id) => {
@@ -498,15 +507,9 @@ async fn window_task(
 ) {
     let mut generation = 0;
     loop {
-        if control {
-            generation += 1;
-        }
-        let Some(reason) = shell(&conn, exec.as_deref(), generation, &mut size, &mut rx, &events, &wake).await else { return };
-        let event = if control {
-            Event::Ended(reason)
-        } else {
-            Event::Output(format!("\r\n\x1b[33m[{reason}, reconnecting in 1s...]\x1b[0m\r\n").into_bytes())
-        };
+        generation += 1;
+        let Some(reason) = shell(&conn, exec.as_deref(), control, generation, &mut size, &mut rx, &events, &wake).await else { return };
+        let event = Event::Ended(reason);
         if events.send(event).await.is_err() {
             return;
         }
@@ -517,8 +520,8 @@ async fn window_task(
         while let Ok(cmd) = tokio::time::timeout_at(until, rx.recv()).await {
             match cmd {
                 Some(ShellCommand::Resize(c, r)) => size = (c, r),
-                Some(ShellCommand::Upload(_)) => {
-                    if events.send(Event::Uploaded(Err("not connected".into()))).await.is_err() {
+                Some(ShellCommand::Upload(target, _)) => {
+                    if events.send(Event::Uploaded(target, Err("not connected".into()))).await.is_err() {
                         return;
                     }
                     wake();
@@ -537,10 +540,11 @@ pub const EVENT_CAPACITY: usize = 16;
 
 // Commands can still be queued while connecting, or while Started waits
 // for the UI. Never send them to a client that won't expect their replies.
-async fn recv_for(rx: &mut mpsc::UnboundedReceiver<ShellCommand>, generation: Generation) -> Option<ShellCommand> {
+async fn recv_for(rx: &mut mpsc::UnboundedReceiver<ShellCommand>, generation: Generation, control: bool) -> Option<ShellCommand> {
     loop {
         match rx.recv().await {
-            Some(ShellCommand::Data(g, _)) if g != generation => continue,
+            // Direct terminal query replies and initial input use generation zero.
+            Some(ShellCommand::Data(g, _)) if g != generation && (control || g != 0) => continue,
             cmd => return cmd,
         }
     }
@@ -565,7 +569,7 @@ async fn resize_during_control_reconnect() {
     // Reply in wire order up to list-windows. Even a single extra reply
     // shifts the queue and leaves the new client without a current pane.
     let mut n = 0;
-    while let Some(ShellCommand::Data(_, data)) = recv_for(&mut rx, 2).await {
+    while let Some(ShellCommand::Data(_, data)) = recv_for(&mut rx, 2, true).await {
         let commands = String::from_utf8(data).unwrap();
         assert!(commands.starts_with("refresh-client -C 80x24\n"));
         for line in commands.lines() {
@@ -593,16 +597,17 @@ fn ready_now<F: std::future::Future>(f: F) -> Option<F::Output> {
 }
 
 // One shell. Returns why it ended, or None when the window is gone.
+#[allow(clippy::too_many_arguments)]
 async fn shell(
     conn: &Arc<Connection>,
     exec: Option<&str>,
+    control: bool,
     generation: Generation,
     size: &mut (u16, u16),
     rx: &mut mpsc::UnboundedReceiver<ShellCommand>,
     events: &mpsc::Sender<Event>,
     wake: &Arc<dyn Fn() + Send + Sync>,
 ) -> Option<String> {
-    let control = generation != 0;
     crate::presentlog::mark("connection-start");
     let handle = match conn.get().await {
         Ok(h) => h,
@@ -628,10 +633,8 @@ async fn shell(
         return Some(format!("ssh: {e}"));
     }
     crate::presentlog::mark("shell-started");
-    if control {
-        events.send(Event::Started(generation)).await.ok()?;
-        wake();
-    }
+    events.send(Event::Started(generation)).await.ok()?;
+    wake();
     let (mut rd, wr) = ch.split();
     let mut exit_code = None;
     loop {
@@ -667,7 +670,7 @@ async fn shell(
                     break;
                 }
             }
-            cmd = recv_for(rx, generation) => match cmd {
+            cmd = recv_for(rx, generation, control) => match cmd {
                 Some(ShellCommand::Data(_, d)) => {
                     crate::presentlog::mark("ssh-write");
                     if wr.data(&d[..]).await.is_err() {
@@ -681,11 +684,16 @@ async fn shell(
                         let _ = wr.window_change(c as u32, r as u32, 0, 0).await;
                     }
                 }
-                Some(ShellCommand::Upload(files)) => {
+                Some(ShellCommand::Upload(target, files)) => {
+                    if target.generation != generation {
+                        events.send(Event::Uploaded(target, Err("session changed".into()))).await.ok()?;
+                        wake();
+                        continue;
+                    }
                     let (handle, events, wake) = (handle.clone(), events.clone(), wake.clone());
                     tokio::spawn(async move {
                         let result = upload(handle, files).await;
-                        if events.send(Event::Uploaded(result)).await.is_ok() {
+                        if events.send(Event::Uploaded(target, result)).await.is_ok() {
                             wake();
                         }
                     });
@@ -728,10 +736,11 @@ fn listen_local(port: u16, conn: Arc<Connection>) {
 
 // Pasted and dropped files: SFTP on the current connection, into a fresh
 // private folder so the files keep their own names.
-async fn upload(handle: Arc<Handle>, files: Vec<(String, Vec<u8>)>) -> Result<Vec<String>, String> {
+async fn upload(handle: Arc<Handle>, upload: Upload) -> Result<Vec<String>, String> {
     use russh_sftp::client::SftpSession;
     use russh_sftp::protocol::{FileAttributes, OpenFlags};
-    use tokio::io::AsyncWriteExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use crate::clipboard::{Image, dib_to_png};
     let ch = handle.channel_open_session().await.map_err(|e| e.to_string())?;
     ch.request_subsystem(true, "sftp").await.map_err(|e| e.to_string())?;
     let sftp = SftpSession::new(ch.into_stream()).await.map_err(|e| e.to_string())?;
@@ -746,22 +755,89 @@ async fn upload(handle: Arc<Handle>, files: Vec<(String, Vec<u8>)>) -> Result<Ve
     }
     let mut private = FileAttributes::empty();
     private.permissions = Some(0o700);
-    let _ = sftp.set_metadata(&dir, private).await;
     let mut paths = Vec::new();
-    for (name, data) in files {
-        let path = format!("{dir}/{name}");
-        let mut attrs = FileAttributes::empty();
-        attrs.permissions = Some(0o600);
-        let mut f = sftp
-            .open_with_flags_and_attributes(&path, OpenFlags::CREATE | OpenFlags::WRITE | OpenFlags::EXCLUDE, attrs)
-            .await
-            .map_err(|e| e.to_string())?;
-        f.write_all(&data).await.map_err(|e| e.to_string())?;
-        f.shutdown().await.map_err(|e| e.to_string())?;
-        paths.push(path);
+    let result: Result<(), String> = async {
+        sftp.set_metadata(&dir, private).await.map_err(|e| e.to_string())?;
+        let mut create = async |name: String| {
+            let path = format!("{dir}/{name}");
+            let mut attrs = FileAttributes::empty();
+            attrs.permissions = Some(0o600);
+            let flags = OpenFlags::CREATE | OpenFlags::WRITE | OpenFlags::EXCLUDE;
+            let file = sftp.open_with_flags_and_attributes(&path, flags, attrs).await.map_err(|e| e.to_string())?;
+            paths.push(path);
+            Ok::<_, String>(file)
+        };
+        match upload {
+            Upload::Files(files) => {
+                let mut names = std::collections::HashSet::new();
+                let mut buf = vec![0; 256 * 1024];
+                for file in files {
+                    let name = upload_name(&file, &mut names)?;
+                    let mut src = tokio::fs::File::open(&file).await.map_err(|e| format!("{name}: {e}"))?;
+                    let mut dst = create(name).await?;
+                    loop {
+                        let n = src.read(&mut buf).await.map_err(|e| e.to_string())?;
+                        if n == 0 { break; }
+                        dst.write_all(&buf[..n]).await.map_err(|e| e.to_string())?;
+                    }
+                    dst.shutdown().await.map_err(|e| e.to_string())?;
+                }
+            }
+            Upload::Image(image) => {
+                let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis();
+                let png = match image {
+                    Image::Png(bytes) => bytes,
+                    Image::Dib(bytes) => tokio::task::spawn_blocking(move || dib_to_png(&bytes)).await
+                        .map_err(|e| e.to_string())?.ok_or("unsupported clipboard bitmap")?,
+                };
+                let mut dst = create(format!("pasted-{ms}-0.png")).await?;
+                dst.write_all(&png).await.map_err(|e| e.to_string())?;
+                dst.shutdown().await.map_err(|e| e.to_string())?;
+            }
+        }
+        Ok(())
+    }.await;
+    if result.is_err() {
+        // A multi-file paste is all or nothing. Only remove files we created.
+        for path in &paths {
+            let _ = sftp.remove_file(path).await;
+        }
+        let _ = sftp.remove_dir(dir).await;
     }
     let _ = sftp.close().await;
-    Ok(paths)
+    result.map(|_| paths)
+}
+
+// Keep paths shell-safe and disambiguate both identical and sanitized names.
+fn upload_name(file: &std::path::Path, used: &mut std::collections::HashSet<String>) -> Result<String, String> {
+    let base = file.file_name().ok_or("invalid file name")?.to_string_lossy();
+    let mut name: String = base.chars().map(|c| if c.is_ascii_alphanumeric() || "._-".contains(c) { c } else { '_' }).collect();
+    if name.chars().all(|c| c == '.') {
+        name = "file".into();
+    }
+    if used.insert(name.clone()) {
+        return Ok(name);
+    }
+    let dot = name.rfind('.').filter(|&i| i > 0).unwrap_or(name.len());
+    let (stem, ext) = name.split_at(dot);
+    for n in 2.. {
+        let candidate = format!("{stem}-{n}{ext}");
+        if used.insert(candidate.clone()) {
+            return Ok(candidate);
+        }
+    }
+    unreachable!()
+}
+
+#[test]
+fn upload_paths_are_unique_after_sanitizing() {
+    let mut names = std::collections::HashSet::new();
+    let mut name = |p: &str| upload_name(std::path::Path::new(p), &mut names).unwrap();
+    assert_eq!(name("a/a b.txt"), "a_b.txt");
+    assert_eq!(name("b/a b.txt"), "a_b-2.txt");
+    assert_eq!(name("a_b.txt"), "a_b-3.txt");
+    assert_eq!(name(".env"), ".env");
+    assert_eq!(name(".env"), ".env-2");
 }
 
 fn rand_u32() -> u32 {

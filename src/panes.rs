@@ -155,8 +155,8 @@ pub trait Panes {
     fn text(&mut self, text: &str, alt: bool);
     /// Clipboard text into the active pane.
     fn paste(&mut self, text: &str);
-    /// Uploaded files' paths (quoted, space-separated) into the active pane.
-    fn paste_uploaded(&mut self, paths: &str);
+    /// Uploaded paths go to the pane that requested them.
+    fn paste_uploaded(&mut self, pane: u32, paths: &str);
 
     /// Release overdue synchronized updates and return the next deadline.
     fn expire_holds(&mut self, now: std::time::Instant) -> (bool, Option<std::time::Instant>);

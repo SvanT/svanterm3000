@@ -17,7 +17,7 @@ fn open(hwnd: HWND) -> bool {
 
 // Bench builds: with SVNOCLIPBOARD (test scripts) the clipboard is left
 // alone. Copies are appended to the file SVCLIPLOG names, a paste gets
-// SVCLIPTEXT, and there are no files or images.
+// SVCLIPTEXT, the files in SVCLIPFILES or a bitmap from SVCLIPDIB.
 #[cfg(feature = "bench")]
 fn fake() -> bool {
     std::env::var_os("SVNOCLIPBOARD").is_some()
@@ -71,11 +71,9 @@ pub fn get_text(hwnd: HWND) -> Option<String> {
             if p.is_null() {
                 return None;
             }
-            let mut len = 0;
-            while *p.add(len) != 0 {
-                len += 1;
-            }
-            let s = String::from_utf16_lossy(std::slice::from_raw_parts(p, len));
+            let buf = std::slice::from_raw_parts(p, GlobalSize(HGLOBAL(h.0)) / 2);
+            let len = buf.iter().position(|&ch| ch == 0).unwrap_or(buf.len());
+            let s = String::from_utf16_lossy(&buf[..len]);
             let _ = GlobalUnlock(HGLOBAL(h.0));
             Some(s)
         })
@@ -90,7 +88,11 @@ pub fn get_text(hwnd: HWND) -> Option<String> {
 pub fn get_files(hwnd: HWND) -> Vec<std::path::PathBuf> {
     use windows::Win32::System::Ole::CF_HDROP;
     use windows::Win32::UI::Shell::HDROP;
-    if fake() || !unsafe { IsClipboardFormatAvailable(CF_HDROP.0 as u32) }.is_ok() || !open(hwnd) {
+    #[cfg(feature = "bench")]
+    if fake() {
+        return std::env::var_os("SVCLIPFILES").map(|s| std::env::split_paths(&s).collect()).unwrap_or_default();
+    }
+    if !unsafe { IsClipboardFormatAvailable(CF_HDROP.0 as u32) }.is_ok() || !open(hwnd) {
         return Vec::new();
     }
     let mut files = Vec::new();
@@ -119,12 +121,18 @@ pub fn dropped_files(drop: windows::Win32::UI::Shell::HDROP) -> Vec<std::path::P
     out
 }
 
-/// A copied image (a screenshot) as PNG bytes: the PNG format if the
-/// copying app provided one, else the bitmap (CF_DIB) encoded as PNG.
-pub fn get_image_png(hwnd: HWND) -> Option<Vec<u8>> {
+pub enum Image {
+    Png(Vec<u8>),
+    Dib(Vec<u8>),
+}
+
+// Only copy the bytes while the clipboard is locked. The upload worker
+// encodes a Windows bitmap if the source didn't provide PNG directly.
+pub fn get_image(hwnd: HWND) -> Option<Image> {
     use windows::Win32::System::Ole::CF_DIB;
+    #[cfg(feature = "bench")]
     if fake() {
-        return None;
+        return std::fs::read(std::env::var_os("SVCLIPDIB")?).ok().map(Image::Dib);
     }
     let png_format = unsafe { RegisterClipboardFormatW(windows::core::w!("PNG")) };
     let has_png = png_format != 0 && unsafe { IsClipboardFormatAvailable(png_format) }.is_ok();
@@ -145,7 +153,8 @@ pub fn get_image_png(hwnd: HWND) -> Option<Vec<u8>> {
             Some(bytes)
         }
     };
-    let result = if has_png { read(png_format) } else { read(CF_DIB.0 as u32).and_then(|dib| dib_to_png(&dib)) };
+    let png = if has_png { read(png_format) } else { None };
+    let result = png.map(Image::Png).or_else(|| read(CF_DIB.0 as u32).map(Image::Dib));
     unsafe {
         let _ = CloseClipboard();
     }
@@ -153,41 +162,40 @@ pub fn get_image_png(hwnd: HWND) -> Option<Vec<u8>> {
 }
 
 // A packed DIB (BITMAPINFOHEADER + optional masks + pixels), 24 or 32 bpp.
-fn dib_to_png(dib: &[u8]) -> Option<Vec<u8>> {
+pub fn dib_to_png(dib: &[u8]) -> Option<Vec<u8>> {
+    use std::io::Write;
     let rd32 = |o: usize| dib.get(o..o + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
     let header = rd32(0)? as usize;
     let w = rd32(4)? as i32;
     let h = rd32(8)? as i32;
     let bpp = u16::from_le_bytes([*dib.get(14)?, *dib.get(15)?]) as usize;
     let compression = rd32(16)?;
-    if w <= 0 || h == 0 || !(bpp == 24 || bpp == 32) || !(compression == 0 || compression == 3) {
+    if header < 40 || w <= 0 || h == 0 || !(bpp == 24 || bpp == 32) || !(compression == 0 || compression == 3) {
         return None;
     }
     let masks = if compression == 3 && header == 40 { 12 } else { 0 };
-    let pixels = &dib[header + masks..];
     let (w, top_down, h) = (w as usize, h < 0, h.unsigned_abs() as usize);
-    let stride = (w * bpp / 8 + 3) & !3;
-    let mut rgba = Vec::with_capacity(w * h * 4);
-    let mut any_alpha = false;
-    for y in 0..h {
-        let src_y = if top_down { y } else { h - 1 - y };
-        let row = pixels.get(src_y * stride..src_y * stride + w * bpp / 8)?;
-        for px in row.chunks(bpp / 8) {
-            let a = if bpp == 32 { px[3] } else { 255 };
-            any_alpha |= a != 0;
-            rgba.extend_from_slice(&[px[2], px[1], px[0], a]);
-        }
-    }
-    if !any_alpha {
-        // 32-bit bitmaps often leave alpha at 0, meaning opaque.
-        rgba.chunks_mut(4).for_each(|p| p[3] = 255);
-    }
+    let stride = (w * (bpp / 8) + 3) & !3;
+    let pixels = dib.get(header + masks..)?.get(..stride.checked_mul(h)?)?;
+    // Most Windows 32-bit bitmaps leave every alpha byte zero (opaque).
+    let alpha = bpp == 32 && pixels.chunks_exact(4).any(|p| p[3] != 0);
     let mut out = Vec::new();
     {
         let mut enc = png::Encoder::new(&mut out, w as u32, h as u32);
         enc.set_color(png::ColorType::Rgba);
         enc.set_depth(png::BitDepth::Eight);
-        enc.write_header().ok()?.write_image_data(&rgba).ok()?;
+        let mut writer = enc.write_header().ok()?;
+        let mut stream = writer.stream_writer().ok()?;
+        let mut row = Vec::with_capacity(w * 4);
+        for y in 0..h {
+            let start = (if top_down { y } else { h - 1 - y }) * stride;
+            row.clear();
+            for px in pixels[start..start + w * (bpp / 8)].chunks_exact(bpp / 8) {
+                row.extend_from_slice(&[px[2], px[1], px[0], if alpha { px[3] } else { 255 }]);
+            }
+            stream.write_all(&row).ok()?;
+        }
+        stream.finish().ok()?;
     }
     Some(out)
 }
@@ -196,8 +204,41 @@ fn dib_to_png(dib: &[u8]) -> Option<Vec<u8>> {
 mod tests {
     use super::dib_to_png;
 
+    #[test]
+    #[ignore = "timing a synthetic 4K clipboard bitmap"]
+    fn screenshot_cost() {
+        let mut dib = vec![0u8; 40 + 3840 * 2160 * 4];
+        dib[0..4].copy_from_slice(&40u32.to_le_bytes());
+        dib[4..8].copy_from_slice(&3840i32.to_le_bytes());
+        dib[8..12].copy_from_slice(&2160i32.to_le_bytes());
+        dib[14..16].copy_from_slice(&32u16.to_le_bytes());
+        for (i, pixel) in dib[40..].chunks_exact_mut(4).enumerate() {
+            let v = ((i / 3840 / 16) ^ (i % 3840 / 8)) as u8;
+            pixel.copy_from_slice(&[v, v / 2, v, 0]);
+        }
+        for _ in 0..3 {
+            let start = std::time::Instant::now();
+            let copy = dib.clone();
+            let copied = start.elapsed();
+            let png = dib_to_png(&copy).unwrap();
+            println!("copy {copied:?}, encode {:?}, PNG {} bytes", start.elapsed() - copied, png.len());
+        }
+    }
+
     // A 2x2 bottom-up 32 bpp DIB with alpha left at 0 (opaque): rows come
     // out top first, BGR becomes RGB, alpha 255.
+    #[test]
+    fn invalid_bitmap_sizes_are_rejected_before_allocation() {
+        let mut dib = [0u8; 40];
+        dib[4..8].copy_from_slice(&i32::MAX.to_le_bytes());
+        dib[8..12].copy_from_slice(&i32::MIN.to_le_bytes());
+        dib[14..16].copy_from_slice(&32u16.to_le_bytes());
+        for header in [40u32, 0, u32::MAX] {
+            dib[..4].copy_from_slice(&header.to_le_bytes());
+            assert!(dib_to_png(&dib).is_none());
+        }
+    }
+
     #[test]
     fn dib_to_png_round_trip() {
         let mut dib = vec![0u8; 40];

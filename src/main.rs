@@ -103,6 +103,7 @@ const COPY_TIMER: usize = 6;
 const DISPLAY_TIMER: usize = 7;
 const DISPLAY_SETTLE_MS: u32 = 500;
 const CURSOR_TIMER: usize = 8;
+const UPLOAD_ERROR_TIMER: usize = 9;
 const UNCLOAK_AFTER_MS: u32 = 500;
 const PREWARM_FIRST_MS: u32 = 1;
 const PREWARM_EVERY_MS: u32 = 10;
@@ -265,13 +266,6 @@ fn pane_point(p: panes::Place, x: i32, y: i32, cw: i32, ch: i32) -> (u16, u16, i
     let y = y.clamp(v.y as i32 * ch, ((v.y + v.h) as i32 * ch - 1).max(v.y as i32 * ch));
     let (px, py) = (x - p.x * cw, y - p.y * ch);
     ((px / cw) as u16, (py / ch) as u16, px, py)
-}
-
-// Names as the old app made them: screenshots get pasted-<ms>-<n>.<ext>,
-// files keep their name, both sanitized for the remote shell.
-fn safe_name(name: &str) -> String {
-    let s: String = name.chars().map(|c| if c.is_ascii_alphanumeric() || "._-".contains(c) { c } else { '_' }).collect();
-    if s.chars().all(|c| c == '.') { "file".into() } else { s }
 }
 
 fn open_link(uri: &str) {
@@ -570,14 +564,20 @@ impl App {
                 ssh::Event::Ended(reason) => {
                     crate::presentlog::mark("shell-ended");
                     trace!(mark(format!("message {reason}")));
+                    self.generation = 0;
                     self.panes.ended(&reason);
                     any = true;
                 }
-                ssh::Event::Uploaded(Ok(paths)) => {
-                    let quoted: Vec<String> = paths.iter().map(|p| if p.contains(' ') { format!("\"{p}\"") } else { p.clone() }).collect();
-                    self.panes.paste_uploaded(&format!("{} ", quoted.join(" ")));
+                ssh::Event::Uploaded(target, result) => {
+                    if target.generation != self.generation {
+                        self.upload_error("session changed, paths not pasted");
+                    } else {
+                        match result {
+                            Ok(paths) => self.panes.paste_uploaded(target.pane, &format!("{} ", paths.join(" "))),
+                            Err(reason) => self.upload_error(&reason),
+                        }
+                    }
                 }
-                ssh::Event::Uploaded(Err(_)) => {}
             }
             if started.elapsed() >= budget && !self.events.is_empty() {
                 wake_output(self.hwnd.0 as isize, &self.wake_pending);
@@ -656,26 +656,32 @@ impl App {
         true
     }
 
-    fn upload_files(&mut self, paths: Vec<std::path::PathBuf>) {
-        let files: Vec<(String, Vec<u8>)> = paths
-            .iter()
-            .filter_map(|p| Some((safe_name(&p.file_name()?.to_string_lossy()), std::fs::read(p).ok()?)))
-            .collect();
-        if !files.is_empty() {
-            self.ssh.send(ssh::Command::Upload(self.id, files));
+    // A non-modal notice, without writing into a running terminal program.
+    fn upload_error(&self, reason: &str) {
+        unsafe {
+            let _ = SetWindowTextW(self.hwnd, &HSTRING::from(format!("SvanTerm upload: {reason}")));
+            SetTimer(Some(self.hwnd), UPLOAD_ERROR_TIMER, 6000, None);
         }
+    }
+
+    fn upload(&self, upload: ssh::Upload) {
+        let Some(pane) = self.panes.active_pane().filter(|_| self.generation != 0) else {
+            self.upload_error("not connected to a pane");
+            return;
+        };
+        let target = ssh::UploadTarget { generation: self.generation, pane };
+        self.ssh.send(ssh::Command::Upload(self.id, target, upload));
     }
 
     fn paste(&mut self) {
         // Copied files and screenshots are uploaded and their paths pasted.
         let files = clipboard::get_files(self.hwnd);
         if !files.is_empty() {
-            self.upload_files(files);
+            self.upload(ssh::Upload::Files(files));
             return;
         }
-        if let Some(png) = clipboard::get_image_png(self.hwnd) {
-            let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
-            self.ssh.send(ssh::Command::Upload(self.id, vec![(format!("pasted-{ms}-0.png"), png)]));
+        if let Some(image) = clipboard::get_image(self.hwnd) {
+            self.upload(ssh::Upload::Image(image));
             return;
         }
         let Some(text) = clipboard::get_text(self.hwnd) else { return };
@@ -1274,9 +1280,11 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             }
             WM_DROPFILES => {
                 let drop = windows::Win32::UI::Shell::HDROP(wp.0 as *mut _);
-                let paths = clipboard::dropped_files(drop);
+                let mut paths = clipboard::dropped_files(drop);
                 windows::Win32::UI::Shell::DragFinish(drop);
-                with_app(&mut |app| app.upload_files(paths.clone()));
+                if !paths.is_empty() {
+                    with_app(&mut |app| app.upload(ssh::Upload::Files(std::mem::take(&mut paths))));
+                }
                 LRESULT(0)
             }
             WM_TIMER if wp.0 == CURSOR_TIMER => {
@@ -1284,6 +1292,15 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                     if app.renderer.blinking() {
                         app.renderer.blink_tick();
                         app.request_draw();
+                    }
+                });
+                LRESULT(0)
+            }
+            WM_TIMER if wp.0 == UPLOAD_ERROR_TIMER => {
+                let _ = KillTimer(Some(hwnd), UPLOAD_ERROR_TIMER);
+                SHARED.with(|s| {
+                    if let Some(shared) = s.borrow().as_ref() {
+                        let _ = SetWindowTextW(hwnd, &shared.window_title());
                     }
                 });
                 LRESULT(0)
@@ -1848,6 +1865,32 @@ fn shortcut_without_wm_char_keeps_the_next_letter() {
             let ssh::Command::Data(_, _, data) = commands.try_recv().unwrap() else { panic!("missing key") };
             assert_eq!(data, format!("send-keys -K '{expected}'\n").as_bytes());
         }
+        assert!(commands.try_recv().is_err());
+        DestroyWindow(hwnd).unwrap();
+    }
+}
+
+#[test]
+fn upload_completion_cannot_cross_a_reconnect() {
+    unsafe {
+        let hwnd = CreateWindowExW(WS_EX_TOOLWINDOW, w!("STATIC"), w!("SVTEST-upload"), WS_POPUP, -32000, -32000, 800, 600, None, None, None, None).unwrap();
+        let (ssh, mut commands) = ssh::Ssh::test_channel();
+        assert!(init_window(hwnd, ssh, 1, false, None));
+        let ssh::Command::Open { events, .. } = commands.try_recv().unwrap() else { panic!("missing open") };
+        let mut app = APPS.with(|apps| apps.borrow_mut().remove(&(hwnd.0 as isize)).unwrap());
+        app.minimized = true;
+        events.try_send(ssh::Event::Started(1)).unwrap();
+        app.on_output(OUTPUT_SLICE);
+        app.upload(ssh::Upload::Files(vec!["example.txt".into()]));
+        let ssh::Command::Upload(1, target, _) = commands.try_recv().unwrap() else { panic!("missing upload") };
+        assert_eq!(target, ssh::UploadTarget { generation: 1, pane: 0 });
+        events.try_send(ssh::Event::Ended("disconnected".into())).unwrap();
+        events.try_send(ssh::Event::Started(2)).unwrap();
+        events.try_send(ssh::Event::Uploaded(target, Ok(vec!["/tmp/stale".into()]))).unwrap();
+        events.try_send(ssh::Event::Uploaded(ssh::UploadTarget { generation: 2, pane: 0 }, Ok(vec!["/tmp/new".into()]))).unwrap();
+        app.on_output(std::time::Duration::from_secs(1));
+        let ssh::Command::Data(1, 2, bytes) = commands.try_recv().unwrap() else { panic!("missing paste") };
+        assert_eq!(bytes, b"\x1b[200~/tmp/new \x1b[201~");
         assert!(commands.try_recv().is_err());
         DestroyWindow(hwnd).unwrap();
     }

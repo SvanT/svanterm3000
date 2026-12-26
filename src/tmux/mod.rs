@@ -161,6 +161,7 @@ enum Req {
     ClipOption,
     // A buffer for the Windows clipboard (load-buffer -w).
     ClipCopy,
+    UploadPaste(String),
 }
 
 #[derive(Clone, Default)]
@@ -693,6 +694,14 @@ impl Client {
         let text = || String::from_utf8_lossy(reply_lines(&body).next().unwrap_or_default()).into_owned();
         match req {
             Req::Ignore => {}
+            Req::UploadPaste(name) => {
+                if error {
+                    // -d only removes the temporary buffer on success.
+                    self.send(&format!("delete-buffer -b {name}"), Req::Ignore);
+                    self.message = Some(format!("Upload paste failed: {}", text()));
+                    self.rebuild_decor();
+                }
+            }
             Req::User => {
                 if error && !body.is_empty() {
                     self.message = Some(text());
@@ -960,6 +969,9 @@ impl Panes for Client {
         self.prompt = None;
         self.message = None;
         self.styles_raw.clear();
+        self.clip_token = None;
+        self.last_buffer = None;
+        self.osc_copy.set(false);
         self.table = "root".into();
         self.session = None;
         self.changed = true;
@@ -1280,9 +1292,13 @@ impl Panes for Client {
         self.send(&format!("paste-buffer -p -d -b {name}"), Req::Ignore);
     }
 
-    // tmux brackets it if the pane asked for that.
-    fn paste_uploaded(&mut self, paths: &str) {
-        self.paste(paths);
+    fn paste_uploaded(&mut self, pane: u32, paths: &str) {
+        if self.active_pane() == Some(pane) {
+            self.scroll_to_bottom();
+        }
+        let name = format!("svpaste-{}", random_token());
+        self.set_buffer(paths, false, Some(&name));
+        self.send(&format!("paste-buffer -p -d -b {name} -t %{pane}"), Req::UploadPaste(name));
     }
 
     fn set_hover(&mut self, hover: Option<Hover>) {

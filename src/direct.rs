@@ -50,8 +50,8 @@ impl Panes for Direct {
         self.changed = true;
     }
 
-    fn ended(&mut self, _reason: &str) {
-        self.changed = true;
+    fn ended(&mut self, reason: &str) {
+        self.feed(format!("\r\n\x1b[33m[{reason}, reconnecting in 1s...]\x1b[0m\r\n").as_bytes());
     }
 
     fn take_out(&mut self) -> Vec<u8> {
@@ -181,7 +181,7 @@ impl Panes for Direct {
     }
 
     // Bracketed, as the old app did.
-    fn paste_uploaded(&mut self, paths: &str) {
+    fn paste_uploaded(&mut self, _pane: u32, paths: &str) {
         self.out.extend_from_slice(format!("\x1b[200~{paths}\x1b[201~").as_bytes());
     }
 

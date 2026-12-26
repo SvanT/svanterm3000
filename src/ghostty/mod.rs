@@ -775,6 +775,26 @@ mod tests {
     }
 
     #[test]
+    fn osc52_split_unicode_copy_and_query() {
+        use std::{cell::RefCell, rc::Rc};
+        let copied = Rc::new(RefCell::new(Vec::new()));
+        let reply = Rc::new(RefCell::new(Vec::new()));
+        let (writes, replies) = (copied.clone(), reply.clone());
+        let mut t = Terminal::new(20, 6, Effects {
+            reply: Box::new(move |bytes| replies.borrow_mut().extend_from_slice(bytes)),
+            clipboard_write: Box::new(move |s| writes.borrow_mut().push(s.to_owned())),
+            clipboard_read: Box::new(|| Some("héllo".into())),
+            render_hold: Box::new(|_| {}),
+            title_changed: Box::new(|| {}),
+        });
+        for byte in b"\x1b]52;c;aMOpbGxv\x1b\\\x1b]52;c;?\x07" {
+            t.write(std::slice::from_ref(byte));
+        }
+        assert_eq!(&*copied.borrow(), &["héllo"]);
+        assert!(reply.borrow().starts_with(b"\x1b]52;c;aMOpbGxv"), "{:?}", reply.borrow());
+    }
+
+    #[test]
     fn synchronized_output_releases_on_timeout_resize_and_reset() {
         let mut t = term(20, 6);
         let mut rs = RenderState::new();
