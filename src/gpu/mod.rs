@@ -65,7 +65,8 @@ pub trait Backend {
     fn write_luts(&mut self, first_row: u32, rows: &[[u8; 256]]);
     /// Draw the frame and present it. `changed`: the pixel lines
     /// [top, bottom) that changed since the last frame, or None for all.
-    fn draw(&mut self, f: &Frame, changed: Option<&[(u32, u32)]>);
+    /// False if the frame couldn't be presented.
+    fn draw(&mut self, f: &Frame, changed: Option<&[(u32, u32)]>) -> bool;
     /// The device is gone (a driver update or reset, the GPU removed): the
     /// renderer must be made again (see Renderer::draw).
     fn lost(&mut self) -> bool {
@@ -489,10 +490,10 @@ impl Grid {
 
     /// Draw and present: only the rows written since the last draw changed,
     /// unless `full`.
-    pub fn draw(&mut self, mut f: Frame, full: bool) {
+    pub fn draw(&mut self, mut f: Frame, full: bool) -> bool {
         (f.cols, f.rows, f.reach_left, f.reach_right) = (self.cols, self.rows, self.reach.0, self.reach.1);
         let spans = merge(self.dirty.drain(..).map(|y| (y * f.ch, (y + 1) * f.ch)).collect());
-        self.backend.draw(&f, (!full).then_some(&spans[..]));
+        self.backend.draw(&f, (!full).then_some(&spans[..]))
     }
 
     pub fn lost(&mut self) -> bool {

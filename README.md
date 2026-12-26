@@ -93,9 +93,10 @@ upload gets its own directory under `/tmp`. Names are sanitized for the
 shell and duplicates get a suffix such as `-2` before the extension.
 
 In tmux control mode, the paths go to the pane that was active when the
-upload started, even if you switch panes. A reconnect cancels the paste.
-If a file fails, SvanTerm skips the entire paste, tries to remove the
-partial upload and shows the error in the title bar for six seconds.
+upload started, even if you switch panes. Closing the window or ending
+its shell cancels outstanding transfers. SvanTerm tries to remove partial
+uploads while the connection is available. If a file fails, it skips the
+entire paste and shows the error in the title bar for six seconds.
 
 For bench builds, set `SVNOCLIPBOARD=1` and supply test inputs with
 `SVCLIPFILES` (semicolon-separated local paths), `SVCLIPDIB` (a packed
@@ -414,7 +415,10 @@ Earlier frames may still be blank. On reattach, measure from `M shell-ended`
 to include the one-second retry delay.
 `SVBENCHGAP=<ms>` spaces `--bench-render`'s frames (a GPU that presents
 straight to the screen waits for the vblank otherwise), and
-`SVLOSE=<ms>` loses the GPU device that long after each start,
+`SVLOSE=<ms>` simulates device loss on the first frame submitted after
+that delay following each GPU start. Combine it with `SVFAILRECREATE=1`
+to force both recovery attempts to fail. The log should show `gdi-back`
+and a frame even if the shell has gone idle.
 `SVSHAREDEVICE=0` gives each window its own Direct3D 11 device,
 `SVCOMPBUFS=<n>` caps the composition swapchain's buffers per window and
 `SVATLASROWS=<rows>` the glyph atlas's first height.

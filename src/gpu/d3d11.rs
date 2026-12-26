@@ -376,9 +376,16 @@ impl Backend for D3d11 {
         unsafe { self.ctx.UpdateSubresource(&self.luts.0, 0, Some(&bx), rows.as_ptr() as *const _, 256, 0) };
     }
 
-    fn draw(&mut self, f: &Frame, changed: Option<&[(u32, u32)]>) {
+    fn draw(&mut self, f: &Frame, changed: Option<&[(u32, u32)]>) -> bool {
         crate::presentlog::mark("draw");
-        let Some((rtv, age)) = self.out.target() else { return };
+        if self.lost {
+            return false;
+        }
+        let Some((rtv, age)) = self.out.target() else {
+            // target() already waited up to a second for a free buffer.
+            self.lost = true;
+            return false;
+        };
         let all = [(0, f.height)];
         // This frame's changes, plus those of the frames the buffer missed.
         let spans = match (changed, age) {
@@ -397,11 +404,13 @@ impl Backend for D3d11 {
         }
         if !self.out.present() {
             self.lost = true;
+            return false;
         }
         self.history.push_back(changed.map(|c| c.to_vec()));
         if self.history.len() > HISTORY {
             self.history.pop_front();
         }
+        true
     }
 
     fn capture(&mut self, on: bool) {

@@ -1173,9 +1173,10 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 let _ = KillTimer(Some(hwnd), DISPLAY_TIMER);
                 with_app(&mut |app| {
                     app.monitor = 0;
-                    if app.sync_window(false) {
-                        app.draw(true);
-                    }
+                    app.sync_window(false);
+                    // A resume can invalidate the device without moving or
+                    // resizing the window. An idle shell won't trigger a draw.
+                    app.draw(true);
                 });
                 LRESULT(0)
             }
@@ -2077,6 +2078,10 @@ fn resize_after_undocking() {
         KillTimer(Some(hwnd), DISPLAY_TIMER).unwrap();
         check(100, 40, WM_TIMER, DISPLAY_TIMER);
         wndproc(hwnd, WM_SIZE, WPARAM(0), LPARAM(3840 | (2070 << 16)));
+        // Even a resume on the same display must repaint a quiet shell.
+        let before = APPS.with(|apps| apps.borrow()[&key].last_draw);
+        wndproc(hwnd, WM_TIMER, WPARAM(DISPLAY_TIMER), LPARAM(0));
+        assert!(APPS.with(|apps| apps.borrow()[&key].last_draw > before));
         assert!(commands.try_recv().is_err());
         // A reconnect sends the latest size again, on the new client.
         events.try_send(ssh::Event::Started(3)).unwrap();

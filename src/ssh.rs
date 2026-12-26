@@ -636,6 +636,9 @@ async fn shell(
     events.send(Event::Started(generation)).await.ok()?;
     wake();
     let (mut rd, wr) = ch.split();
+    // The SSH connection can outlive this shell. An upload belongs only
+    // to the shell that will receive its paths.
+    let session = Arc::new(());
     let mut exit_code = None;
     loop {
         tokio::select! {
@@ -691,8 +694,9 @@ async fn shell(
                         continue;
                     }
                     let (handle, events, wake) = (handle.clone(), events.clone(), wake.clone());
+                    let owner = Arc::downgrade(&session);
                     tokio::spawn(async move {
-                        let result = upload(handle, files).await;
+                        let result = upload(handle, files, owner).await;
                         if events.send(Event::Uploaded(target, result)).await.is_ok() {
                             wake();
                         }
@@ -736,11 +740,14 @@ fn listen_local(port: u16, conn: Arc<Connection>) {
 
 // Pasted and dropped files: SFTP on the current connection, into a fresh
 // private folder so the files keep their own names.
-async fn upload(handle: Arc<Handle>, upload: Upload) -> Result<Vec<String>, String> {
+async fn upload(handle: Arc<Handle>, upload: Upload, owner: std::sync::Weak<()>) -> Result<Vec<String>, String> {
     use russh_sftp::client::SftpSession;
     use russh_sftp::protocol::{FileAttributes, OpenFlags};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use crate::clipboard::{Image, dib_to_png};
+    const CHUNK: usize = 256 * 1024;
+    let connected = || (owner.strong_count() != 0).then_some(()).ok_or("session ended");
+    connected()?;
     let ch = handle.channel_open_session().await.map_err(|e| e.to_string())?;
     ch.request_subsystem(true, "sftp").await.map_err(|e| e.to_string())?;
     let sftp = SftpSession::new(ch.into_stream()).await.map_err(|e| e.to_string())?;
@@ -759,6 +766,7 @@ async fn upload(handle: Arc<Handle>, upload: Upload) -> Result<Vec<String>, Stri
     let result: Result<(), String> = async {
         sftp.set_metadata(&dir, private).await.map_err(|e| e.to_string())?;
         let mut create = async |name: String| {
+            connected()?;
             let path = format!("{dir}/{name}");
             let mut attrs = FileAttributes::empty();
             attrs.permissions = Some(0o600);
@@ -770,12 +778,13 @@ async fn upload(handle: Arc<Handle>, upload: Upload) -> Result<Vec<String>, Stri
         match upload {
             Upload::Files(files) => {
                 let mut names = std::collections::HashSet::new();
-                let mut buf = vec![0; 256 * 1024];
+                let mut buf = vec![0; CHUNK];
                 for file in files {
                     let name = upload_name(&file, &mut names)?;
                     let mut src = tokio::fs::File::open(&file).await.map_err(|e| format!("{name}: {e}"))?;
                     let mut dst = create(name).await?;
                     loop {
+                        connected()?;
                         let n = src.read(&mut buf).await.map_err(|e| e.to_string())?;
                         if n == 0 { break; }
                         dst.write_all(&buf[..n]).await.map_err(|e| e.to_string())?;
@@ -791,10 +800,14 @@ async fn upload(handle: Arc<Handle>, upload: Upload) -> Result<Vec<String>, Stri
                         .map_err(|e| e.to_string())?.ok_or("unsupported clipboard bitmap")?,
                 };
                 let mut dst = create(format!("pasted-{ms}-0.png")).await?;
-                dst.write_all(&png).await.map_err(|e| e.to_string())?;
+                for chunk in png.chunks(CHUNK) {
+                    connected()?;
+                    dst.write_all(chunk).await.map_err(|e| e.to_string())?;
+                }
                 dst.shutdown().await.map_err(|e| e.to_string())?;
             }
         }
+        connected()?;
         Ok(())
     }.await;
     if result.is_err() {

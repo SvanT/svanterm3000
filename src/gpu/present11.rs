@@ -53,14 +53,14 @@ pub(super) struct Comp {
     // The visual on the window, kept while the presenter lives.
     dcomp: Option<(IDCompositionDevice, IDCompositionTarget, IDCompositionVisual)>,
     // The composition surface's handle (closed when dropped).
-    handle: HANDLE,
+    _handle: Owned<HANDLE>,
     bufs: Vec<CompBuf>,
     size: (u32, u32),
     // The buffer target() handed out, to present next.
     current: Option<usize>,
     // Frames presented (the next frame is frames + 1).
     frames: u64,
-    lost_event: HANDLE,
+    lost_event: Owned<HANDLE>,
 }
 
 struct CompBuf {
@@ -68,17 +68,9 @@ struct CompBuf {
     rtv: ID3D11RenderTargetView,
     buf: IPresentationBuffer,
     // Signalled while the buffer is free (ours to close).
-    available: HANDLE,
+    available: Owned<HANDLE>,
     // The frame it holds (None: never drawn).
     frame: Option<u64>,
-}
-
-impl Drop for CompBuf {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = CloseHandle(self.available);
-        }
-    }
 }
 
 // Buffers per window: one shown, one queued, one to draw into. Bench:
@@ -101,24 +93,8 @@ impl Comp {
                 return None;
             }
             let mgr = factory.CreatePresentationManager().ok()?;
-            let handle = DCompositionCreateSurfaceHandle(COMPOSITION_ALL_ACCESS, None).ok()?;
-            let surf = mgr.CreatePresentationSurface(handle);
-            let dcomp = (|| -> Result<_> {
-                let dc: IDCompositionDevice = DCompositionCreateDevice(&dev.cast::<IDXGIDevice>()?)?;
-                let target = dc.CreateTargetForHwnd(hwnd, true)?;
-                let visual = dc.CreateVisual()?;
-                visual.SetContent(&dc.CreateSurfaceFromHandle(handle)?)?;
-                target.SetRoot(&visual)?;
-                dc.Commit()?;
-                Ok((dc, target, visual))
-            })();
-            let (surf, dcomp) = match (surf, dcomp) {
-                (Ok(s), Ok(d)) => (s, d),
-                _ => {
-                    let _ = CloseHandle(handle);
-                    return None;
-                }
-            };
+            let handle = Owned::new(DCompositionCreateSurfaceHandle(COMPOSITION_ALL_ACCESS, None).ok()?);
+            let surf = mgr.CreatePresentationSurface(*handle).ok()?;
             surf.SetAlphaMode(DXGI_ALPHA_MODE_IGNORE).ok()?;
             surf.SetColorSpace(DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709).ok()?;
             // Only the bench log consumes these reports. Buffer availability
@@ -128,9 +104,17 @@ impl Comp {
                 mgr.EnablePresentStatisticsKind(PresentStatisticsKind_CompositionFrame, 1).ok()?;
                 mgr.EnablePresentStatisticsKind(PresentStatisticsKind_PresentStatus, 1).ok()?;
             }
-            let lost_event = mgr.GetLostEvent().ok()?;
+            let lost_event = Owned::new(mgr.GetLostEvent().ok()?);
             let ctx = dev.GetImmediateContext().ok()?;
-            Some(Comp { dev: dev.clone(), ctx, mgr, surf, dcomp: Some(dcomp), handle, bufs: Vec::new(), size: (0, 0), current: None, frames: 0, lost_event })
+            // Attach the visual only after all other setup has succeeded.
+            let dc: IDCompositionDevice = DCompositionCreateDevice(&dev.cast::<IDXGIDevice>().ok()?).ok()?;
+            let target = dc.CreateTargetForHwnd(hwnd, true).ok()?;
+            let visual = dc.CreateVisual().ok()?;
+            visual.SetContent(&dc.CreateSurfaceFromHandle(*handle).ok()?).ok()?;
+            target.SetRoot(&visual).ok()?;
+            dc.Commit().ok()?;
+            let dcomp = (dc, target, visual);
+            Some(Comp { dev: dev.clone(), ctx, mgr, surf, dcomp: Some(dcomp), _handle: handle, bufs: Vec::new(), size: (0, 0), current: None, frames: 0, lost_event })
         }
     }
 
@@ -156,7 +140,7 @@ impl Comp {
             let mut rtv = None;
             self.dev.CreateRenderTargetView(&tex, None, Some(&mut rtv))?;
             let buf = self.mgr.AddBufferFromResource(&tex)?;
-            let available = buf.GetAvailableEvent()?;
+            let available = Owned::new(buf.GetAvailableEvent()?);
             Ok(CompBuf { tex, rtv: rtv.unwrap(), buf, available, frame: None })
         }
     }
@@ -227,7 +211,7 @@ impl Presenter for Comp {
         // here for a buffer.
         let mut i = self.free();
         if i.is_none() && !self.bufs.is_empty() {
-            let events: Vec<HANDLE> = std::iter::once(self.lost_event).chain(self.bufs.iter().map(|b| b.available)).collect();
+            let events: Vec<HANDLE> = std::iter::once(*self.lost_event).chain(self.bufs.iter().map(|b| *b.available)).collect();
             unsafe { WaitForMultipleObjects(&events, false, 1000) };
             if self.lost() {
                 return None;
@@ -280,7 +264,7 @@ impl Presenter for Comp {
     }
 
     fn lost(&mut self) -> bool {
-        self.bufs.is_empty() || unsafe { WaitForSingleObject(self.lost_event, 0) == WAIT_OBJECT_0 }
+        self.bufs.is_empty() || unsafe { WaitForSingleObject(*self.lost_event, 0) == WAIT_OBJECT_0 }
     }
 
     fn release(&mut self) {
@@ -304,10 +288,6 @@ impl Drop for Comp {
                     let _ = dc.WaitForCommitCompletion();
                 }
             }
-        }
-        unsafe {
-            let _ = CloseHandle(self.lost_event);
-            let _ = CloseHandle(self.handle);
         }
     }
 }

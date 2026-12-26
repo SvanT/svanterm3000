@@ -282,10 +282,17 @@ impl Renderer {
     }
 
     /// The GPU renderer is made (gpu::READY was posted): switch to it.
-    /// Returns whether it took over (then everything must be drawn again).
+    /// True when the window needs a full redraw, including a return to GDI.
     pub fn gpu_ready(&mut self) -> bool {
         let Some(made) = self.pending.as_ref().and_then(|p| p.take()) else { return false };
         self.pending = None;
+        #[cfg(feature = "bench")]
+        let made = if self.swapped && std::env::var_os("SVFAILRECREATE").is_some() {
+            drop(made);
+            Err(windows::Win32::Foundation::E_FAIL.into())
+        } else {
+            made
+        };
         match made {
             Ok(mut g) => {
                 if self.w > 0 && self.h > 0 {
@@ -312,7 +319,7 @@ impl Renderer {
                 #[cfg(feature = "bench")]
                 crate::presentlog::line(format_args!("E {e}"));
                 self.recover();
-                false
+                !self.swapped
             }
             Err(e) => {
                 eprintln!("GPU renderer unavailable, drawing with GDI: {e}");
@@ -336,7 +343,7 @@ impl Renderer {
 
     /// The GPU device is gone: make the renderer again for this window, on
     /// another thread (~0.2 s; the window shows its last frame meanwhile).
-    /// After two devices lost or not made within 30 s of each other: GDI
+    /// After three devices lost or not made within 30 s of each other: GDI
     /// (it can draw the window again once the composition swapchain's
     /// visual is off it).
     fn recover(&mut self) {
@@ -927,13 +934,6 @@ impl Renderer {
         if self.w <= 0 || self.h <= 0 {
             return false;
         }
-        #[cfg(feature = "bench")]
-        if self.lose_at.is_some_and(|t| std::time::Instant::now() >= t) {
-            self.lose_at = None;
-            if let Some(g) = self.gpu.as_mut() {
-                g.lose();
-            }
-        }
         if self.gpu.as_mut().is_some_and(|g| g.lost()) {
             self.recover();
         }
@@ -948,7 +948,6 @@ impl Renderer {
         let blend_params = fonts.blend;
         if self.gpu.is_some() {
             self.draw_gpu(&mut frame[..rows], fonts, cw, ch, def_fg, def_bg, full);
-            crate::presentlog::frame();
             self.frame = frame;
             return;
         }
@@ -1154,7 +1153,21 @@ impl Renderer {
         add!(self.text, t_text);
         if changed {
             mark!(t_blit);
-            gpu.draw(self.last_frame, full);
+            // Exercise loss during submission, after prepare() succeeded.
+            #[cfg(feature = "bench")]
+            if self.lose_at.is_some_and(|t| std::time::Instant::now() >= t) {
+                self.lose_at = None;
+                gpu.lose();
+            }
+            if gpu.draw(self.last_frame, full) {
+                crate::presentlog::frame();
+            } else {
+                // This may be the last output for a while. A full repaint
+                // retries the missing frame and checks for device loss.
+                unsafe {
+                    let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(HWND(self.hwnd as *mut _)), None, false);
+                }
+            }
             add!(self.blit, t_blit);
         }
     }
@@ -1177,6 +1190,19 @@ struct RowData {
     runs: Vec<(i32, i32, u32)>,
     fp: u64,
     action: Action,
+}
+
+#[test]
+fn failed_gpu_recreation_requests_the_first_gdi_frame() {
+    let mut r = Renderer::in_memory();
+    r.swapped = true;
+    r.losses = 2;
+    r.on_screen.push(Some(42));
+    let (tx, rx) = std::sync::mpsc::channel();
+    tx.send(Err(windows::Win32::Foundation::E_FAIL.into())).unwrap();
+    r.pending = Some(crate::gpu::Pending::Thread(rx));
+    assert!(r.gpu_ready(), "idle window needs a redraw on fallback");
+    assert!(!r.swapped && r.pending.is_none() && r.on_screen.is_empty());
 }
 
 #[test]
