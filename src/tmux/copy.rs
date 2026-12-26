@@ -105,7 +105,7 @@ impl Client {
         if c.stale {
             self.seed(id);
         } else if !c.pending.is_empty() {
-            p.term.write(&c.pending);
+            p.term.write_output(&c.pending, &mut p.rs);
         }
         self.changed = true;
         self.update_positions();
@@ -187,7 +187,7 @@ impl Client {
         }
         let pending = std::mem::take(&mut c.pending);
         p.term.scroll_to_bottom();
-        p.term.write(&pending);
+        p.term.write_output(&pending, &mut p.rs);
         c.cache.borrow_mut().clear();
         let g = TermGrid::new(&p.term, &c.cache);
         let hsize = copymode::Grid::hsize(&g);

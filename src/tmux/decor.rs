@@ -40,7 +40,7 @@ impl Client {
         let Some((l, active)) = self.current_layout() else { return (0, 0) };
         let Some((id, r)) = l.panes.iter().find(|(id, _)| Some(*id) == active) else { return (0, 0) };
         let Some(p) = self.panes.get(id) else { return (0, 0) };
-        let (x, y) = p.copy_cursor().unwrap_or_else(|| p.term.cursor());
+        let (x, y) = p.copy_cursor().unwrap_or_else(|| p.term.display_cursor(&p.rs));
         let off = |c: u16, size: u16, view: u16, old: u16| {
             // Keep a mouse selection steady. In copy mode only pan when
             // the cursor would leave the view.

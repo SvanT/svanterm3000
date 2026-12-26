@@ -82,7 +82,7 @@ const MOUSE_BUTTONS: [GhosttyMouseButton; 3] = [
 ];
 // Fires if a program holds the screen (synchronized output) for too long.
 const HOLD_TIMER: usize = 1;
-const HOLD_TIMEOUT_MS: u32 = 1000;
+const HOLD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
 // Gives the renderer's frame buffer back when no big frame came for a while.
 const TRIM_TIMER: usize = 2;
 // Make the glyphs of printable ASCII, letters and digits first, regular then
@@ -211,20 +211,17 @@ struct App {
     // Whether the current press goes to the program (mouse tracking) rather
     // than to local selection.
     reporting: bool,
-    // A program holds the screen (mode 2026): don't draw half a frame.
-    held: Rc<Cell<bool>>,
-    // When the current hold began, and whether HOLD_TIMER is running. The
+    // One timer across panes for synchronized output (mode 2026). The
     // timer stays armed across holds and checks the hold's age when it
     // fires: arming and killing it for every hold was two system calls per
     // tmux redraw (~6% of the UI thread's samples in a flood).
-    hold_since: Rc<Cell<Option<Instant>>>,
     hold_armed: Rc<Cell<bool>>,
     // A WM_APP_OUTPUT is queued: the ssh thread posts at most one.
     wake_pending: Arc<AtomicBool>,
     search_posted: bool,
     // Frame pacing: see request_draw.
     last_draw: Instant,
-    draw_due: bool,
+    draw_at: Option<Instant>,
     minimized: bool,
     frame: std::time::Duration,
     monitor: isize,
@@ -365,7 +362,7 @@ impl App {
     fn after_input(&mut self) {
         self.flush();
         self.advance_search();
-        if self.panes.changed() && !self.held.get() {
+        if self.panes.changed() {
             self.request_draw();
         }
     }
@@ -378,14 +375,15 @@ impl App {
         // vblank): try again shortly rather than block in Present, so input
         // and output keep being handled. Shown at the same vblank either way.
         if !full && !self.renderer.ready() {
-            self.draw_due = true;
-            pacer_schedule(Instant::now() + std::time::Duration::from_micros(500));
+            let retry = Instant::now() + std::time::Duration::from_micros(500);
+            self.draw_at = Some(retry);
+            pacer_schedule(retry);
             return;
         }
         #[cfg(feature = "bench")]
         crate::presentlog::mark_n("app-draw", self.hwnd.0 as u64);
         self.last_draw = Instant::now();
-        self.draw_due = false;
+        self.draw_at = None;
         self.last_hover_cell = None;
         #[cfg(feature = "bench")]
         let t0 = Instant::now();
@@ -466,9 +464,9 @@ impl App {
             }
             trace!(count(trace::DRAW_NOW));
             self.draw(false); // also does any draw already scheduled
-        } else if !self.draw_due {
+        } else if self.draw_at.is_none() {
             trace!(count(trace::DRAW_LATER));
-            self.draw_due = true;
+            self.draw_at = Some(next);
             pacer_schedule(next);
         }
     }
@@ -484,7 +482,7 @@ impl App {
             // and leave the process-wide video decoder running on battery.
             if IsIconic(self.hwnd).as_bool() {
                 self.minimized = true;
-                self.draw_due = false;
+                self.draw_at = None;
                 if self.renderer.blinking() {
                     let _ = KillTimer(Some(self.hwnd), CURSOR_TIMER);
                     self.renderer.stop_blinking();
@@ -588,13 +586,13 @@ impl App {
         }
         trace!(batch(waiting, started.elapsed()));
         if any {
-            trace!(count(if self.held.get() { trace::BATCH_HELD } else { trace::BATCH_FREE }));
+            trace!(count(if self.panes.active_pane().and_then(|id| self.panes.term(id)).is_some_and(|t| t.held()) { trace::BATCH_HELD } else { trace::BATCH_FREE }));
         }
         #[cfg(feature = "bench")]
         crate::presentlog::mark("parsed");
         self.flush();
         self.advance_search();
-        if self.panes.changed() && !self.held.get() {
+        if self.panes.changed() {
             self.request_draw();
             self.settled = self.panes.cursor();
         }
@@ -923,7 +921,7 @@ impl App {
             None
         };
         self.panes.set_hover(hover);
-        if self.panes.changed() && !self.held.get() {
+        if self.panes.changed() {
             self.request_draw();
         }
         if hover.is_some() {
@@ -1104,8 +1102,6 @@ impl App {
         self.events = at.events;
         self.generation = 0;
         self.wake_pending = at.wake_pending;
-        self.held = at.held;
-        self.hold_since = at.hold_since;
         self.hold_armed = at.hold_armed;
         self.buttons = 0;
         self.reporting = false;
@@ -1285,7 +1281,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             }
             WM_TIMER if wp.0 == CURSOR_TIMER => {
                 with_app(&mut |app| {
-                    if app.renderer.blinking() && !app.held.get() {
+                    if app.renderer.blinking() {
                         app.renderer.blink_tick();
                         app.request_draw();
                     }
@@ -1294,30 +1290,18 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             }
             WM_TIMER if wp.0 == HOLD_TIMER => {
                 with_app(&mut |app| {
-                    // Control mode: a pane held too long is drawn anyway.
-                    if app.panes.held_panes() {
+                    let now = Instant::now();
+                    let (expired, next) = app.panes.expire_holds(now);
+                    if let Some(at) = next {
+                        // Another pane started later, or Windows woke us early.
+                        let ms = (at - now).as_millis().max(1) as u32;
+                        SetTimer(Some(hwnd), HOLD_TIMER, ms, None);
+                    } else {
                         let _ = KillTimer(Some(hwnd), HOLD_TIMER);
-                        app.draw(false);
-                        return;
+                        app.hold_armed.set(false);
                     }
-                    // A hold that began later than the timer: wait out the rest.
-                    let left = app.hold_since.get().filter(|_| app.held.get()).map(|t| std::time::Duration::from_millis(HOLD_TIMEOUT_MS as u64).saturating_sub(t.elapsed()));
-                    match left {
-                        Some(left) if !left.is_zero() => {
-                            SetTimer(Some(hwnd), HOLD_TIMER, (left.as_millis() as u32).max(1), None);
-                        }
-                        // The hold lasted the whole timeout: draw anyway.
-                        Some(_) => {
-                            let _ = KillTimer(Some(hwnd), HOLD_TIMER);
-                            app.hold_armed.set(false);
-                            app.held.set(false);
-                            app.hold_since.set(None);
-                            app.draw(false);
-                        }
-                        None => {
-                            let _ = KillTimer(Some(hwnd), HOLD_TIMER);
-                            app.hold_armed.set(false);
-                        }
+                    if expired {
+                        app.draw(false);
                     }
                 });
                 LRESULT(0)
@@ -1463,14 +1447,10 @@ fn pacer_fire() {
     APPS.with(|a| {
         if let Ok(mut a) = a.try_borrow_mut() {
             for app in a.values_mut() {
-                if app.held.get() {
-                    // Mid synchronized update: the output that ends it asks
-                    // for a draw again (or the hold timer draws).
-                    if app.draw_due {
-                        trace!(count(trace::FIRE_HELD));
-                    }
-                    app.draw_due = false;
-                } else if app.draw_due {
+                let Some(at) = app.draw_at else { continue };
+                if at > Instant::now() {
+                    pacer_schedule(at);
+                } else {
                     app.draw(false);
                 }
             }
@@ -1626,8 +1606,6 @@ struct Attached {
     panes: Box<dyn panes::Panes>,
     events: Receiver<ssh::Event>,
     wake_pending: Arc<AtomicBool>,
-    held: Rc<Cell<bool>>,
-    hold_since: Rc<Cell<Option<Instant>>>,
     hold_armed: Rc<Cell<bool>>,
 }
 
@@ -1653,18 +1631,15 @@ unsafe fn attach(ssh: &ssh::Ssh, id: ssh::WindowId, h: isize, control: bool, exe
         wake: Box::new(move || wake_output(h, &wake_flag)),
     });
     let reply_ssh = ssh.clone();
-    let held = Rc::new(Cell::new(false));
-    let held_cb = held.clone();
-    let hold_since = Rc::new(Cell::new(None));
     let hold_armed = Rc::new(Cell::new(false));
-    let (since_cb, armed_cb) = (hold_since.clone(), hold_armed.clone());
+    let armed_cb = hold_armed.clone();
+    let on_hold = move |on: bool| {
+        if on && !armed_cb.replace(true) {
+            unsafe { SetTimer(Some(HWND(h as *mut _)), HOLD_TIMER, HOLD_TIMEOUT.as_millis() as u32, None) };
+        }
+    };
     let panes: Box<dyn panes::Panes> = if control {
-        let on_hold: Rc<dyn Fn(bool)> = Rc::new(move |on: bool| {
-            if on {
-                unsafe { SetTimer(Some(HWND(h as *mut _)), HOLD_TIMER, HOLD_TIMEOUT_MS, None) };
-            }
-        });
-        Box::new(tmux::Client::new(h, cols, rows, cell, on_hold))
+        Box::new(tmux::Client::new(h, cols, rows, cell, Rc::new(on_hold)))
     } else {
         let term = ghostty::Terminal::new(
             cols,
@@ -1673,20 +1648,14 @@ unsafe fn attach(ssh: &ssh::Ssh, id: ssh::WindowId, h: isize, control: bool, exe
                 reply: Box::new(move |d: &[u8]| reply_ssh.send(ssh::Command::Data(id, 0, d.to_vec()))),
                 clipboard_write: Box::new(move |text: &str| clipboard::set_text(HWND(h as *mut _), text)),
                 clipboard_read: Box::new(move || clipboard::get_text(HWND(h as *mut _))),
-                render_hold: Box::new(move |on: bool| {
-                    held_cb.set(on);
-                    since_cb.set(on.then(Instant::now));
-                    if on && !armed_cb.replace(true) {
-                        unsafe { SetTimer(Some(HWND(h as *mut _)), HOLD_TIMER, HOLD_TIMEOUT_MS, None) };
-                    }
-                }),
+                render_hold: Box::new(on_hold),
                 // tmux shows titles in its own pane borders.
                 title_changed: Box::new(|| {}),
             },
         );
         Box::new(direct::Direct::new(term, cols, rows, cell))
     };
-    Attached { panes, events: ev_rx, wake_pending, held, hold_since, hold_armed }
+    Attached { panes, events: ev_rx, wake_pending, hold_armed }
 }
 
 // A maximized window with its own terminal and shell on the shared connection.
@@ -1750,13 +1719,11 @@ unsafe fn init_window(hwnd: HWND, ssh: ssh::Ssh, id: ssh::WindowId, control: boo
                     mouse_point: (0, 0),
                     buttons: 0,
                     reporting: false,
-                    held: at.held,
-                    hold_since: at.hold_since,
                     hold_armed: at.hold_armed,
                     wake_pending: at.wake_pending,
                     search_posted: false,
                     last_draw: Instant::now(),
-                    draw_due: false,
+                    draw_at: None,
                     minimized: IsIconic(hwnd).as_bool(),
                     frame: refresh_interval(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)),
                     monitor: MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST).0 as isize,
@@ -1795,7 +1762,7 @@ fn mouse_modifiers_and_capture_loss() {
         commands.try_recv().unwrap();
         let mut app = APPS.with(|apps| apps.borrow_mut().remove(&(hwnd.0 as isize)).unwrap());
         app.cloaked = false;
-        app.held.set(true);
+        app.minimized = true;
         app.panes.feed("漢字abc\x1b[?1002h\x1b[?1006h".as_bytes());
         // Change only this test thread's keyboard state.
         let mut saved = [0; 256];
@@ -1835,7 +1802,7 @@ fn mouse_pipeline_cost() {
         let (ssh, _commands) = ssh::Ssh::test_channel();
         assert!(init_window(hwnd, ssh, 1, false, None));
         let mut app = APPS.with(|apps| apps.borrow_mut().remove(&(hwnd.0 as isize)).unwrap());
-        app.held.set(true); // time input alone
+        app.minimized = true; // time input alone
         let cw = app.fonts.cell_w;
         println!("{}x{} cells, {} pixels per column", app.cols, app.rows, cw);
         for line in ["plain text with no link", "see https://example.com/abc for details"] {
@@ -1868,7 +1835,7 @@ fn shortcut_without_wm_char_keeps_the_next_letter() {
         APPS.with(|apps| {
             let mut apps = apps.borrow_mut();
             let app = apps.get_mut(&key).unwrap();
-            app.held.set(true);
+            app.minimized = true;
             assert!(app.on_keydown(VK_TAB.0, GHOSTTY_MODS_CTRL as GhosttyMods));
             // Ctrl+Tab produces no WM_CHAR on Windows.
             assert!(!app.on_keydown(b'A' as u16, 0));
@@ -1907,7 +1874,7 @@ fn output_yields_and_resumes_in_order() {
             APPS.with(|apps| {
                 let mut apps = apps.borrow_mut();
                 let app = apps.get_mut(&key).unwrap();
-                app.held.set(true);
+                app.minimized = true;
                 app.on_output(std::time::Duration::ZERO);
                 assert_eq!(app.panes.cursor(), (x, 0));
             });
@@ -1916,6 +1883,37 @@ fn output_yields_and_resumes_in_order() {
         APPS.with(|apps| apps.borrow_mut().remove(&key));
         assert!(events.is_closed());
         DestroyWindow(hwnd).unwrap();
+    }
+}
+
+#[test]
+fn pacer_respects_each_window_deadline() {
+    unsafe {
+        let (ssh, _commands) = ssh::Ssh::test_channel();
+        let later = Instant::now() + std::time::Duration::from_secs(60);
+        let mut windows = Vec::new();
+        for id in 1..=2 {
+            let hwnd = CreateWindowExW(WS_EX_TOOLWINDOW, w!("STATIC"), w!("SVTEST-pace"), WS_POPUP, -32000, -32000, 800, 600, None, None, None, None).unwrap();
+            assert!(init_window(hwnd, ssh.clone(), id, false, None));
+            let before = APPS.with(|apps| {
+                let mut apps = apps.borrow_mut();
+                let app = apps.get_mut(&(hwnd.0 as isize)).unwrap();
+                app.renderer = render::Renderer::in_memory();
+                app.renderer.resize(800, 600);
+                app.draw_at = Some(if id == 1 { Instant::now() } else { later });
+                app.last_draw
+            });
+            windows.push((hwnd, before));
+        }
+        pacer_fire();
+        assert_eq!(PACER.with(|p| p.deadline.get()), Some(later));
+        for (i, (hwnd, before)) in windows.into_iter().enumerate() {
+            let app = APPS.with(|apps| apps.borrow_mut().remove(&(hwnd.0 as isize)).unwrap());
+            assert_eq!(app.draw_at, (i == 1).then_some(later));
+            assert_eq!(app.last_draw > before, i == 0);
+            DestroyWindow(hwnd).unwrap();
+        }
+        PACER.with(|p| p.deadline.set(None));
     }
 }
 
@@ -1936,7 +1934,7 @@ fn minimized_output_waits_for_restore_to_draw() {
             app.panes.feed(b"\x1b[5 q");
             app.draw(true);
             assert!(app.renderer.blinking());
-            app.draw_due = true;
+            app.draw_at = Some(Instant::now());
             app.last_draw
         });
         let _ = ShowWindow(hwnd, SW_SHOWMINNOACTIVE);
@@ -1948,7 +1946,7 @@ fn minimized_output_waits_for_restore_to_draw() {
             let mut apps = apps.borrow_mut();
             let app = apps.get_mut(&key).unwrap();
             assert_eq!(app.panes.cursor(), (4, 0));
-            assert!(!app.draw_due);
+            assert!(app.draw_at.is_none());
             app.draw(true);
             assert_eq!(app.last_draw, before);
             assert!(!app.renderer.blinking());

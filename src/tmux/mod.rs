@@ -41,9 +41,6 @@ use style::{Color, Style};
 use decor::{place, resolve};
 use keys::{char_key, parse_binding, special_key};
 use pane::apply_seed;
-/// A pane's program holding its screen (synchronized output) longer than
-/// this is drawn anyway.
-const HOLD_TIMEOUT: Duration = Duration::from_millis(1000);
 
 fn clipboard_set(hwnd: isize, text: &str) {
     crate::clipboard::set_text(windows::Win32::Foundation::HWND(hwnd as *mut _), text);
@@ -61,8 +58,6 @@ pub struct Pane {
     // Drop output until the latest capture (which includes it) comes back.
     seeding: Option<u64>,
     seed: Seed,
-    // Since when its program holds the screen (mode 2026).
-    held: Rc<StdCell<Option<Instant>>>,
     // Its pane-border-format, expanded.
     title: String,
     pub gesture: ghostty::SelectionGesture,
@@ -535,10 +530,10 @@ impl Client {
                 return;
             }
             if p.seeding.is_none() {
-                p.term.write(data);
+                let visible = p.term.write_output(data, &mut p.rs);
                 // A smaller client may see only some of the splits. The
                 // active pane's cursor can pan the view, even from outside.
-                if !self.changed {
+                if visible && !self.changed {
                     self.changed = self.active_pane() == Some(pane) || self.pane_rect(pane).is_some();
                 }
             }
@@ -1056,7 +1051,6 @@ impl Panes for Client {
             let (sx, sy) = pl.first();
             let is_active = active == Some(*id);
             let hover = hover.filter(|h| h.0 == *id && h.1 >= sy && h.1 - sy < pl.view.h).map(|(_, row, a, b)| (pl.view.y + row - sy, a, b));
-            let frozen = p.held.get().is_some_and(|t| t.elapsed() < HOLD_TIMEOUT);
             let mut marks = Vec::new();
             if let Some(c) = p.copy.as_ref() {
                 let g = TermGrid::new(&p.term, &c.cache);
@@ -1096,7 +1090,6 @@ impl Panes for Client {
                 fg: if is_active { fg_act } else { fg_in },
                 bg: if is_active { bg_act } else { bg_in },
                 cursor: is_active && !prompt && !in_copy,
-                frozen,
                 hover,
                 marks,
             });
@@ -1115,7 +1108,7 @@ impl Panes for Client {
         }
         let Some(active) = self.active_pane() else { return (0, 0) };
         let Some(pl) = self.pane_rect(active) else { return (0, 0) };
-        let (x, y) = self.panes.get(&active).map_or((0, 0), |p| p.term.cursor());
+        let (x, y) = self.panes.get(&active).map_or((0, 0), |p| p.term.display_cursor(&p.rs));
         ((pl.x + x as i32).max(0) as u16, (pl.y + y as i32).max(0) as u16)
     }
 
@@ -1190,8 +1183,8 @@ impl Panes for Client {
         }
     }
 
-    fn held_panes(&self) -> bool {
-        self.panes.values().any(|p| p.held.get().is_some())
+    fn expire_holds(&mut self, now: Instant) -> (bool, Option<Instant>) {
+        Terminal::expire_holds(self.panes.values_mut().map(|p| &mut p.term), now)
     }
 
     fn can_scroll(&self, id: u32) -> bool {

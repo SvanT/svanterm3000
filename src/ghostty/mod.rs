@@ -6,6 +6,7 @@ pub mod bindings;
 use bindings::*;
 use std::ffi::c_void;
 use std::ptr::null_mut;
+use std::time::Instant;
 
 #[link(name = "ghostty-vt")]
 unsafe extern "C" {}
@@ -47,11 +48,18 @@ pub struct Effects {
 pub struct Terminal {
     raw: GhosttyTerminal,
     // Boxed so the pointer handed to C stays put.
-    _effects: Box<Effects>,
+    callbacks: Box<Callbacks>,
+}
+
+struct Callbacks {
+    effects: Effects,
+    hold_until: Option<Instant>,
+    // Borrowed only for the synchronous call in write_output.
+    snapshot: GhosttyRenderState,
 }
 
 fn effects<'a>(userdata: *mut c_void) -> &'a mut Effects {
-    unsafe { &mut *(userdata as *mut Effects) }
+    unsafe { &mut (*(userdata as *mut Callbacks)).effects }
 }
 
 unsafe extern "C" fn write_pty(_t: GhosttyTerminal, userdata: *mut c_void, data: *const u8, len: usize) {
@@ -63,8 +71,15 @@ unsafe extern "C" fn xtversion(_t: GhosttyTerminal, _userdata: *mut c_void) -> G
     GhosttyString { ptr: V.as_ptr(), len: V.len() }
 }
 
-unsafe extern "C" fn render_hold(_t: GhosttyTerminal, userdata: *mut c_void, held: bool) {
-    (effects(userdata).render_hold)(held);
+unsafe extern "C" fn render_hold(t: GhosttyTerminal, userdata: *mut c_void, held: bool) {
+    let cb = unsafe { &mut *(userdata as *mut Callbacks) };
+    cb.hold_until = held.then(|| Instant::now() + crate::HOLD_TIMEOUT);
+    // The next update can start in the very same write that finished
+    // the last one. Snapshot the complete screen before parsing continues.
+    if held && !cb.snapshot.is_null() {
+        unsafe { ghostty_render_state_update(cb.snapshot, t) };
+    }
+    (cb.effects.render_hold)(held);
 }
 
 unsafe extern "C" fn title_changed(_t: GhosttyTerminal, userdata: *mut c_void) {
@@ -129,8 +144,8 @@ impl Terminal {
         unsafe {
             let mut raw = null_mut();
             assert_eq!(ghostty_terminal_new(std::ptr::null(), &mut raw, cols, rows), GhosttyResult_GHOSTTY_SUCCESS);
-            let mut effects = Box::new(effects);
-            let ud = &mut *effects as *mut Effects as *mut c_void;
+            let mut callbacks = Box::new(Callbacks { effects, hold_until: None, snapshot: null_mut() });
+            let ud = &mut *callbacks as *mut Callbacks as *mut c_void;
             let set = |opt: GhosttyTerminalOption, v: *const c_void| {
                 assert_eq!(ghostty_terminal_set(raw, opt, v), GhosttyResult_GHOSTTY_SUCCESS, "terminal option {opt}");
             };
@@ -151,7 +166,7 @@ impl Terminal {
             // the widths disagree with tmux and lines after such emoji shift.
             let grapheme = GhosttyTerminalModeConfig { mode: 2027, value: true }; // DEC private mode 2027
             set(GhosttyTerminalOption_GHOSTTY_TERMINAL_OPT_MODE_DEFAULT, &grapheme as *const GhosttyTerminalModeConfig as *const c_void);
-            let t = Terminal { raw, _effects: effects };
+            let t = Terminal { raw, callbacks };
             t.set_xterm_js_colors();
             t
         }
@@ -182,6 +197,17 @@ impl Terminal {
             ghostty_terminal_get(self.raw, GhosttyTerminalData_GHOSTTY_TERMINAL_DATA_CURSOR_Y, &mut y as *mut _ as *mut c_void);
         }
         (x, y)
+    }
+
+    // A partial frame must not pan the view or count as a key echo.
+    pub fn display_cursor(&self, rs: &RenderState) -> (u16, u16) {
+        if self.held() {
+            let cursor = rs.cursor();
+            if cursor.viewport_has_value {
+                return (cursor.viewport_x, cursor.viewport_y);
+            }
+        }
+        self.cursor()
     }
 
     pub fn mouse_tracking(&self) -> bool {
@@ -316,6 +342,35 @@ impl Terminal {
 
     pub fn write(&mut self, data: &[u8]) {
         unsafe { ghostty_terminal_vt_write(self.raw, data.as_ptr(), data.len()) }
+    }
+
+    /// True if this write can change the visible screen.
+    pub fn write_output(&mut self, data: &[u8], rs: &mut RenderState) -> bool {
+        let before = self.callbacks.hold_until;
+        self.callbacks.snapshot = rs.raw;
+        self.write(data);
+        self.callbacks.snapshot = null_mut();
+        !self.held() || before != self.callbacks.hold_until
+    }
+
+    pub fn held(&self) -> bool {
+        self.callbacks.hold_until.is_some()
+    }
+
+    pub fn expire_holds<'a>(terms: impl Iterator<Item = &'a mut Terminal>, now: Instant) -> (bool, Option<Instant>) {
+        let mut expired = false;
+        let mut next = None;
+        for term in terms {
+            if let Some(at) = term.callbacks.hold_until {
+                if at <= now {
+                    term.callbacks.hold_until = None;
+                    expired = true;
+                } else {
+                    next = Some(at.min(next.unwrap_or(at)));
+                }
+            }
+        }
+        (expired, next)
     }
 
     pub fn resize(&mut self, cols: u16, rows: u16, cell_w: u32, cell_h: u32) {
@@ -483,6 +538,13 @@ impl RenderState {
             assert_eq!(ghostty_render_state_row_cells_new(std::ptr::null(), &mut cells), GhosttyResult_GHOSTTY_SUCCESS);
             RenderState { raw, rows, cells }
         }
+    }
+
+    pub fn cursor(&self) -> GhosttyRenderStateCursor {
+        let mut cursor: GhosttyRenderStateCursor = unsafe { std::mem::zeroed() };
+        cursor.size = std::mem::size_of::<GhosttyRenderStateCursor>();
+        self.get(GhosttyRenderStateData_GHOSTTY_RENDER_STATE_DATA_CURSOR, &mut cursor);
+        cursor
     }
 
     pub fn get<T>(&self, key: GhosttyRenderStateData, out: &mut T) -> GhosttyResult {
@@ -710,6 +772,26 @@ mod tests {
     fn term(cols: u16, rows: u16) -> Terminal {
         let effects = Effects { reply: Box::new(|_| {}), clipboard_write: Box::new(|_| {}), clipboard_read: Box::new(|| None), render_hold: Box::new(|_| {}), title_changed: Box::new(|| {}) };
         Terminal::new(cols, rows, effects)
+    }
+
+    #[test]
+    fn synchronized_output_releases_on_timeout_resize_and_reset() {
+        let mut t = term(20, 6);
+        let mut rs = RenderState::new();
+        t.write_output(b"A\x1b[?2026hB", &mut rs);
+        assert_eq!(t.display_cursor(&rs), (1, 0));
+        assert!(!t.write_output(b"C", &mut rs));
+        assert_eq!(t.cursor(), (3, 0));
+        let now = Instant::now() + crate::HOLD_TIMEOUT;
+        assert_eq!(Terminal::expire_holds(std::iter::once(&mut t), now), (true, None));
+        assert_eq!(t.display_cursor(&rs), (3, 0));
+        assert!(t.write_output(b"D", &mut rs));
+        t.write_output(b"\x1b[?2026l\x1b[?2026hE", &mut rs);
+        assert_eq!(t.display_cursor(&rs), (4, 0));
+        t.resize(21, 6, 8, 16);
+        assert!(!t.held());
+        t.write_output(b"\x1b[?2026hF\x1bc", &mut rs);
+        assert!(!t.held());
     }
 
     #[test]

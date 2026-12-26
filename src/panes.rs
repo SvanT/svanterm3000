@@ -158,11 +158,8 @@ pub trait Panes {
     /// Uploaded files' paths (quoted, space-separated) into the active pane.
     fn paste_uploaded(&mut self, paths: &str);
 
-    /// A pane's program holds its screen (control mode; a direct terminal's
-    /// hold is the window's): HOLD_TIMER draws it when the wait runs out.
-    fn held_panes(&self) -> bool {
-        false
-    }
+    /// Release overdue synchronized updates and return the next deadline.
+    fn expire_holds(&mut self, now: std::time::Instant) -> (bool, Option<std::time::Instant>);
 
     /// The link under the mouse, to underline.
     fn set_hover(&mut self, hover: Option<Hover>);

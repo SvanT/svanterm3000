@@ -3,10 +3,7 @@
 // when copy mode needs it.
 use crate::ghostty::{self, RenderState, Terminal};
 use crate::panes::Panes;
-use std::cell::Cell as StdCell;
 use std::collections::HashSet;
-use std::rc::Rc;
-use std::time::Instant;
 use super::{Client, Pane, Req, Seed, SeedPart, clipboard_set, reply_lines};
 
 impl Pane {
@@ -65,8 +62,7 @@ impl Client {
 
     pub(super) fn new_pane(&self, size: (u16, u16)) -> Pane {
         let h = self.hwnd;
-        let held: Rc<StdCell<Option<Instant>>> = Rc::new(StdCell::new(None));
-        let (held_cb, on_hold) = (held.clone(), self.on_hold.clone());
+        let on_hold = self.on_hold.clone();
         let osc_copy = self.osc_copy.clone();
         let title_set = self.title_set.clone();
         let mut term = Terminal::new(
@@ -85,10 +81,7 @@ impl Client {
                     }
                 }),
                 clipboard_read: Box::new(|| None),
-                render_hold: Box::new(move |on: bool| {
-                    held_cb.set(on.then(Instant::now));
-                    on_hold(on);
-                }),
+                render_hold: Box::new(move |on| on_hold(on)),
                 title_changed: Box::new(move || title_set.set(true)),
             },
         );
@@ -101,7 +94,6 @@ impl Client {
             recent: 0,
             pausing: false,
             seed: Seed::default(),
-            held,
             title: String::new(),
             gesture: ghostty::SelectionGesture::new(),
             history: false,
@@ -323,6 +315,8 @@ pub(super) fn apply_seed(p: &mut Pane, state: &str, cell: (u32, u32), history: b
 mod tests {
     use super::*;
     use crate::panes::CopyMouse;
+    use std::rc::Rc;
+    use std::time::Instant;
 
     fn client() -> Client {
         let mut c = Client::new(0, 10, 7, (8, 16), Rc::new(|_| {}));
@@ -599,6 +593,15 @@ mod tests {
         assert_eq!(r.cell(4, 2), (9, 5));
         assert!(c.pane_at(4, 2).is_some());
 
+        c.feed(b"%output %1 \\033[?2026h\\033[H\n");
+        drop(c.scene());
+        assert_eq!(c.pane_rect(1).unwrap().first(), (5, 3));
+        c.feed(b"%output %1 \\033[?2026l\n");
+        drop(c.scene());
+        assert_eq!(c.pane_rect(1).unwrap().first(), (0, 0));
+        c.feed(b"%output %1 \\033[6;9H\n");
+        drop(c.scene());
+
         c.panes.get_mut(&1).unwrap().history = true;
         c.enter_copy(1, "");
         c.copy_command(1, "cursor-left", &[], false, Some(2));
@@ -608,6 +611,60 @@ mod tests {
         c.exit_copy(1);
         drop(c.scene());
         assert_eq!(c.pane_rect(1).unwrap().first(), (5, 3));
+    }
+
+    #[test]
+    fn synchronized_frames_survive_split_reads_and_back_to_back_updates() {
+        let mut c = client();
+        c.resize(21, 7, (8, 16));
+        c.panes.insert(2, c.new_pane((10, 6)));
+        c.reply(Req::Windows, false, b"@0 1 %1 abcd,21x6,0,0{10x6,0,0,1,10x6,11,0,2}\n".to_vec());
+        let mut fonts = crate::font::Fonts::new(144, None).unwrap();
+        let mut r = crate::render::Renderer::in_memory();
+        r.resize(21 * fonts.cell_w, 7 * fonts.cell_h);
+        let mut draw = |c: &mut Client, full| {
+            r.draw_scene(&mut c.scene(), &mut fonts, full);
+            r.read().unwrap()
+        };
+        // Reference frames with the cursor hidden so only text changes.
+        c.feed(b"%output %1 \\033[?25l\n%output %2 X\n");
+        let x = draw(&mut c, true);
+        c.feed(b"%output %1 A\n");
+        let a = draw(&mut c, true);
+        c.feed(b"%output %1 \\033[2;1HB\\033[3;1HC\n");
+        let abc = draw(&mut c, true);
+        assert!(x != a && a != abc);
+        c.feed(b"%output %1 \\033[2J\\033[H\n%output %2 \\033[2J\\033[H\n");
+        draw(&mut c, true);
+        for byte in b"%output %1 \\033[?20\n%output %1 26hA\n" {
+            c.feed(std::slice::from_ref(byte));
+        }
+        c.feed(b"%output %2 X\n");
+        assert!(draw(&mut c, false) == x);
+        c.feed(b"%output %1 \\033[2;1H\n");
+        assert!(!c.changed());
+        assert!(draw(&mut c, true) == x);
+        c.feed(b"%output %1 \\033[?2026l\\033[?2026hB\n");
+        assert!(c.changed());
+        assert!(draw(&mut c, false) == a);
+        c.feed(b"%output %1 \\033[?2026l\n%output %1 \\033[?2026h\\033[3;1HC\\033[?2026l\n");
+        assert!(draw(&mut c, false) == abc);
+    }
+
+    #[test]
+    fn synchronized_panes_expire_independently() {
+        let mut c = client();
+        c.panes.insert(2, c.new_pane((10, 6)));
+        c.feed(b"%output %1 \\033[?2026hA\n");
+        let (expired, first) = c.expire_holds(Instant::now());
+        assert!(!expired);
+        let first = first.unwrap();
+        c.feed(b"%output %2 \\033[?2026hB\n");
+        assert_eq!(c.expire_holds(first - std::time::Duration::from_millis(1)), (false, Some(first)));
+        let (expired, second) = c.expire_holds(first);
+        assert!(expired && !c.panes[&1].term.held() && c.panes[&2].term.held());
+        assert_eq!(c.expire_holds(second.unwrap()), (true, None));
+        assert!(!c.panes[&2].term.held());
     }
 
     #[test]

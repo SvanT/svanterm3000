@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 struct Trace {
     // Per key: pressed, echo arrived, echo drawn.
     keys: Vec<(Instant, Option<Instant>, Option<Instant>)>,
-    counts: [u64; 7],
+    counts: [u64; NAMES.len()],
     // Output parsed (bytes, time), from the first chunk to the last.
     bytes: u64,
     chunks: u64,
@@ -37,11 +37,10 @@ fn unix_ms() -> u128 {
 pub const DRAW: usize = 0;
 pub const DRAW_NOW: usize = 1;
 pub const DRAW_LATER: usize = 2;
-pub const FIRE_HELD: usize = 3;
-pub const BATCH_HELD: usize = 4;
-pub const BATCH_FREE: usize = 5;
-pub const ECHO: usize = 6;
-const NAMES: [&str; 7] = ["draws", "drawn at once", "scheduled", "scheduled draws dropped (held)", "output batches ending held", "output batches ending free", "drawn at once as an echo"];
+pub const BATCH_HELD: usize = 3;
+pub const BATCH_FREE: usize = 4;
+pub const ECHO: usize = 5;
+const NAMES: [&str; 6] = ["draws", "drawn at once", "scheduled", "output batches ending held", "output batches ending free", "drawn at once as an echo"];
 
 thread_local! {
     static T: RefCell<Trace> = RefCell::new(Trace::default());

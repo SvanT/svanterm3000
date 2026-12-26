@@ -39,8 +39,11 @@ impl Panes for Direct {
     fn feed(&mut self, data: &[u8]) {
         #[cfg(feature = "bench")]
         crate::trace::output(data);
-        self.term.write(data);
-        self.changed = true;
+        self.changed |= self.term.write_output(data, &mut self.rs);
+    }
+
+    fn expire_holds(&mut self, now: std::time::Instant) -> (bool, Option<std::time::Instant>) {
+        Terminal::expire_holds(std::iter::once(&mut self.term), now)
     }
 
     fn started(&mut self) {
@@ -69,12 +72,12 @@ impl Panes for Direct {
     fn scene(&mut self) -> Scene<'_> {
         self.changed = false;
         let hover = self.hover.map(|(_, row, a, b)| (row, a, b));
-        let view = PaneView { term: &self.term, rs: &mut self.rs, x: 0, y: 0, w: self.cols, h: self.rows, sx: 0, sy: 0, fg: None, bg: None, cursor: true, frozen: false, hover, marks: Vec::new() };
+        let view = PaneView { term: &self.term, rs: &mut self.rs, x: 0, y: 0, w: self.cols, h: self.rows, sx: 0, sy: 0, fg: None, bg: None, cursor: true, hover, marks: Vec::new() };
         Scene { cols: self.cols, rows: self.rows, panes: vec![view], decor: &[], decor_dirty: &mut [], cursor: None, fill: None }
     }
 
     fn cursor(&self) -> (u16, u16) {
-        self.term.cursor()
+        self.term.display_cursor(&self.rs)
     }
 
     fn pane_at(&self, col: u16, row: u16) -> Option<(u32, Place)> {

@@ -412,7 +412,7 @@ impl Renderer {
     #[cfg(any(test, feature = "bench"))]
     pub fn draw(&mut self, term: &Terminal, rs: &mut RenderState, fonts: &mut Fonts, hover: Option<(u16, u16, u16)>, full: bool) {
         let (cols, rows) = term.size();
-        let view = PaneView { term, rs, x: 0, y: 0, w: cols, h: rows, sx: 0, sy: 0, fg: None, bg: None, cursor: true, frozen: false, hover, marks: Vec::new() };
+        let view = PaneView { term, rs, x: 0, y: 0, w: cols, h: rows, sx: 0, sy: 0, fg: None, bg: None, cursor: true, hover, marks: Vec::new() };
         let mut scene = Scene { cols, rows, panes: vec![view], decor: &[], decor_dirty: &mut [], cursor: None, fill: None };
         self.draw_scene(&mut scene, fonts, full);
     }
@@ -463,12 +463,13 @@ impl Renderer {
                     crate::presentlog::mark("atlas-reset");
                 }
             }
-            // Snapshot each pane (not one whose program holds its screen).
+            // A held pane already has a snapshot from the start of the hold.
+            // Its completed rows may still be waiting for this draw.
             let mut infos: Vec<(GhosttyRenderStateDirty, GhosttyRenderStateColors)> = Vec::with_capacity(scene.panes.len());
             let mut cur = scene.cursor.map(|(x, y)| Cursor::new(x, y, GhosttyCursorStyle_GHOSTTY_CURSOR_STYLE_BLOCK, self.focused));
             let mut blinking = None;
             for p in scene.panes.iter_mut() {
-                if !p.frozen && ghostty_render_state_update(p.rs.raw, p.term.raw()) != GhosttyResult_GHOSTTY_SUCCESS {
+                if !p.term.held() && ghostty_render_state_update(p.rs.raw, p.term.raw()) != GhosttyResult_GHOSTTY_SUCCESS {
                     infos.push((GhosttyRenderStateDirty_GHOSTTY_RENDER_STATE_DIRTY_FALSE, std::mem::zeroed()));
                     continue;
                 }
@@ -478,9 +479,7 @@ impl Renderer {
                 colors.size = std::mem::size_of::<GhosttyRenderStateColors>();
                 p.rs.get(GhosttyRenderStateData_GHOSTTY_RENDER_STATE_DATA_COLORS, &mut colors);
                 if p.cursor && cur.is_none() {
-                    let mut cursor: GhosttyRenderStateCursor = std::mem::zeroed();
-                    cursor.size = std::mem::size_of::<GhosttyRenderStateCursor>();
-                    p.rs.get(GhosttyRenderStateData_GHOSTTY_RENDER_STATE_DATA_CURSOR, &mut cursor);
+                    let cursor = p.rs.cursor();
                     if cursor.visible && cursor.viewport_has_value {
                         let x = cursor.viewport_x.saturating_sub(cursor.wide_tail as u16);
                         let y = cursor.viewport_y;
@@ -492,7 +491,6 @@ impl Renderer {
                         }
                     }
                 }
-                let dirty = if p.frozen { GhosttyRenderStateDirty_GHOSTTY_RENDER_STATE_DIRTY_FALSE } else { dirty };
                 // A whole window changed: nothing on screen can be trusted.
                 if dirty == GhosttyRenderStateDirty_GHOSTTY_RENDER_STATE_DIRTY_FULL && p.x == 0 && p.y == 0 && p.w as usize >= cols && p.h as usize >= rows {
                     full = true;
@@ -701,9 +699,7 @@ impl Renderer {
 
             self.finish(frame, rows, fonts, full, def_fg, fill);
             for p in scene.panes.iter() {
-                if !p.frozen {
-                    ghostty_render_state_clean(p.rs.raw);
-                }
+                ghostty_render_state_clean(p.rs.raw);
             }
             scene.decor_dirty.iter_mut().for_each(|d| *d = false);
             self.prev_cursor = cur;
@@ -731,8 +727,6 @@ pub struct PaneView<'a> {
     pub bg: Option<u32>,
     /// Its cursor is the window's (the active pane).
     pub cursor: bool,
-    /// Keep showing what was last drawn (its program holds the screen).
-    pub frozen: bool,
     /// The link under the mouse: window row, pane columns (inclusive).
     pub hover: Option<(u16, u16, u16)>,
     /// Cells in other colors (copy mode), in the terminal's view, sorted by row.
