@@ -10,6 +10,8 @@ screen.
     python tools/ctlcheck/check.py --resize
     python tools/ctlcheck/check.py --multi
     python tools/ctlcheck/check.py --input
+    python tools/ctlcheck/check.py --drag
+    python tools/ctlcheck/check.py --bindings
 
 Writes a report and each difference's details to tools/ctlcheck/out/ (not
 in git). No window takes focus; nothing touches tmux session main or the
@@ -879,6 +881,146 @@ def input_checks(name, rdir, hwnd, app_dump, report, env):
     return failed
 
 
+def drag_checks(t, hwnd, app_dump, report):
+    """Drive the Windows mouse path. Check both the server and the displayed layout."""
+    send = user32.SendMessageW
+    send.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    panes = app_dump()
+    cw, ch = panes["0"]["cell"]
+    cols, rows = panes["0"]["grid"]
+    tabs = [(x, rows-1) for x in (1, 7, 12)]
+    failed = 0
+
+    def mouse(msg, point):
+        x, y = point
+        send(hwnd, msg, int(msg in (0x201, 0x200)), ((y * ch + 1) << 16) | (x * cw + 1))
+
+    def drag(start, end, via=None):
+        mouse(0x201, start)
+        if via:
+            mouse(0x200, via)
+        mouse(0x202, end)
+
+    def title(pid):
+        p = panes[pid]
+        return p["left"] + 3, p["top"] - 1
+
+    def check(label, ids, test=lambda p: True, order=None):
+        nonlocal failed, panes
+        lines = remote(f"sleep .15; {t} list-windows -F '#{{window_id}}'; "
+                       f"{t} list-panes -F '#{{pane_id}} #{{pane_left}} #{{pane_top}} #{{pane_width}} #{{pane_height}}'").splitlines()
+        windows = [s for s in lines if s.startswith("@")]
+        layout = {s[1:].split()[0]: list(map(int, s.split()[1:])) for s in lines if s.startswith("%")}
+        panes = app_dump()
+        shown = {i: [p["left"], p["top"], p["w"], p["h"]] for i, p in panes.items()}
+        ok = layout == shown and set(ids) == set(shown) and test(panes) and (order is None or order == windows)
+        failed += not ok
+        report.append(("same " if ok else "DIFF ") + label + ("" if ok else f": {layout=} {shown=} {windows=}"))
+        print(report[-1], flush=True)
+
+    check("initial panes", "012")
+    drag(tabs[0], tabs[2], tabs[1])
+    check("reorder across sparse indices", "012", order=["@1", "@2", "@0"])
+    drag(tabs[2], tabs[0], tabs[0])
+    check("restore tab order", "012", order=["@0", "@1", "@2"])
+    x = panes["0"]["w"]
+    drag((x, 4), (x+4, 4), (x+2, 4))
+    check("border ends at release cell", "012", lambda p: p["0"]["w"] == x+4)
+    x = panes["0"]["w"]
+    y = panes["2"]["top"] - 1
+    drag((x, y), (x-2, y+1), (x-2, y+1))
+    check("corner moves both borders", "012", lambda p: p["0"]["w"] == x-2 and p["2"]["top"] == y+2)
+    for action in ("cancel", "detach"):
+        mouse(0x201, title("2"))
+        mouse(0x200, (4, 3))
+        if action == "cancel":
+            send(hwnd, 0x1f, 0, 0)
+        else:
+            remote(f"{t} detach-client -s cc")
+            time.sleep(2)
+        mouse(0x202, (4, 3))
+        check(action + " discards pane drop", "012", lambda p: p["2"]["left"] > 0)
+
+    drag(title("2"), (8, 1))
+    check("move pane above left pane", "012", lambda p: p["2"]["left"] == 0 and p["2"]["top"] < p["0"]["top"])
+    drag(title("2"), tabs[1], tabs[1])
+    check("move pane to tab", "23")
+    drag(title("2"), (cols-1, rows-1), (cols-1, rows-1))
+    check("break pane into a window", "2")
+    drag(tabs[0], tabs[0])
+    check("select tab", "01")
+    # Window indices are local to the session. A pending drag must not
+    # reorder unrelated windows with the same indices in the new session.
+    remote(f"{t} new-session -ds other 'exec sleep 300' && {t} new-window -dt other:2 'exec sleep 300'")
+    mouse(0x201, tabs[0])
+    mouse(0x200, tabs[1])
+    remote(f"sleep .1; {t} switch-client -t other")
+    time.sleep(.25)
+    mouse(0x202, tabs[1])
+    check("session switch cancels tab drag", "5", order=["@4", "@5"])
+    return failed
+
+
+def binding_checks(t, rdir, hwnd, app_dump, report):
+    """Send identical keys to control and normal tmux. Compare both raw PTYs."""
+    send = user32.SendMessageW
+    send.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    prefix, second = "\x02", "\x01"
+    up, down, left, right, f1, f4, f5 = 0x26, 0x28, 0x25, 0x27, 0x70, 0x73, 0x74
+    cases = [
+        ("prefix twice", prefix, prefix),
+        ("repeated arrows", prefix, up, up, down),
+        ("second prefix and mixed repeats", second, "zz", up),
+        ("unbound function key ends repeat", prefix, up, f5, "z", down),
+        ("repeat expires", prefix, up, .65, up),
+        ("custom table", prefix, "p", f1),
+        ("repeat in custom table", prefix, "p", up, down, up),
+        ("unbound custom key", prefix, "p", f5, up),
+        ("rapid pane switch", prefix, "px", up, "right", prefix, left, "left"),
+        ("repeat pane switch", prefix, right, left, "back"),
+        ("reload binding", prefix, "r", .35, f4),
+        ("unbind from prompt", prefix, ":unbind -n F4\r", .35, f4),
+    ]
+
+    def run():
+        for _, *keys in cases:
+            for key in [*keys, "|"]:
+                if isinstance(key, float):
+                    time.sleep(key)
+                elif isinstance(key, int):
+                    send(hwnd, 0x8007, key, 0)
+                else:
+                    for c in key:
+                        send(hwnd, 0x102, ord(c), 0)
+        data = remote("sleep .3; " + "; ".join(
+            f"od -An -v -tx1 {rdir}/keys{i}; echo END; : > {rdir}/keys{i}" for i in (0, 1)))
+        left_bytes, right_bytes = (bytes.fromhex(s) for s in data.split("END")[:2])
+        chunks = left_bytes.split(b"|")
+        if len(chunks) != len(cases) + 1 or chunks[-1]:
+            raise RuntimeError(f"lost an input delimiter: {left_bytes=}, {right_bytes=}")
+        return chunks[:-1] + [right_bytes]
+
+    control = run()
+    remote(f"{t} unbind -qn F4; {t} select-pane -t %0")
+    send(hwnd, 0x8004, 0, 0)
+    for _ in range(30):
+        if len(app_dump()) == 1 and remote(f"{t} list-clients -F '#{{client_control_mode}}'").strip() == "0":
+            break
+        time.sleep(.15)
+    else:
+        raise RuntimeError("normal tmux client did not attach")
+    normal = run()
+    if normal[1] != b"UUD" or normal[-1] != b"\x1b[Aright":
+        raise RuntimeError(f"unexpected native tmux input: {normal!r}")
+    failed = 0
+    for i, (label, *_) in enumerate(cases + [("other pane input",)]):
+        got, want = control[i], normal[i]
+        failed += got != want
+        report.append("same " + label if got == want else f"DIFF {label}: native {want!r}, control {got!r}")
+        print(report[-1], flush=True)
+    return failed
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--exe", default=os.path.join(ROOT, "target", "release", "svanterm3000.exe"))
@@ -889,6 +1031,8 @@ def main():
     ap.add_argument("--resize", action="store_true", help="resize the Windows client with three live panes")
     ap.add_argument("--multi", action="store_true", help="check two differently sized clients on one session")
     ap.add_argument("--input", action="store_true", help="check keys, pastes, mouse reports and selection in tmux panes")
+    ap.add_argument("--drag", action="store_true", help="drag borders, pane titles and tabs")
+    ap.add_argument("--bindings", action="store_true", help="compare control-mode bindings with a normal tmux client")
     ap.add_argument("--recheck", action="store_true", help="compare the saved differences in out/ again (after changing this script)")
     ap.add_argument("--replay", action="store_true", help="the scenarios straight into tmux and libghostty-vt, no window: do they mean the same?")
     ap.add_argument("--probe", metavar="BYTES", help="what tmux and the app each make of these bytes (escapes as in Python: \x1b[3g)")
@@ -934,7 +1078,7 @@ def main():
                 print(f"{state} {scen} {seed} {cols}x{rows}" + ("".join("\n  " + d for d in detail) if state == "DIFF" else ""), flush=True)
         return
     name = f"svbench-ctl{uuid.uuid4().hex[:12]}"
-    mode = next((k for k in ("multi", "input", "resize", "lifecycle") if getattr(args, k)), "")
+    mode = next((k for k in ("multi", "input", "resize", "lifecycle", "drag", "bindings") if getattr(args, k)), "")
     out = os.path.join(HERE, "out", mode)
     os.makedirs(out, exist_ok=True)
     for f in os.listdir(out):
@@ -948,7 +1092,16 @@ def main():
     remote(f"mkdir -p {rdir}")
     scp(os.path.join(HERE, "gen.py"), os.path.join(HERE, "cap.py"), f"{HOST}:{rdir}/")
     t = f"tmux -L {name}"
-    if args.input:
+    if args.bindings:
+        remote(f"{t} -f /dev/null new-session -d -s cc 'stty raw -echo; exec cat >> {rdir}/keys0' && "
+               f"{t} split-window -hd -t cc 'stty raw -echo; exec cat >> {rdir}/keys1' && "
+               f"{t} set -g assume-paste-time 0 && {t} set -g repeat-time 400 && {t} set -g prefix2 C-a && "
+               f"{t} bind -r Up send-keys -l U && {t} bind -r Down send-keys -l D && "
+               f"{t} bind -r z send-keys -l Z && {t} bind p switch-client -T other && "
+               f"{t} bind -T other F1 send-keys -l F && {t} bind -T other x select-pane -R && "
+               f"{t} bind -r -T other Up send-keys -l A && {t} bind -r -T other Down send-keys -l B && "
+               f"echo 'bind-key -n F4 send-keys -l R' > {rdir}/reload && {t} bind r source-file {rdir}/reload")
+    elif args.input:
         remote(f"{t} -f /dev/null new-session -d -s cc 'stty raw -echo; exec cat >> {rdir}/keys0' && "
                f"{t} split-window -hd -t cc 'stty raw -echo; printf \"\\033[?1h\\033[?2004h\"; exec cat >> {rdir}/keys1' && "
                f"{t} set -g focus-events on && {t} bind-key x select-pane -t %1 && {t} set-buffer -b svpaste keep && "
@@ -959,6 +1112,10 @@ def main():
         program = "stty raw -echo; exec cat" if mode else "exec sleep 1000000"
         remote(f"{t} -f /dev/null new-session -d -s cc -x 200 -y 50 '{program}' && "
                f"{t} split-window -h -t cc '{program}' && {t} split-window -v -t cc '{program}'")
+    if args.drag:
+        remote(f"{t} set -g pane-border-status top && {t} set -g pane-border-format 'PANE #P' && "
+               f"{t} new-window -dt cc:2 'exec sleep 300' && {t} new-window -dt cc:5 'exec sleep 300' && "
+               f"""{t} set -g 'status-format[0]' '#[range=window|0]ZERO#[norange]  #[range=window|2]TWO#[norange]  #[range=window|5]FIVE#[norange]'""")
     title = "SVTEST-" + name.removeprefix("svbench-")
     env = dict(os.environ, SVMONITOR="DISPLAY1", SVPANEDUMP=dump, SVNOCLIPBOARD="1")
     si = subprocess.STARTUPINFO()
@@ -972,7 +1129,7 @@ def main():
         env["SVSIZE"] = "960x640"
         if args.multi:
             env.update(SVWHOLE="1", SVHIDDEN="1")
-        if args.resize or args.multi:
+        if args.resize or args.multi or args.drag:
             user32.SetThreadDpiAwarenessContext(ctypes.c_void_p(-4))
             env["SVPRESENTLOG"] = os.path.join(out, "present.log")
         else:
@@ -983,7 +1140,9 @@ def main():
         host = json.load(f)["sshHost"]
     with open(os.path.join(out, "config.json"), "w", encoding="utf-8") as f:
         json.dump({"sshHost": host}, f)
-    app = subprocess.Popen([os.path.abspath(args.exe), "--exec", f"tmux -L {name} -C attach -t cc", "--control", "--title", title], env=env, cwd=out, startupinfo=si)
+    if args.drag or args.bindings:
+        env.update(SVHIDDEN="1", SVTMUXLOG=os.path.join(out, "tmux.log"))
+    app = subprocess.Popen([os.path.abspath(args.exe), "--exec", f"{t} -C attach -t cc", "--exec-other", f"{t} attach -t cc", "--control", "--title", title], env=env, cwd=out, startupinfo=si)
     report = []
     failed = 0
     try:
@@ -1034,6 +1193,10 @@ def main():
                 raise RuntimeError(f"expected one tmux client after closing windows, got {clients}")
             report.append("same one remaining tmux client")
             print(report[-1], flush=True)
+        elif args.drag:
+            failed = drag_checks(t, hwnd, app_dump, report)
+        elif args.bindings:
+            failed = binding_checks(t, rdir, hwnd, app_dump, report)
         elif args.input:
             failed = input_checks(name, rdir, hwnd, app_dump, report, env)
         elif args.lifecycle or args.resize:
@@ -1089,8 +1252,7 @@ def main():
         with open(os.path.join(out, "report.txt"), "w", encoding="utf-8") as f:
             f.write("\n".join(report) + "\n")
         if not args.keep:
-            hwnd = user32.FindWindowW("svanterm", title)
-            if hwnd:
+            if hwnd and app.poll() is None:
                 user32.PostMessageW(hwnd, WM_CLOSE, 0, 0)
             try:
                 app.wait(5)

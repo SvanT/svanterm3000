@@ -162,6 +162,7 @@ enum Req {
     // A buffer for the Windows clipboard (load-buffer -w).
     ClipCopy,
     MaySwitch,
+    Repeat,
     SetPaste(String),
     Paste(String),
 }
@@ -240,11 +241,12 @@ pub struct Client {
     status: String,
     message: Option<String>,
     prompt: Option<Prompt>,
-    // (table, key) -> command, from list-keys.
-    bindings: HashMap<(String, String), String>,
+    bindings: HashMap<(String, String), keys::Binding>,
     session: Option<String>,
     // The key table tmux has this client in, as far as the keys sent tell.
     table: String,
+    // tmux may still be repeating a binding in this table.
+    repeating: Option<String>,
     cols: u16,
     rows: u16,
     cell: (u32, u32),
@@ -342,6 +344,7 @@ impl Client {
             bindings: HashMap::new(),
             session: None,
             table: "root".into(),
+            repeating: None,
             cols,
             rows,
             cell,
@@ -372,6 +375,7 @@ impl Client {
     }
 
     fn send(&mut self, line: &str, req: Req) {
+        let reload = matches!(req, Req::User) && keys::changes_bindings(line);
         #[cfg(feature = "bench")]
         match req {
             Req::Status => crate::presentlog::mark("tmux-status"),
@@ -383,6 +387,9 @@ impl Client {
         self.out.extend_from_slice(line.as_bytes());
         self.out.push(b'\n');
         self.reqs.push_back(req);
+        if reload {
+            self.send("list-keys", Req::Keys);
+        }
     }
 
     // Ask for everything shown: styles, key bindings, windows and layouts
@@ -630,6 +637,9 @@ impl Client {
                 // session (switch-client): everything is new.
                 let id = words.next().map(str::to_string);
                 if self.session.is_some() && self.session != id {
+                    // A tab index in the new session can refer to an
+                    // unrelated window. Never finish the old drag here.
+                    self.drag = None;
                     self.panes.clear();
                     self.windows.clear();
                     self.current = None;
@@ -706,6 +716,12 @@ impl Client {
         let text = || String::from_utf8_lossy(reply_lines(&body).next().unwrap_or_default()).into_owned();
         match req {
             Req::Ignore | Req::MaySwitch => {}
+            Req::Repeat => {
+                // if -F and the chosen send-keys each produce a reply.
+                if !error {
+                    self.reqs.push_front(Req::MaySwitch);
+                }
+            }
             Req::SetPaste(name) => {
                 if error {
                     // tmux skips the rest of the command group on failure.
@@ -753,8 +769,8 @@ impl Client {
             Req::Keys => {
                 self.bindings.clear();
                 for l in reply_lines(&body) {
-                    if let Some((table, key, cmd)) = parse_binding(&String::from_utf8_lossy(l)) {
-                        self.bindings.insert((table, key), cmd);
+                    if let Some((table, key, binding)) = parse_binding(&String::from_utf8_lossy(l)) {
+                        self.bindings.insert((table, key), binding);
                     }
                 }
             }
@@ -997,6 +1013,7 @@ impl Panes for Client {
         self.last_buffer = None;
         self.osc_copy.set(false);
         self.table = "root".into();
+        self.repeating = None;
         self.session = None;
         self.changed = true;
         self.moved = true;
@@ -1307,7 +1324,7 @@ impl Panes for Client {
         self.scroll_to_bottom();
         // Pin the destination before a slow transfer. If a preceding binding
         // can still switch panes, let tmux resolve it in command order.
-        let pane = if self.reqs.iter().any(|r| matches!(r, Req::MaySwitch | Req::User)) {
+        let pane = if self.reqs.iter().any(|r| matches!(r, Req::MaySwitch | Req::Repeat | Req::User)) {
             None
         } else {
             self.active_pane()

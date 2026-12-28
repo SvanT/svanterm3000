@@ -193,6 +193,8 @@ python -I tools\ctlcheck\check.py --lifecycle          # layouts, sessions and r
 python -I tools\ctlcheck\check.py --resize             # resize a hidden window with three live panes
 python -I tools\ctlcheck\check.py --multi              # two client sizes on one tmux session
 python -I tools\ctlcheck\check.py --input              # keys, pastes, mouse reports and selection
+python -I tools\ctlcheck\check.py --drag               # borders, pane titles and tabs
+python -I tools\ctlcheck\check.py --bindings           # compare key sequences with normal tmux
 python -I tools\ctlcheck\check.py --scenarios fuzz --seeds 3
 python -I tools\ctlcheck\check.py --replay             # no window: tmux and libghostty-vt only
 python -I tools\ctlcheck\check.py --replay --scenarios unicode
@@ -229,6 +231,19 @@ cursor tracking at odd and even widths, zoom, window switches and mouse
 reports from a clipped pane. The report and frame log are in
 `tools/ctlcheck/out/multi/`. The `app-draw`, `gpu-ready` and `gpu-lost`
 markers include the window handle so the two clients can be distinguished.
+
+`--drag` checks the resulting pane geometry and window order in tmux after
+Windows mouse events, including a release beyond the last move, a cancelled
+drag, a disconnect and a switch to another session with overlapping window
+indices.
+
+`--bindings` sends the same keys to a control client and a normal tmux
+client and compares the bytes received by both panes. It covers the two
+prefixes, repeatable keys and their timeout, custom key tables, switching
+panes and reloading bindings. tmux decides whether a repeat is still active.
+SvanTerm refreshes its key list after a binding or prompt in that client
+runs `source-file`, `bind-key` or `unbind-key` directly. Changes made from
+another client or a shell are picked up on reattach.
 
 `--input` sends character messages and virtual keys with explicit modifiers
 to a hidden bench window using a fake clipboard. It checks the bytes received

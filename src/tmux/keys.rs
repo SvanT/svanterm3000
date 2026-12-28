@@ -5,6 +5,16 @@ use crate::panes::Panes;
 use super::proto::quote;
 use super::{Client, Req};
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Binding {
+    command: String,
+    repeat: bool,
+}
+
+pub(super) fn changes_bindings(command: &str) -> bool {
+    matches!(command.split_whitespace().next(), Some("source" | "source-file" | "bind" | "bind-key" | "unbind" | "unbind-key"))
+}
+
 impl Client {
     /// A key typed, by its tmux name ("a", "C-a", "M-Enter", "F1").
     pub(super) fn key_name(&mut self, name: &str) {
@@ -20,6 +30,7 @@ impl Client {
             self.scroll_to_bottom();
         }
         let table = std::mem::replace(&mut self.table, "root".into());
+        let repeating = self.repeating.take();
         // A pane in copy mode takes keys by copy mode's table (as tmux puts
         // its client in the pane mode's table), the prefix aside; keys it
         // doesn't bind do nothing.
@@ -30,8 +41,8 @@ impl Client {
                 return;
             }
             let t = if self.copy_opts.vi { "copy-mode-vi" } else { "copy-mode" };
-            if let Some(cmd) = self.bindings.get(&(t.to_string(), name.to_string())).cloned() {
-                self.run_commands(&cmd, Some(id));
+            if let Some(binding) = self.bindings.get(&(t.to_string(), name.to_string())).cloned() {
+                self.run_commands(&binding.command, Some(id));
             }
             return;
         }
@@ -45,13 +56,27 @@ impl Client {
         // still on it (fixed after 3.8). With no binding tmux would only
         // pass it to the pane, so it goes there without -K.
         let unbound = table == "root" && binding.is_none() && !is_prefix && !self.bindings.contains_key(&("root".to_string(), "Any".to_string()));
+        let was_repeating = repeating.is_some();
+        self.repeating = repeating.filter(|t| self.bindings.get(&(t.clone(), name.to_string())).is_some_and(|b| b.repeat));
         if unbound && is_special_key(name) {
+            let k = quote(name);
+            if self.repeating.is_some() {
+                // tmux owns the repeat deadline. Test the live table
+                // there, in command order, without another round trip.
+                self.send(&format!("if -F '#{{client_prefix}}' {{ send-keys -K {k} }} {{ send-keys {k} }}"), Req::Repeat);
+                return;
+            }
+            if was_repeating {
+                // Bypassing -K also skips tmux's normal end of repeat.
+                self.send("switch-client -T root", Req::Ignore);
+            }
             // Let tmux resolve the active pane in command order. A previous
             // binding may have switched it before we get the notification.
-            self.send(&format!("send-keys {}", quote(name)), Req::Ignore);
+            self.send(&format!("send-keys {k}"), Req::Ignore);
             return;
         }
-        if let Some(cmd) = binding {
+        let reload = binding.as_ref().is_some_and(|b| changes_bindings(&b.command));
+        if let Some(Binding { command: cmd, repeat }) = binding {
             let (word, rest) = cmd.split_once(' ').unwrap_or((cmd.as_str(), ""));
             let leave_table = |c: &mut Client| {
                 if table != "root" {
@@ -93,8 +118,15 @@ impl Client {
                 }
                 _ => {}
             }
+            if repeat && table != "root" {
+                self.repeating = Some(table);
+            }
         }
-        self.send(&format!("send-keys -K {}", quote(name)), if unbound { Req::Ignore } else { Req::MaySwitch });
+        let req = if unbound && self.repeating.is_none() { Req::Ignore } else { Req::MaySwitch };
+        self.send(&format!("send-keys -K {}", quote(name)), req);
+        if reload {
+            self.send("list-keys", Req::Keys);
+        }
     }
 
     /// Run a key binding's commands for a pane in copy mode: copy mode's
@@ -247,17 +279,19 @@ pub(super) fn tokens(s: &str) -> Vec<String> {
     out
 }
 
-// "bind-key [-r] [-N note] -T table key command..." -> (table, key, command).
-pub(super) fn parse_binding(line: &str) -> Option<(String, String, String)> {
+// "bind-key [-r] [-N note] -T table key command..." -> (table, key, binding).
+pub(super) fn parse_binding(line: &str) -> Option<(String, String, Binding)> {
     let line = line.trim();
     let rest = line.strip_prefix("bind-key")?;
     // Walk words by hand: the command keeps its own quoting.
     let mut s = rest.trim_start();
     let mut table = "prefix".to_string();
+    let mut repeat = false;
     loop {
         let (word, after) = next_word(s)?;
         match word.as_str() {
             "-r" | "-n" => {
+                repeat |= word == "-r";
                 if word == "-n" {
                     table = "root".into();
                 }
@@ -273,7 +307,7 @@ pub(super) fn parse_binding(line: &str) -> Option<(String, String, String)> {
                 s = after;
             }
             _ => {
-                return Some((table, word, after.trim().to_string()));
+                return Some((table, word, Binding { command: after.trim().to_string(), repeat }));
             }
         }
     }
@@ -435,14 +469,51 @@ mod tests {
 
     #[test]
     fn bindings() {
-        assert_eq!(parse_binding("bind-key    -T root         M-.                    command-prompt"), Some(("root".into(), "M-.".into(), "command-prompt".into())));
+        let binding = |cmd: &str| Binding { command: cmd.into(), repeat: false };
+        assert_eq!(parse_binding("bind-key    -T root         M-.                    command-prompt"), Some(("root".into(), "M-.".into(), binding("command-prompt"))));
         assert_eq!(
             parse_binding("bind-key    -T prefix       ,                      command-prompt -I \"#W\" { rename-window -- \"%%\" }"),
-            Some(("prefix".into(), ",".into(), "command-prompt -I \"#W\" { rename-window -- \"%%\" }".into()))
+            Some(("prefix".into(), ",".into(), binding("command-prompt -I \"#W\" { rename-window -- \"%%\" }")))
         );
-        assert_eq!(parse_binding("bind-key    -T prefix       \\;                     last-pane"), Some(("prefix".into(), ";".into(), "last-pane".into())));
-        assert_eq!(parse_binding("bind-key    -T prefix       '\"'                    split-window"), Some(("prefix".into(), "\"".into(), "split-window".into())));
-        assert_eq!(parse_binding("bind-key -r -T prefix       Up                     select-pane -U"), Some(("prefix".into(), "Up".into(), "select-pane -U".into())));
+        assert_eq!(parse_binding("bind-key    -T prefix       \\;                     last-pane"), Some(("prefix".into(), ";".into(), binding("last-pane"))));
+        assert_eq!(parse_binding("bind-key    -T prefix       '\"'                    split-window"), Some(("prefix".into(), "\"".into(), binding("split-window"))));
+        let up = Binding { command: "select-pane -U".into(), repeat: true };
+        assert_eq!(parse_binding("bind-key -r -T prefix       Up                     select-pane -U"), Some(("prefix".into(), "Up".into(), up)));
+    }
+
+    #[test]
+    fn repeat_replies_keep_the_next_command_aligned() {
+        let mut c = Client::new(0, 80, 24, (8, 16), std::rc::Rc::new(|_| {}));
+        c.styles.prefix = "C-b".into();
+        c.reply(Req::Keys, false, b"bind-key -r -T prefix Up select-pane -U\n".to_vec());
+        c.key_name("C-b");
+        c.key_name("Up");
+        c.key_name("Up");
+        c.refresh_status();
+        for n in 1..=4 {
+            c.feed(format!("%begin 1 {n} 1\n%end 1 {n} 1\n").as_bytes());
+        }
+        c.feed(b"%begin 1 5 1\nupdated\n%end 1 5 1\n");
+        assert_eq!(c.status, "updated");
+        assert!(c.reqs.is_empty());
+    }
+
+    #[test]
+    fn reconnect_clears_prefix_and_repeat() {
+        let mut c = Client::new(0, 80, 24, (8, 16), std::rc::Rc::new(|_| {}));
+        c.styles.prefix = "C-b".into();
+        c.reply(Req::Keys, false, b"bind-key -r -T prefix Up select-pane -U\n".to_vec());
+        for repeat in [false, true] {
+            c.key_name("C-b");
+            if repeat {
+                c.key_name("Up");
+                assert!(c.repeating.is_some());
+            }
+            c.started();
+            c.take_out();
+            c.key_name("Up");
+            assert_eq!(c.take_out(), b"send-keys 'Up'\n");
+        }
     }
 
     #[test]

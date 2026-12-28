@@ -828,12 +828,17 @@ impl App {
                 }
                 self.buttons |= 1 << bit;
                 self.chrome_drag = true;
-                self.last_chrome = None;
+                self.last_chrome = Some((col, row));
                 self.mouse_pane = None;
             } else {
                 self.buttons &= !(1 << bit);
                 if bit == 0 && self.chrome_drag {
                     self.chrome_drag = false;
+                    // Windows can coalesce mouse moves. The release cell
+                    // may be the first event at the final destination.
+                    if self.last_chrome != Some((col, row)) {
+                        self.panes.chrome_mouse(panes::ChromeMouse::Move, col, row);
+                    }
                     self.panes.chrome_mouse(panes::ChromeMouse::Up, col, row);
                 }
                 if self.buttons == 0 {
