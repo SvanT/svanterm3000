@@ -11,6 +11,7 @@ path = "src/main.rs"
 
 [dependencies]
 base64 = "0.23"
+futures-util = "0.3"
 hmac = "0.13"
 memchr = "2"
 png = "0.18"

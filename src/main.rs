@@ -6,10 +6,9 @@
 //   svanterm3000.exe --exec "<cmd>"    run a command instead of a login shell
 //                                  (testing: never touches the user's tmux)
 //   svanterm3000.exe --title "<text>"  window title (testing: a unique title)
-//   svanterm3000.exe --control         tmux control mode: the --exec command is
-//                                  a tmux -C client (testing: a throwaway server);
-//                                  config.json's "tmux": {"mode": "control"} turns
-//                                  it on for the configured session
+//   svanterm3000.exe --control         attach to the configured tmux session
+//                                  in control mode or run a custom --exec
+//                                  command that starts a tmux -C client
 //   svanterm3000.exe --exec-other "<cmd>"  with --exec: the other mode's
 //                                  command, for Ctrl+Shift+M (testing)
 //   svanterm3000.exe --startup-check   load config, fonts and libghostty-vt, then
@@ -42,6 +41,7 @@ mod videohold;
 mod sampler;
 
 use ghostty::bindings::*;
+use ssh::Shell;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -289,16 +289,39 @@ fn open_link(uri: &str) {
     }
 }
 
-// What every window shares: the one SSH connection thread, and the title.
+// A custom command can only switch modes if its counterpart is known.
+fn shells(tmux: Option<&TmuxConfig>, control: bool, exec: Option<String>, other: Option<String>) -> (Shell, Option<Shell>) {
+    let control = control || tmux.is_some_and(|t| t.mode == "control");
+    if let Some(cmd) = exec {
+        return if control {
+            (Shell::Control(cmd), other.map(|cmd| Shell::Direct(Some(cmd))))
+        } else {
+            (Shell::Direct(Some(cmd)), other.map(Shell::Control))
+        };
+    }
+    let session = tmux.map_or_else(default_session, |t| t.session.clone()).replace('\'', "");
+    let normal = Shell::Direct(None);
+    let client = Shell::Control(format!("tmux -C new-session -A -s '{session}'"));
+    if control { (client, Some(normal)) } else { (normal, Some(client)) }
+}
+
+#[test]
+fn control_mode_always_has_a_control_command() {
+    let tmux = TmuxConfig { mode: "normal".into(), session: "work".into() };
+    let client = Shell::Control("tmux -C new-session -A -s 'work'".into());
+    assert_eq!(shells(Some(&tmux), true, None, None), (client.clone(), Some(Shell::Direct(None))));
+    assert_eq!(shells(Some(&tmux), false, None, None), (Shell::Direct(None), Some(client)));
+    let custom = Shell::Control("custom -C".into());
+    assert_eq!(shells(None, true, Some("custom -C".into()), None), (custom.clone(), None));
+    assert_eq!(shells(None, false, Some("custom".into()), Some("custom -C".into())), (Shell::Direct(Some("custom".into())), Some(custom)));
+}
+
 struct Shared {
     ssh: ssh::Ssh,
     title: HSTRING,
     next_id: ssh::WindowId,
-    control: bool,
-    // Each mode's command (normal, control; None: a login shell), if both
-    // are known: Ctrl+Shift+M switches between them.
-    execs: Option<[Option<String>; 2]>,
-    exec: Option<String>,
+    shell: Shell,
+    other: Option<Shell>,
     // Switched since starting: the title says which mode is on.
     toggled: bool,
 }
@@ -308,7 +331,7 @@ impl Shared {
         if !self.toggled {
             return self.title.clone();
         }
-        HSTRING::from(format!("{} ({})", self.title.display(), if self.control { "control" } else { "normal" }))
+        HSTRING::from(format!("{} ({})", self.title.display(), if self.shell.control() { "control" } else { "normal" }))
     }
 }
 
@@ -317,27 +340,25 @@ impl Shared {
 // window attaches to the same tmux session the other way; tmux keeps all
 // the state, so this is like a reconnect.
 fn toggle_mode() {
-    let Some((ssh, control, exec, title)) = SHARED.with(|s| {
+    let Some((ssh, shell, title)) = SHARED.with(|s| {
         let mut s = s.borrow_mut();
         let s = s.as_mut()?;
-        let execs = s.execs.clone()?;
-        s.control = !s.control;
+        std::mem::swap(&mut s.shell, s.other.as_mut()?);
         s.toggled = true;
-        s.exec = execs[s.control as usize].clone();
-        Some((s.ssh.clone(), s.control, s.exec.clone(), s.window_title()))
+        Some((s.ssh.clone(), s.shell.clone(), s.window_title()))
     }) else {
         return;
     };
-    trace!(mark(format!("mode {}", if control { "control" } else { "normal" })));
+    trace!(mark(format!("mode {}", if shell.control() { "control" } else { "normal" })));
     APPS.with(|a| {
         let mut a = a.borrow_mut();
-        // Every shell closes before the connection does.
-        for app in a.values() {
-            ssh.send(ssh::Command::Close(app.id));
-        }
-        ssh.send(ssh::Command::Reconnect(control));
+        // Retire pending attaches before the new mode can start connecting.
         for app in a.values_mut() {
-            app.switch_mode(control, exec.clone(), &title);
+            app.events.close();
+        }
+        ssh.send(ssh::Command::Reconnect);
+        for app in a.values_mut() {
+            app.switch_mode(shell.clone(), &title);
         }
     });
 }
@@ -1198,10 +1219,10 @@ impl App {
         self.echo_from = None;
     }
 
-    fn switch_mode(&mut self, control: bool, exec: Option<String>, title: &HSTRING) {
+    fn switch_mode(&mut self, shell: Shell, title: &HSTRING) {
         self.reset_input();
         let cell = (self.fonts.cell_w as u32, self.fonts.cell_h as u32);
-        let at = unsafe { attach(&self.ssh, self.id, self.hwnd.0 as isize, control, exec, self.cols, self.rows, cell) };
+        let at = unsafe { attach(&self.ssh, self.id, self.hwnd.0 as isize, shell, self.cols, self.rows, cell) };
         self.panes = at.panes;
         self.events = at.events;
         self.generation = 0;
@@ -1733,16 +1754,15 @@ fn wake_output(h: isize, pending: &AtomicBool) {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-unsafe fn attach(ssh: &ssh::Ssh, id: ssh::WindowId, h: isize, control: bool, exec: Option<String>, cols: u16, rows: u16, cell: (u32, u32)) -> Attached {
+unsafe fn attach(ssh: &ssh::Ssh, id: ssh::WindowId, h: isize, shell: Shell, cols: u16, rows: u16, cell: (u32, u32)) -> Attached {
     let (ev_tx, ev_rx) = channel(ssh::EVENT_CAPACITY);
     let wake_pending = Arc::new(AtomicBool::new(false));
     let wake_flag = wake_pending.clone();
+    let control = shell.control();
     ssh.send(ssh::Command::Open {
         id,
         size: (cols, rows),
-        control,
-        exec,
+        shell,
         events: ev_tx,
         wake: Box::new(move || wake_output(h, &wake_flag)),
     });
@@ -1776,11 +1796,11 @@ unsafe fn attach(ssh: &ssh::Ssh, id: ssh::WindowId, h: isize, control: bool, exe
 
 // A maximized window with its own terminal and shell on the shared connection.
 fn open_window() -> bool {
-    let Some((ssh, title, id, control, exec)) = SHARED.with(|s| {
+    let Some((ssh, title, id, shell)) = SHARED.with(|s| {
         let mut s = s.borrow_mut();
         let s = s.as_mut()?;
         s.next_id += 1;
-        Some((s.ssh.clone(), s.window_title(), s.next_id, s.control, s.exec.clone()))
+        Some((s.ssh.clone(), s.window_title(), s.next_id, s.shell.clone()))
     }) else {
         return false;
     };
@@ -1789,11 +1809,11 @@ fn open_window() -> bool {
         let Ok(hwnd) = create_window(w!("svanterm"), PCWSTR(title.as_ptr()), hinst.into()) else {
             return false;
         };
-        init_window(hwnd, ssh, id, control, exec)
+        init_window(hwnd, ssh, id, shell)
     }
 }
 
-unsafe fn init_window(hwnd: HWND, ssh: ssh::Ssh, id: ssh::WindowId, control: bool, exec: Option<String>) -> bool {
+unsafe fn init_window(hwnd: HWND, ssh: ssh::Ssh, id: ssh::WindowId, shell: Shell) -> bool {
     unsafe {
         #[cfg(feature = "bench")]
         crate::presentlog::start(hwnd);
@@ -1810,7 +1830,7 @@ unsafe fn init_window(hwnd: HWND, ssh: ssh::Ssh, id: ssh::WindowId, control: boo
 
         let h = hwnd.0 as isize;
         let cell = (fonts.cell_w as u32, fonts.cell_h as u32);
-        let at = attach(&ssh, id, h, control, exec, cols, rows, cell);
+        let at = attach(&ssh, id, h, shell, cols, rows, cell);
         let mut renderer = render::Renderer::new(hwnd);
         // ShowWindow can deliver WM_SETFOCUS before the app is registered.
         renderer.focused = GetFocus() == hwnd;
@@ -1878,7 +1898,7 @@ fn mouse_modifiers_and_capture_loss() {
     unsafe {
         let hwnd = CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!("SVTEST-selection"), WS_POPUP, 0, 0, 800, 600, None, None, None, None).unwrap();
         let (ssh, mut commands) = ssh::Ssh::test_channel();
-        assert!(init_window(hwnd, ssh, 1, false, None));
+        assert!(init_window(hwnd, ssh, 1, Shell::Direct(None)));
         commands.try_recv().unwrap();
         let mut app = APPS.with(|apps| apps.borrow_mut().remove(&(hwnd.0 as isize)).unwrap());
         app.cloaked = false;
@@ -1920,7 +1940,7 @@ fn mouse_pipeline_cost() {
     unsafe {
         let hwnd = CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!("SVTEST-mouse"), WS_POPUP, 0, 0, 2400, 1080, None, None, None, None).unwrap();
         let (ssh, _commands) = ssh::Ssh::test_channel();
-        assert!(init_window(hwnd, ssh, 1, false, None));
+        assert!(init_window(hwnd, ssh, 1, Shell::Direct(None)));
         let mut app = APPS.with(|apps| apps.borrow_mut().remove(&(hwnd.0 as isize)).unwrap());
         app.minimized = true; // time input alone
         let cw = app.fonts.cell_w;
@@ -1949,7 +1969,7 @@ fn shortcut_without_wm_char_keeps_the_next_letter() {
     unsafe {
         let hwnd = CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!("SVTEST-keys"), WS_POPUP, 0, 0, 800, 600, None, None, None, None).unwrap();
         let (ssh, mut commands) = ssh::Ssh::test_channel();
-        assert!(init_window(hwnd, ssh, 1, true, None));
+        assert!(init_window(hwnd, ssh, 1, Shell::Control("tmux -C".into())));
         commands.try_recv().unwrap();
         let key = hwnd.0 as isize;
         APPS.with(|apps| {
@@ -1978,7 +1998,7 @@ fn upload_completion_cannot_cross_a_reconnect() {
     unsafe {
         let hwnd = CreateWindowExW(WS_EX_TOOLWINDOW, w!("STATIC"), w!("SVTEST-upload"), WS_POPUP, -32000, -32000, 800, 600, None, None, None, None).unwrap();
         let (ssh, mut commands) = ssh::Ssh::test_channel();
-        assert!(init_window(hwnd, ssh, 1, false, None));
+        assert!(init_window(hwnd, ssh, 1, Shell::Direct(None)));
         let ssh::Command::Open { events, .. } = commands.try_recv().unwrap() else { panic!("missing open") };
         let mut app = APPS.with(|apps| apps.borrow_mut().remove(&(hwnd.0 as isize)).unwrap());
         app.minimized = true;
@@ -2005,7 +2025,7 @@ fn output_yields_and_resumes_in_order() {
     unsafe {
         let hwnd = CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!("SVTEST-output"), WS_POPUP, 0, 0, 800, 600, None, None, None, None).unwrap();
         let (ssh, mut commands) = ssh::Ssh::test_channel();
-        assert!(init_window(hwnd, ssh, 1, false, None));
+        assert!(init_window(hwnd, ssh, 1, Shell::Direct(None)));
         let ssh::Command::Open { events, wake, .. } = commands.try_recv().unwrap() else { panic!("missing open") };
         let key = hwnd.0 as isize;
         // A zero budget deterministically yields after one event, even
@@ -2041,7 +2061,7 @@ fn pacer_respects_each_window_deadline() {
         let mut windows = Vec::new();
         for id in 1..=2 {
             let hwnd = CreateWindowExW(WS_EX_TOOLWINDOW, w!("STATIC"), w!("SVTEST-pace"), WS_POPUP, -32000, -32000, 800, 600, None, None, None, None).unwrap();
-            assert!(init_window(hwnd, ssh.clone(), id, false, None));
+            assert!(init_window(hwnd, ssh.clone(), id, Shell::Direct(None)));
             let before = APPS.with(|apps| {
                 let mut apps = apps.borrow_mut();
                 let app = apps.get_mut(&(hwnd.0 as isize)).unwrap();
@@ -2069,7 +2089,7 @@ fn minimized_output_waits_for_restore_to_draw() {
     unsafe {
         let hwnd = CreateWindowExW(WS_EX_TOOLWINDOW, w!("STATIC"), w!("SVTEST-minimize"), WS_POPUP, -32000, -32000, 800, 600, None, None, None, None).unwrap();
         let (ssh, mut commands) = ssh::Ssh::test_channel();
-        assert!(init_window(hwnd, ssh, 1, false, None));
+        assert!(init_window(hwnd, ssh, 1, Shell::Direct(None)));
         let ssh::Command::Open { events, .. } = commands.try_recv().unwrap() else { panic!("missing open") };
         let key = hwnd.0 as isize;
         let before = APPS.with(|apps| {
@@ -2121,7 +2141,7 @@ fn resize_after_undocking() {
     unsafe {
         let hwnd = CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!("SVTEST-resize"), WS_POPUP, 0, 0, 3840, 2070, None, None, None, None).unwrap();
         let (ssh, mut commands) = ssh::Ssh::test_channel();
-        assert!(init_window(hwnd, ssh, 1, true, None));
+        assert!(init_window(hwnd, ssh, 1, Shell::Control("tmux -C".into())));
         let ssh::Command::Open { events, .. } = commands.try_recv().unwrap() else { panic!("missing open") };
         events.try_send(ssh::Event::Started(1)).unwrap();
         wndproc(hwnd, WM_APP_OUTPUT, WPARAM(0), LPARAM(0));
@@ -2264,24 +2284,7 @@ fn main() {
     }
     let config = load_config().unwrap_or_else(|e| fatal(&e));
     let target = ssh::Target::parse(&config.ssh_host);
-    // Control mode: --control (with --exec, a test server's client) or the
-    // config's tmux mode (a client of its session, made if it's missing).
-    let tmux = config.tmux.as_ref().filter(|t| t.mode == "control");
-    let control = args.iter().any(|a| a == "--control") || tmux.is_some();
-    // The command each mode runs, if both are known (for Ctrl+Shift+M):
-    // without --exec, a login shell (which attaches tmux) or a control
-    // client of the config's session (default "main"); with --exec, that
-    // and --exec-other.
-    let session = config.tmux.as_ref().map_or_else(default_session, |t| t.session.clone()).replace('\'', "");
-    let execs: Option<[Option<String>; 2]> = match (&exec, arg("--exec-other")) {
-        (None, _) => Some([None, Some(format!("tmux -C new-session -A -s '{session}'"))]),
-        (Some(e), Some(other)) => Some(if control { [Some(other), Some(e.clone())] } else { [Some(e.clone()), Some(other)] }),
-        (Some(_), None) => None,
-    };
-    let exec = match (exec, tmux) {
-        (None, Some(_)) => execs.as_ref().and_then(|e| e[1].clone()),
-        (exec, _) => exec,
-    };
+    let (shell, other) = shells(config.tmux.as_ref(), args.iter().any(|a| a == "--control"), exec, arg("--exec-other"));
     let forwards = ssh::Forwards { local: config.forward_ports.clone(), remote: config.reverse_forward_ports.clone() };
 
     // The panel's full refresh on battery (src/videohold.rs), on its own thread.
@@ -2309,8 +2312,8 @@ fn main() {
         });
         // Connecting starts with the first window's Open, right below.
         // One connection for all windows, so its window suits the mode.
-        let ssh = ssh::spawn(target, forwards, control);
-        SHARED.with(|s| *s.borrow_mut() = Some(Shared { ssh, title, next_id: 0, control, execs, exec, toggled: false }));
+        let ssh = ssh::spawn(target, forwards);
+        SHARED.with(|s| *s.borrow_mut() = Some(Shared { ssh, title, next_id: 0, shell, other, toggled: false }));
         if !open_window() {
             fatal("could not open a window");
         }

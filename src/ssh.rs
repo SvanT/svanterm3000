@@ -8,15 +8,21 @@
 // connection ends every shell, and each window reconnects 1s later (the
 // first one re-establishes the connection, the others reuse it), like the
 // old app.
+mod flow;
+mod upload;
+
+pub use flow::OUTPUT_AGE;
+use flow::{Flow, Upstream};
+use upload::upload;
 use crate::known_hosts;
 use base64::Engine;
+use futures_util::future::{BoxFuture, FutureExt, Shared};
 use russh::client;
 use russh::keys::{PrivateKeyWithHashAlg, PublicKeyOrCertificate, load_secret_key};
 use russh::{Channel, ChannelMsg};
-use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, watch};
 
@@ -25,15 +31,24 @@ pub type WindowId = u64;
 // A new shell must not inherit input or uploads from the previous one.
 pub type Generation = u64;
 
+/// A direct terminal has a PTY and can start a login shell. A control
+/// client always runs a command without a PTY.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Shell {
+    Direct(Option<String>),
+    Control(String),
+}
+
+impl Shell {
+    pub fn control(&self) -> bool {
+        matches!(self, Self::Control(_))
+    }
+}
+
 pub enum Command {
-    /// A new window: open a shell for it, or run `exec` instead (a tmux
-    /// client). `control`: the command is a tmux control client (no pty;
-    /// the terminal is on the server).
-    Open { id: WindowId, size: (u16, u16), control: bool, exec: Option<String>, events: mpsc::Sender<Event>, wake: Box<dyn Fn() + Send + Sync> },
-    /// Close the connection and make the next one for this mode (true:
-    /// tmux control mode; see Flow): switching modes, after closing every
-    /// window's shell.
-    Reconnect(bool),
+    Open { id: WindowId, size: (u16, u16), shell: Shell, events: mpsc::Sender<Event>, wake: Box<dyn Fn() + Send + Sync> },
+    /// Switching modes replaces all shells and the shared SSH connection.
+    Reconnect,
     Data(WindowId, Generation, Vec<u8>),
     Resize(WindowId, u16, u16),
     Upload(WindowId, UploadTarget, Upload),
@@ -99,7 +114,13 @@ pub struct Forwards {
 
 type Handle = client::Handle<Handler>;
 type Bulk = watch::Receiver<Arc<Upstream>>;
-type Connected = (Arc<Handle>, Bulk);
+#[derive(Clone)]
+struct Connected {
+    handle: Arc<Handle>,
+    bulk: Bulk,
+    // One receiver per upload, held until its SFTP cleanup completes.
+    uploads: watch::Sender<()>,
+}
 
 pub struct Handler {
     target: Target,
@@ -138,7 +159,7 @@ impl client::Handler for Handler {
     // The window russh grants the server next (vendor/russh's fix makes it
     // count; see Flow).
     fn adjust_window(&mut self, _channel: russh::ChannelId, _window: u32) -> u32 {
-        self.flow.window.load(Relaxed)
+        self.flow.window()
     }
 
     async fn data(&mut self, _channel: russh::ChannelId, data: &[u8], _session: &mut client::Session) -> Result<(), Self::Error> {
@@ -183,55 +204,79 @@ impl client::Handler for Handler {
     }
 }
 
-/// The shared connection: connected on first use and again after it drops;
-/// concurrent callers wait for one attempt.
+// Windows share the result of an attempt, including failure. Replacing
+// the attempt also retires a handshake that hasn't finished yet.
+type Attempt = Shared<BoxFuture<'static, Result<Connected, String>>>;
+
 struct Connection {
     target: Target,
     forwards: Forwards,
-    control: std::sync::atomic::AtomicBool,
-    current: Mutex<Option<Connected>>,
-    connecting: tokio::sync::Mutex<()>,
+    attempt: Mutex<Option<Attempt>>,
 }
 
 impl Connection {
     fn current(&self) -> Option<Connected> {
-        self.current.lock().unwrap().clone().filter(|(h, _)| !h.is_closed())
+        let slot = self.attempt.lock().unwrap();
+        slot.as_ref()?.peek()?.as_ref().ok().filter(|c| !c.handle.is_closed()).cloned()
     }
 
-    async fn get(&self) -> Result<Connected, String> {
-        let _one_at_a_time = self.connecting.lock().await;
-        if let Some(connection) = self.current() {
-            return Ok(connection);
+    fn get(&self, control: bool) -> Attempt {
+        let mut slot = self.attempt.lock().unwrap();
+        if let Some(attempt) = slot.as_ref() {
+            match attempt.peek() {
+                None => return attempt.clone(),
+                Some(Ok(c)) if !c.handle.is_closed() => return attempt.clone(),
+                _ => {}
+            }
         }
-        let control = self.control.load(Relaxed);
-        let (h, closed) = connect(&self.target, &self.forwards, control).await?;
-        // -R: ask the server to listen on "localhost", like OpenSSH without
-        // a bind address. A port another client already holds fails quietly.
-        // Send the requests together, but wait for all replies before the
-        // first shell can use the forwards.
-        let mut requests = tokio::task::JoinSet::new();
-        for &port in &self.forwards.remote {
-            let h = h.clone();
-            requests.spawn(async move { h.tcpip_forward("localhost", port as u32).await });
-        }
-        while requests.join_next().await.is_some() {}
-        *self.current.lock().unwrap() = Some((h.clone(), closed.clone()));
-        Ok((h, closed))
+        let attempt = connect(self.target.clone(), self.forwards.clone(), control).boxed().shared();
+        *slot = Some(attempt.clone());
+        attempt
     }
+
+    async fn reset(&self) {
+        let old = self.attempt.lock().unwrap().take();
+        if let Some(Ok(c)) = old.as_ref().and_then(Attempt::peek) {
+            // Closing the shells cancels their uploads. Let SFTP unlink
+            // partial files before disconnecting, unless the link is stuck.
+            let _ = tokio::time::timeout(Duration::from_secs(1), c.uploads.closed()).await;
+            let h = c.handle.clone();
+            tokio::spawn(async move {
+                let _ = h.disconnect(russh::Disconnect::ByApplication, "", "en").await;
+            });
+        }
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn mode_change_retires_pending_connection() {
+    let conn = Connection { target: Target::parse("test@localhost"), forwards: Forwards::default(), attempt: Mutex::new(None) };
+    let first = conn.get(true);
+    assert!(first.ptr_eq(&conn.get(true)));
+    assert!(conn.current().is_none());
+    conn.reset().await;
+    let next = conn.get(false);
+    assert!(!first.ptr_eq(&next));
+    assert!(next.ptr_eq(&conn.get(false)));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn waiting_windows_share_failure_then_retry_together() {
+    let failed = async { Err("offline".to_string()) }.boxed().shared();
+    let conn = Connection { target: Target::parse("test@localhost"), forwards: Forwards::default(), attempt: Mutex::new(Some(failed)) };
+    let (a, b) = (conn.get(true), conn.get(true));
+    assert_eq!(a.await.err().as_deref(), Some("offline"));
+    let retry = conn.get(true);
+    assert_eq!(b.await.err().as_deref(), Some("offline"));
+    assert!(retry.ptr_eq(&conn.get(true)));
 }
 
 /// Why a server without post-quantum key exchange is refused.
 const PQ_REFUSED: &str = "offers no post-quantum key exchange (mlkem768x25519 needs OpenSSH 9.9, sntrup761x25519 8.5). Refusing to connect";
 
-async fn connect(target: &Target, forwards: &Forwards, control: bool) -> Result<Connected, String> {
+async fn connect(target: Target, forwards: Forwards, control: bool) -> Result<Connected, String> {
     let problem = Arc::new(Mutex::new(None));
-    let start = if control { WINDOW_CONTROL } else { WINDOW };
-    // Bench builds: SVWINDOW=<bytes> fixes the window there.
-    #[cfg(feature = "bench")]
-    let fixed: Option<u32> = std::env::var("SVWINDOW").ok().and_then(|v| v.parse().ok());
-    #[cfg(not(feature = "bench"))]
-    let fixed: Option<u32> = None;
-    let flow = Arc::new(Flow { window: fixed.unwrap_or(start).into(), bytes: 0.into(), fixed: fixed.is_some() });
+    let flow = Arc::new(Flow::new(control));
     let config = Arc::new(client::Config {
         // The old app's ServerAliveInterval=1, ServerAliveCountMax=2: a dead
         // connection is noticed within ~3s.
@@ -265,7 +310,7 @@ async fn connect(target: &Target, forwards: &Forwards, control: bool) -> Result<
             ]),
             ..Default::default()
         },
-        window_size: fixed.unwrap_or(start),
+        window_size: flow.window(),
         // Bench builds: SVREKEYMB=<MB> re-keys after that much is read
         // (russh's default is 1 GiB), to test re-keying under a flood.
         #[cfg(feature = "bench")]
@@ -320,13 +365,14 @@ async fn connect(target: &Target, forwards: &Forwards, control: bool) -> Result<
     for name in ["id_rsa", "id_ecdsa", "id_ed25519"] {
         let Ok(key) = load_secret_key(home.join(".ssh").join(name), None) else { continue };
         let hash = session.best_supported_rsa_hash().await.ok().flatten().flatten();
-        if let Ok(r) = session.authenticate_publickey(&target.user, PrivateKeyWithHashAlg::new(Arc::new(key), hash)).await {
-            if r.success() {
-                let h = Arc::new(session);
-                let _ = up.handle.set(Arc::downgrade(&h));
-                tokio::spawn(tune(h.clone(), flow, control, rx, up));
-                return Ok((h, closed));
-            }
+        if let Ok(r) = session.authenticate_publickey(&target.user, PrivateKeyWithHashAlg::new(Arc::new(key), hash)).await && r.success() {
+            let h = Arc::new(session);
+            up.attach(&h);
+            // Request all -R ports together before the first shell can
+            // use them. A port held by another client fails quietly.
+            futures_util::future::join_all(forwards.remote.iter().map(|&port| h.tcpip_forward("localhost", port as u32))).await;
+            tokio::spawn(flow::tune(h.clone(), flow, control, rx, up));
+            return Ok(Connected { handle: h, bulk: closed, uploads: watch::channel(()).0 });
         }
     }
     Err("ssh: authentication failed".into())
@@ -349,208 +395,8 @@ impl Ssh {
     }
 }
 
-/// The channels' window: how much the server may send before the app grants
-/// more. Output beyond what the link holds waits in a queue (sshd, the
-/// network) that a keystroke's echo waits behind, so the right window is
-/// the link's: its bandwidth times its round trip, plus a little.
-///
-/// Fixed windows were right for one link only. At home (~60 MB/s, ~4 ms)
-/// control mode's echoes beside a flood took up to 360-625 ms with 2 MB and
-/// never over 23 ms with 512 KB; on a 12 MB/s link 512 KB gave p50 137 ms
-/// and 128 KB 24 ms; at 40 ms round trip 512 KB caps output at ~13 MB/s.
-/// Normal mode needs headroom: below 2 MB at home tmux fell behind and
-/// dropped output (echo p50 60-127 ms with 512 KB).
-///
-/// So the window adapts (`tune`): while output flows the app pings the
-/// server (its reply queues behind the output already sent, so its round
-/// trip is the base one plus the queue an echo would wait in) and counts
-/// what arrives meanwhile. Over TARGET_QUEUE of queue: the window becomes
-/// bandwidth (the most of the last FLOW_SAMPLES) × (base round trip +
-/// TARGET_QUEUE). Under half that, with the window used up: it doubles;
-/// with tmux's output late instead (OUTPUT_AGE), it grows up to 1.5 times
-/// that. Bounded by the mode's floor and MAX_WINDOW.
-///
-/// Measured 2026-12-06, control mode, echo beside a base64 flood (p50 /
-/// p90 ms, the flood's MB/s), against the old fixed 512 KB, links made
-/// with tools/latency/shaper.ps1: home 12 / 17-21, 55-59 MB/s (512 KB:
-/// 12 / 13-17, 48); +40 ms 54 / 62, 65-69 MB/s (512 KB: 72-80 / 133-183,
-/// 6.3); 12 MB/s 38 / 79 (512 KB: 46-83 / 112-125). A 10 ms target had
-/// a worse tail at home (p90 up to 54 ms); 5 ms gives about the best fixed
-/// window found for each link (512 KB at home, 128 KB at 12 MB/s).
-struct Flow {
-    window: std::sync::atomic::AtomicU32,
-    // Channel data received, every channel.
-    bytes: std::sync::atomic::AtomicU64,
-    // Bench builds with SVWINDOW: measured (SVFLOWLOG) but kept.
-    fixed: bool,
-}
-
-impl Flow {
-    // Wake the tuner on bulk output, even when it arrives in many small
-    // packets. One pending wake is enough. Never block the SSH reader.
-    fn received(&self, len: usize, activity: &mpsc::Sender<()>) {
-        let n = len as u64;
-        let before = self.bytes.fetch_add(n, Relaxed);
-        if before / PROBE_BYTES != (before + n) / PROBE_BYTES {
-            let _ = activity.try_send(());
-        }
-    }
-}
-
-#[test]
-fn bulk_output_wakes_tuner_once_across_packets() {
-    let flow = Flow { window: WINDOW_CONTROL.into(), bytes: 0.into(), fixed: false };
-    let (tx, mut rx) = mpsc::channel(1);
-    let step = PROBE_BYTES as usize;
-    flow.received(step - 1, &tx);
-    assert!(rx.try_recv().is_err());
-    flow.received(1, &tx);
-    assert_eq!(rx.try_recv(), Ok(()));
-    flow.received(step, &tx);
-    flow.received(2 * step, &tx);
-    assert_eq!(rx.try_recv(), Ok(()));
-    assert!(rx.try_recv().is_err());
-    assert_eq!(flow.bytes.load(Relaxed), 4 * step as u64);
-    flow.received(step, &tx);
-    assert_eq!(rx.try_recv(), Ok(()));
-}
-
-/// Normal mode: the starting window and the floor.
-const WINDOW: u32 = 2 * 1024 * 1024;
-/// Control mode's starting window, and its floor.
-const WINDOW_CONTROL: u32 = 256 * 1024;
-const MIN_WINDOW: u32 = 64 * 1024;
-// Start measuring within half a window, even at the smallest setting.
-const PROBE_BYTES: u64 = MIN_WINDOW as u64 / 2;
-const MAX_WINDOW: u32 = 16 * 1024 * 1024;
-const TARGET_QUEUE: f64 = 0.005;
-/// Control mode: the latest output's age in tmux (ms, %extended-output),
-/// the most since tune last looked; output this late grows the window.
-pub static OUTPUT_AGE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-const GROW_AGE_MS: u32 = 20;
-const FLOW_SAMPLES: usize = 16;
-
-fn record_sample<T>(samples: &mut VecDeque<T>, value: T) {
-    if samples.len() == FLOW_SAMPLES {
-        samples.pop_front();
-    }
-    samples.push_back(value);
-}
-
-// On a slower link a single queued ping can take hundreds of milliseconds.
-// Don't keep sizing the window for the old link for 16 such pings.
-fn bandwidth(rates: &mut VecDeque<(Instant, f64)>, control: bool, now: Instant, rtt: f64, bytes: u64) -> f64 {
-    if control {
-        while rates.front().is_some_and(|(at, _)| now.duration_since(*at) >= Duration::from_secs(1)) {
-            rates.pop_front();
-        }
-    }
-    if bytes > 0 {
-        record_sample(rates, (now, bytes as f64 / rtt));
-    }
-    rates.iter().map(|&(_, rate)| rate).fold(0.0, f64::max)
-}
-
-#[test]
-fn control_bandwidth_expires_old_peaks_even_with_few_probes() {
-    let mut rates = VecDeque::new();
-    let start = Instant::now();
-    assert_eq!(bandwidth(&mut rates, true, start, 0.125, 1000), 8000.0);
-    assert_eq!(bandwidth(&mut rates, true, start + Duration::from_millis(500), 0.25, 100), 8000.0);
-    assert_eq!(bandwidth(&mut rates, true, start + Duration::from_secs(1), 0.25, 0), 400.0);
-}
-
-// Keeping the fastest ping forever makes a slower route look permanently
-// congested. In control mode the window can shrink enough to drain the queue.
-// Direct mode's 2 MiB floor can keep every ping queued on a slow link.
-fn base_rtt(recent: &mut VecDeque<f64>, control: bool, base: f64, rtt: f64) -> f64 {
-    if !control {
-        return base.min(rtt);
-    }
-    record_sample(recent, rtt);
-    recent.iter().copied().fold(rtt, f64::min)
-}
-
-#[test]
-fn control_rtt_follows_route_changes_but_ignores_short_queues() {
-    for control in [true, false] {
-        let mut recent = Default::default();
-        let mut base = base_rtt(&mut recent, control, f64::INFINITY, 0.004);
-        for _ in 1..FLOW_SAMPLES {
-            base = base_rtt(&mut recent, control, base, 0.044);
-            assert_eq!(base, 0.004);
-        }
-        base = base_rtt(&mut recent, control, base, 0.060);
-        assert_eq!(base, if control { 0.044 } else { 0.004 });
-        assert_eq!(base_rtt(&mut recent, control, base, 0.003), 0.003);
-    }
-}
-
-// Adapt the connection's window while it lasts (see Flow).
-async fn tune(h: Arc<Handle>, flow: Arc<Flow>, control: bool, mut activity: mpsc::Receiver<()>, up: Arc<Upstream>) {
-    let floor = if control { MIN_WINDOW } else { WINDOW };
-    let mut base = f64::INFINITY;
-    let mut rtts = VecDeque::new();
-    let mut rates = VecDeque::new();
-    #[cfg(feature = "bench")]
-    let log = std::env::var("SVFLOWLOG").ok();
-    #[cfg(feature = "bench")]
-    let t_start = Instant::now();
-    while !h.is_closed() {
-        let b0 = flow.bytes.load(Relaxed);
-        let t0 = Instant::now();
-        if !matches!(tokio::time::timeout(Duration::from_secs(3), h.send_ping()).await, Ok(Ok(()))) {
-            tokio::time::sleep(Duration::from_secs(1)).await;
-            continue;
-        }
-        let now = Instant::now();
-        let rtt = now.duration_since(t0).as_secs_f64();
-        let got = flow.bytes.load(Relaxed) - b0;
-        let first = base.is_infinite();
-        base = base_rtt(&mut rtts, control, base, rtt);
-        up.base_us.store((base * 1e6) as u32, Relaxed);
-        let queue = rtt - base;
-        let w = flow.window.load(Relaxed);
-        let age = OUTPUT_AGE.swap(0, Relaxed);
-        // A paused pane or a lull can underestimate the available bandwidth.
-        let bandwidth = bandwidth(&mut rates, control, now, rtt, got);
-        // The link's worth: full, plus TARGET_QUEUE queued.
-        let fits = (bandwidth * (base + TARGET_QUEUE)) as u32;
-        let mut next = w;
-        if queue > TARGET_QUEUE && got >= w as u64 / 4 {
-            next = fits;
-        } else if queue < TARGET_QUEUE / 2.0 && got >= w as u64 / 2 {
-            // The window is the limit: it was used up.
-            next = w.saturating_mul(2);
-        } else if queue < TARGET_QUEUE / 2.0 && age >= GROW_AGE_MS {
-            // Output waits in tmux while the network holds no queue: maybe
-            // the window (a pane paused for being late sends little, so it
-            // isn't used up), maybe tmux itself. Grow, but no further than
-            // half again what the link has shown it carries (while the
-            // window is the limit that's well over twice it).
-            next = w.saturating_mul(2).min(fits + fits / 2).max(w);
-        }
-        let next = if flow.fixed { w } else { next.clamp(floor, MAX_WINDOW) };
-        flow.window.store(next, Relaxed);
-        #[cfg(feature = "bench")]
-        if let Some(path) = &log {
-            use std::io::Write;
-            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
-                let _ = writeln!(f, "{:.3} rtt {:.1} base {:.1} got {} rate {:.1} MB/s age {} window {} -> {}", t_start.elapsed().as_secs_f64(), rtt * 1e3, base * 1e3, got, got as f64 / rtt / 1e6, age, w, next);
-            }
-        }
-        // The first ping can include session setup. Get a second baseline,
-        // then let russh handle idle keepalives. Dropping Handler closes
-        // the channel, so an idle tuner exits with its connection.
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        if !first && activity.recv().await.is_none() {
-            break;
-        }
-    }
-}
-
-/// Start the connection thread; `control`: tmux control mode (see Flow).
-pub fn spawn(target: Target, forwards: Forwards, control: bool) -> Ssh {
+/// Start the connection thread.
+pub fn spawn(target: Target, forwards: Forwards) -> Ssh {
     let (tx, mut rx) = mpsc::unbounded_channel::<Command>();
     std::thread::Builder::new()
         .name("ssh".into())
@@ -559,26 +405,21 @@ pub fn spawn(target: Target, forwards: Forwards, control: bool) -> Ssh {
             crate::sampler::register_current_thread("ssh");
             let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
             rt.block_on(async move {
-                let conn = Arc::new(Connection { target, forwards: forwards.clone(), control: control.into(), current: Mutex::new(None), connecting: tokio::sync::Mutex::new(()) });
-                for &port in &forwards.local {
+                let conn = Arc::new(Connection { target, forwards, attempt: Mutex::new(None) });
+                for &port in &conn.forwards.local {
                     listen_local(port, conn.clone());
                 }
                 let mut windows: HashMap<WindowId, mpsc::UnboundedSender<ShellCommand>> = HashMap::new();
                 while let Some(cmd) = rx.recv().await {
                     match cmd {
-                        Command::Open { id, size, control, exec, events, wake } => {
+                        Command::Open { id, size, shell, events, wake } => {
                             let (wtx, wrx) = mpsc::unbounded_channel();
                             windows.insert(id, wtx);
-                            tokio::spawn(window_task(conn.clone(), exec, control, size, wrx, events, Arc::from(wake)));
+                            tokio::spawn(window_task(conn.clone(), shell, size, wrx, events, Arc::from(wake)));
                         }
-                        Command::Reconnect(control) => {
-                            conn.control.store(control, Relaxed);
-                            let old = conn.current.lock().unwrap().take();
-                            if let Some((h, _)) = old {
-                                tokio::spawn(async move {
-                                    let _ = h.disconnect(russh::Disconnect::ByApplication, "", "en").await;
-                                });
-                            }
+                        Command::Reconnect => {
+                            windows.clear();
+                            conn.reset().await;
                         }
                         Command::Data(id, generation, d) => {
                             windows.get(&id).map(|w| w.send(ShellCommand::Data(generation, d)));
@@ -605,8 +446,7 @@ pub fn spawn(target: Target, forwards: Forwards, control: bool) -> Ssh {
 // later, until the window closes.
 async fn window_task(
     conn: Arc<Connection>,
-    exec: Option<String>,
-    control: bool,
+    launch: Shell,
     mut size: (u16, u16),
     mut rx: mpsc::UnboundedReceiver<ShellCommand>,
     events: mpsc::Sender<Event>,
@@ -615,7 +455,7 @@ async fn window_task(
     let mut generation = 0;
     loop {
         generation += 1;
-        let Some(reason) = shell(&conn, exec.as_deref(), control, generation, &mut size, &mut rx, &events, &wake).await else { return };
+        let Some(reason) = shell(&conn, &launch, generation, &mut size, &mut rx, &events, &wake).await else { return };
         let event = Event::Ended(reason);
         if events.send(event).await.is_err() {
             return;
@@ -704,19 +544,25 @@ fn ready_now<F: std::future::Future>(f: F) -> Option<F::Output> {
 }
 
 // One shell. Returns why it ended, or None when the window is gone.
-#[allow(clippy::too_many_arguments)]
 async fn shell(
     conn: &Arc<Connection>,
-    exec: Option<&str>,
-    control: bool,
+    launch: &Shell,
     generation: Generation,
     size: &mut (u16, u16),
     rx: &mut mpsc::UnboundedReceiver<ShellCommand>,
     events: &mpsc::Sender<Event>,
     wake: &Arc<dyn Fn() + Send + Sync>,
 ) -> Option<String> {
+    let control = launch.control();
     crate::presentlog::mark("connection-start");
-    let (handle, bulk) = match conn.get().await {
+    // A queued Open can already belong to a retired mode. Check the
+    // window first, before even asking for a connection in that mode.
+    let result = tokio::select! {
+        biased;
+        _ = events.closed() => return None,
+        result = async { conn.get(control).await } => result,
+    };
+    let Connected { handle, bulk, uploads } = match result {
         Ok(h) => h,
         Err(e) => return Some(e),
     };
@@ -733,14 +579,12 @@ async fn shell(
     }
     // A control client reads commands and writes lines: no terminal (a pty
     // would echo the commands back).
-    if !control {
-        if let Err(e) = ch.request_pty(false, "xterm-256color", size.0 as u32, size.1 as u32, 0, 0, &[]).await {
-            return Some(format!("ssh: {e}"));
-        }
+    if !control && let Err(e) = ch.request_pty(false, "xterm-256color", size.0 as u32, size.1 as u32, 0, 0, &[]).await {
+        return Some(format!("ssh: {e}"));
     }
-    let started = match exec {
-        Some(cmd) => ch.exec(false, cmd).await,
-        None => ch.request_shell(false).await,
+    let started = match launch {
+        Shell::Control(cmd) | Shell::Direct(Some(cmd)) => ch.exec(false, cmd.as_str()).await,
+        Shell::Direct(None) => ch.request_shell(false).await,
     };
     if let Err(e) = started {
         return Some(format!("ssh: {e}"));
@@ -794,7 +638,7 @@ async fn shell(
                     break;
                 }
             }
-            cmd = recv_for(rx, generation, control) => match cmd {
+            cmd = recv_for(rx, generation, control) => match cmd.filter(|_| !events.is_closed()) {
                 Some(ShellCommand::Data(_, d)) => {
                     crate::presentlog::mark("ssh-write");
                     if wr.data(&d[..]).await.is_err() {
@@ -813,11 +657,13 @@ async fn shell(
                         emit(Event::Uploaded(target, Err("session changed".into()))).await?;
                         continue;
                     }
-                    let conn = (handle.clone(), bulk.clone());
+                    let active = uploads.subscribe();
+                    let (handle, bulk) = (handle.clone(), bulk.clone());
                     let (events, wake) = (events.clone(), wake.clone());
                     let owner = Arc::downgrade(&session);
                     tokio::spawn(async move {
-                        let result = upload(conn, files, owner).await;
+                        let result = upload(handle, bulk, files, owner).await;
+                        drop(active);
                         if events.send(Event::Uploaded(target, result)).await.is_ok() {
                             wake();
                         }
@@ -846,105 +692,16 @@ fn listen_local(port: u16, conn: Arc<Connection>) {
             let Ok(listener) = TcpListener::bind((addr, port)).await else { return };
             loop {
                 let Ok((sock, peer)) = listener.accept().await else { continue };
-                let Some((handle, closed)) = conn.current() else { continue }; // not connected: drop it
+                let Some(Connected { handle, bulk, .. }) = conn.current() else { continue }; // not connected: drop it
                 tokio::spawn(async move {
                     if let Ok(ch) = handle.channel_open_direct_tcpip("127.0.0.1", port as u32, peer.ip().to_string(), peer.port() as u32).await {
                         let _ = sock.set_nodelay(true);
-                        forward(sock, ch, closed).await;
+                        forward(sock, ch, bulk).await;
                     }
                 });
             }
         });
     }
-}
-
-// Each forwarded channel can queue a full SSH window ahead of the next
-// keystroke. Share one byte budget across forwards and SFTP, never shells.
-// A ping behind a batch tells us when that batch has reached the server.
-// Keep several batches in flight so we don't stop for a round trip each time.
-struct Upstream {
-    handle: std::sync::OnceLock<std::sync::Weak<Handle>>,
-    permits: tokio::sync::Semaphore,
-    pending: AtomicU32,
-    window: AtomicU32,
-    base_us: AtomicU32,
-}
-
-impl Upstream {
-    fn new() -> Self {
-        Self {
-            handle: Default::default(),
-            permits: tokio::sync::Semaphore::new(WINDOW_CONTROL as usize),
-            pending: 0.into(),
-            window: WINDOW_CONTROL.into(),
-            base_us: 0.into(),
-        }
-    }
-
-    async fn sent(self: &Arc<Self>, n: u32) {
-        // Charge after writing. A stalled destination mustn't hold credits
-        // while waiting for its own SSH channel to become writable.
-        self.permits.acquire_many(n).await.unwrap().forget();
-        let w = self.window.load(Relaxed);
-        if self.pending.fetch_add(n, Relaxed) + n < (w / 8).clamp(16 * 1024, 128 * 1024) {
-            return;
-        }
-        let bytes = self.pending.swap(0, Relaxed);
-        let up = self.clone();
-        let start = Instant::now();
-        tokio::spawn(async move {
-            let rtt = if let Some(h) = up.handle.get().and_then(|h| h.upgrade())
-                && matches!(tokio::time::timeout(Duration::from_secs(3), h.send_ping()).await, Ok(Ok(())))
-            {
-                Some(start.elapsed().as_micros() as u32)
-            } else {
-                None
-            };
-            up.release(w, bytes, rtt);
-        });
-        // Let the ping enter the SSH queue before the next batch.
-        tokio::task::yield_now().await;
-    }
-
-    fn release(&self, w: u32, bytes: u32, rtt_us: Option<u32>) {
-        let base = self.base_us.load(Relaxed);
-        let mut next = w;
-        if let Some(rtt) = rtt_us && base != 0 {
-            // Allow one batch's transmission time plus the same queue
-            // target as the receive window. Grow only when limited.
-            let delay = rtt.saturating_sub(base + base / 8);
-            let target = (TARGET_QUEUE * 1e6) as u32;
-            if delay > 2 * target {
-                next = (w - bytes).max(MIN_WINDOW);
-            } else if delay < target && self.permits.available_permits() < bytes as usize {
-                next = (w + w / 4).min(WINDOW + WINDOW_CONTROL);
-            }
-        }
-        // Only one reply adjusts a given window. Even a failed probe must
-        // return its credits, or the next transfer could wait forever.
-        let grant = if self.window.compare_exchange(w, next, Relaxed, Relaxed).is_ok() { bytes + next - w } else { bytes };
-        self.permits.add_permits(grant as usize);
-    }
-}
-
-#[test]
-fn upload_credits_survive_late_and_failed_probes() {
-    let up = Upstream::new();
-    up.base_us.store(20_000, Relaxed);
-    let w = WINDOW_CONTROL;
-    let batch = w / 8;
-    up.permits.try_acquire_many(w).unwrap().forget();
-    up.release(w, batch, Some(80_000));
-    assert_eq!(up.window.load(Relaxed), w - batch);
-    up.release(w, batch, Some(80_000)); // same old window
-    up.release(w, w - 2 * batch, None);
-    assert_eq!(up.permits.available_permits(), (w - batch) as usize);
-    up.permits.try_acquire_many(w - batch).unwrap().forget();
-    up.release(w - batch, batch, Some(20_000));
-    let grown = up.window.load(Relaxed);
-    assert!(grown > w - batch);
-    up.release(w - batch, w - 2 * batch, None);
-    assert_eq!(up.permits.available_permits(), grown as usize);
 }
 
 // A channel EOF can be a legitimate half-close. Only when the whole SSH
@@ -971,132 +728,4 @@ async fn forward(local: impl tokio::io::AsyncRead + tokio::io::AsyncWrite, chann
         _ = async { tokio::try_join!(upload, download) } => {}
         _ = closed.changed() => {}
     }
-}
-
-// Pasted and dropped files: SFTP on the current connection, into a fresh
-// private folder so the files keep their own names.
-async fn upload((handle, bulk): Connected, upload: Upload, owner: std::sync::Weak<()>) -> Result<Vec<String>, String> {
-    use russh_sftp::client::SftpSession;
-    use russh_sftp::protocol::{FileAttributes, OpenFlags};
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use crate::clipboard::{Image, dib_to_png};
-    const CHUNK: usize = 256 * 1024;
-    let connected = || (owner.strong_count() != 0).then_some(()).ok_or("session ended");
-    connected()?;
-    let ch = handle.channel_open_session().await.map_err(|e| e.to_string())?;
-    ch.request_subsystem(true, "sftp").await.map_err(|e| e.to_string())?;
-    // Pace the actual channel writes, including pipelined SFTP requests.
-    let (sftp_io, stream) = tokio::io::duplex(64 * 1024);
-    tokio::spawn(forward(stream, ch, bulk));
-    let sftp = SftpSession::new(sftp_io).await.map_err(|e| e.to_string())?;
-    let mut dir = String::new();
-    for attempt in 0.. {
-        dir = format!("/tmp/upload-{:08x}", rand_u32());
-        match sftp.create_dir(&dir).await {
-            Ok(()) => break,
-            Err(e) if attempt >= 4 => return Err(e.to_string()),
-            Err(_) => {} // name taken, most likely
-        }
-    }
-    let mut private = FileAttributes::empty();
-    private.permissions = Some(0o700);
-    let mut paths = Vec::new();
-    let result: Result<(), String> = async {
-        sftp.set_metadata(&dir, private).await.map_err(|e| e.to_string())?;
-        let mut create = async |name: String| {
-            connected()?;
-            let path = format!("{dir}/{name}");
-            let mut attrs = FileAttributes::empty();
-            attrs.permissions = Some(0o600);
-            let flags = OpenFlags::CREATE | OpenFlags::WRITE | OpenFlags::EXCLUDE;
-            let file = sftp.open_with_flags_and_attributes(&path, flags, attrs).await.map_err(|e| e.to_string())?;
-            paths.push(path);
-            Ok::<_, String>(file)
-        };
-        match upload {
-            Upload::Files(files) => {
-                let mut names = std::collections::HashSet::new();
-                let mut buf = vec![0; CHUNK];
-                for file in files {
-                    let name = upload_name(&file, &mut names)?;
-                    let mut src = tokio::fs::File::open(&file).await.map_err(|e| format!("{name}: {e}"))?;
-                    let mut dst = create(name).await?;
-                    loop {
-                        connected()?;
-                        let n = src.read(&mut buf).await.map_err(|e| e.to_string())?;
-                        if n == 0 { break; }
-                        dst.write_all(&buf[..n]).await.map_err(|e| e.to_string())?;
-                    }
-                    dst.shutdown().await.map_err(|e| e.to_string())?;
-                }
-            }
-            Upload::Image(image) => {
-                let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis();
-                let png = match image {
-                    Image::Png(bytes) => bytes,
-                    Image::Dib(bytes) => tokio::task::spawn_blocking(move || dib_to_png(&bytes)).await
-                        .map_err(|e| e.to_string())?.ok_or("unsupported clipboard bitmap")?,
-                };
-                let mut dst = create(format!("pasted-{ms}-0.png")).await?;
-                for chunk in png.chunks(CHUNK) {
-                    connected()?;
-                    dst.write_all(chunk).await.map_err(|e| e.to_string())?;
-                }
-                dst.shutdown().await.map_err(|e| e.to_string())?;
-            }
-        }
-        connected()?;
-        Ok(())
-    }.await;
-    if result.is_err() {
-        // A multi-file paste is all or nothing. Only remove files we created.
-        for path in &paths {
-            let _ = sftp.remove_file(path).await;
-        }
-        let _ = sftp.remove_dir(dir).await;
-    }
-    let _ = sftp.close().await;
-    result.map(|_| paths)
-}
-
-// Keep paths shell-safe and disambiguate both identical and sanitized names.
-fn upload_name(file: &std::path::Path, used: &mut std::collections::HashSet<String>) -> Result<String, String> {
-    let base = file.file_name().ok_or("invalid file name")?.to_string_lossy();
-    let mut name: String = base.chars().map(|c| if c.is_ascii_alphanumeric() || "._-".contains(c) { c } else { '_' }).collect();
-    if name.chars().all(|c| c == '.') {
-        name = "file".into();
-    }
-    if used.insert(name.clone()) {
-        return Ok(name);
-    }
-    let dot = name.rfind('.').filter(|&i| i > 0).unwrap_or(name.len());
-    let (stem, ext) = name.split_at(dot);
-    for n in 2.. {
-        let candidate = format!("{stem}-{n}{ext}");
-        if used.insert(candidate.clone()) {
-            return Ok(candidate);
-        }
-    }
-    unreachable!()
-}
-
-#[test]
-fn upload_paths_are_unique_after_sanitizing() {
-    let mut names = std::collections::HashSet::new();
-    let mut name = |p: &str| upload_name(std::path::Path::new(p), &mut names).unwrap();
-    assert_eq!(name("a/a b.txt"), "a_b.txt");
-    assert_eq!(name("b/a b.txt"), "a_b-2.txt");
-    assert_eq!(name("a_b.txt"), "a_b-3.txt");
-    assert_eq!(name(".env"), ".env");
-    assert_eq!(name(".env"), ".env-2");
-}
-
-fn rand_u32() -> u32 {
-    let mut b = [0u8; 4];
-    #[link(name = "bcrypt")]
-    unsafe extern "system" {
-        fn BCryptGenRandom(alg: *mut std::ffi::c_void, buf: *mut u8, len: u32, flags: u32) -> i32;
-    }
-    unsafe { BCryptGenRandom(std::ptr::null_mut(), b.as_mut_ptr(), 4, 2) };
-    u32::from_le_bytes(b)
 }
