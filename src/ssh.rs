@@ -104,6 +104,7 @@ pub struct Handler {
     remote_ports: Vec<u16>,
     problem: Arc<Mutex<Option<String>>>,
     flow: Arc<Flow>,
+    activity: mpsc::Sender<()>,
 }
 
 impl client::Handler for Handler {
@@ -138,12 +139,12 @@ impl client::Handler for Handler {
     }
 
     async fn data(&mut self, _channel: russh::ChannelId, data: &[u8], _session: &mut client::Session) -> Result<(), Self::Error> {
-        self.flow.bytes.fetch_add(data.len() as u64, Relaxed);
+        self.flow.received(data.len(), &self.activity);
         Ok(())
     }
 
     async fn extended_data(&mut self, _channel: russh::ChannelId, _ext: u32, data: &[u8], _session: &mut client::Session) -> Result<(), Self::Error> {
-        self.flow.bytes.fetch_add(data.len() as u64, Relaxed);
+        self.flow.received(data.len(), &self.activity);
         Ok(())
     }
 
@@ -195,9 +196,7 @@ impl Connection {
             return Ok(h);
         }
         let control = self.control.load(Relaxed);
-        let (h, flow) = connect(&self.target, &self.forwards, control).await?;
-        let h = Arc::new(h);
-        tokio::spawn(tune(h.clone(), flow, control));
+        let h = connect(&self.target, &self.forwards, control).await?;
         // -R: ask the server to listen on "localhost", like OpenSSH without
         // a bind address. A port another client already holds fails quietly.
         // Send the requests together, but wait for all replies before the
@@ -216,8 +215,7 @@ impl Connection {
 /// Why a server without post-quantum key exchange is refused.
 const PQ_REFUSED: &str = "offers no post-quantum key exchange (mlkem768x25519 needs OpenSSH 9.9, sntrup761x25519 8.5). Refusing to connect";
 
-// The connection and its Flow.
-async fn connect(target: &Target, forwards: &Forwards, control: bool) -> Result<(Handle, Arc<Flow>), String> {
+async fn connect(target: &Target, forwards: &Forwards, control: bool) -> Result<Arc<Handle>, String> {
     let problem = Arc::new(Mutex::new(None));
     let start = if control { WINDOW_CONTROL } else { WINDOW };
     // Bench builds: SVWINDOW=<bytes> fixes the window there.
@@ -269,7 +267,14 @@ async fn connect(target: &Target, forwards: &Forwards, control: bool) -> Result<
         },
         ..Default::default()
     });
-    let handler = Handler { target: target.clone(), remote_ports: forwards.remote.clone(), problem: problem.clone(), flow: flow.clone() };
+    let (activity, rx) = mpsc::channel(1);
+    let handler = Handler {
+        target: target.clone(),
+        remote_ports: forwards.remote.clone(),
+        problem: problem.clone(),
+        flow: flow.clone(),
+        activity,
+    };
     let connect = async {
         // Bench builds: SVCONNECT=<addr:port> connects there instead (a test
         // relay), still checking the real host's key.
@@ -306,7 +311,9 @@ async fn connect(target: &Target, forwards: &Forwards, control: bool) -> Result<
         let hash = session.best_supported_rsa_hash().await.ok().flatten().flatten();
         if let Ok(r) = session.authenticate_publickey(&target.user, PrivateKeyWithHashAlg::new(Arc::new(key), hash)).await {
             if r.success() {
-                return Ok((session, flow));
+                let h = Arc::new(session);
+                tokio::spawn(tune(h.clone(), flow, control, rx));
+                return Ok(h);
             }
         }
     }
@@ -366,11 +373,43 @@ struct Flow {
     fixed: bool,
 }
 
+impl Flow {
+    // Wake the tuner on bulk output, even when it arrives in many small
+    // packets. One pending wake is enough. Never block the SSH reader.
+    fn received(&self, len: usize, activity: &mpsc::Sender<()>) {
+        let n = len as u64;
+        let before = self.bytes.fetch_add(n, Relaxed);
+        if before / PROBE_BYTES != (before + n) / PROBE_BYTES {
+            let _ = activity.try_send(());
+        }
+    }
+}
+
+#[test]
+fn bulk_output_wakes_tuner_once_across_packets() {
+    let flow = Flow { window: WINDOW_CONTROL.into(), bytes: 0.into(), fixed: false };
+    let (tx, mut rx) = mpsc::channel(1);
+    let step = PROBE_BYTES as usize;
+    flow.received(step - 1, &tx);
+    assert!(rx.try_recv().is_err());
+    flow.received(1, &tx);
+    assert_eq!(rx.try_recv(), Ok(()));
+    flow.received(step, &tx);
+    flow.received(2 * step, &tx);
+    assert_eq!(rx.try_recv(), Ok(()));
+    assert!(rx.try_recv().is_err());
+    assert_eq!(flow.bytes.load(Relaxed), 4 * step as u64);
+    flow.received(step, &tx);
+    assert_eq!(rx.try_recv(), Ok(()));
+}
+
 /// Normal mode: the starting window and the floor.
 const WINDOW: u32 = 2 * 1024 * 1024;
 /// Control mode's starting window, and its floor.
 const WINDOW_CONTROL: u32 = 256 * 1024;
 const MIN_WINDOW: u32 = 64 * 1024;
+// Start measuring within half a window, even at the smallest setting.
+const PROBE_BYTES: u64 = MIN_WINDOW as u64 / 2;
 const MAX_WINDOW: u32 = 16 * 1024 * 1024;
 const TARGET_QUEUE: f64 = 0.005;
 /// Control mode: the latest output's age in tmux (ms, %extended-output),
@@ -380,7 +419,7 @@ const GROW_AGE_MS: u32 = 20;
 const RATE_SAMPLES: usize = 16;
 
 // Adapt the connection's window while it lasts (see Flow).
-async fn tune(h: Arc<Handle>, flow: Arc<Flow>, control: bool) {
+async fn tune(h: Arc<Handle>, flow: Arc<Flow>, control: bool, mut activity: mpsc::Receiver<()>) {
     let floor = if control { MIN_WINDOW } else { WINDOW };
     // The lowest round trip seen: the link's own, with no queue.
     let mut base = f64::INFINITY;
@@ -400,6 +439,7 @@ async fn tune(h: Arc<Handle>, flow: Arc<Flow>, control: bool) {
         }
         let rtt = t0.elapsed().as_secs_f64();
         let got = flow.bytes.load(Relaxed) - b0;
+        let first = base.is_infinite();
         base = base.min(rtt);
         let queue = rtt - base;
         let w = flow.window.load(Relaxed);
@@ -436,9 +476,13 @@ async fn tune(h: Arc<Handle>, flow: Arc<Flow>, control: bool) {
                 let _ = writeln!(f, "{:.3} rtt {:.1} base {:.1} got {} rate {:.1} MB/s age {} window {} -> {}", t_start.elapsed().as_secs_f64(), rtt * 1e3, base * 1e3, got, got as f64 / rtt / 1e6, age, w, next);
             }
         }
-        // Often while output flows, rarely when idle (the window doesn't
-        // matter then; a ping a second keeps the base round trip fresh).
-        tokio::time::sleep(if got > 0 { Duration::from_millis(20) } else { Duration::from_secs(1) }).await;
+        // The first ping can include session setup. Get a second baseline,
+        // then let russh handle idle keepalives. Dropping Handler closes
+        // the channel, so an idle tuner exits with its connection.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        if !first && activity.recv().await.is_none() {
+            break;
+        }
     }
 }
 
