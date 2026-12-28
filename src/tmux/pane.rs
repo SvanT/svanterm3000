@@ -554,6 +554,20 @@ mod tests {
     }
 
     #[test]
+    fn captured_links_only_join_soft_wraps() {
+        let mut c = client();
+        c.seed(1);
+        block(&mut c, "");
+        block(&mut c, "W https://ex\nW ample.org/\n- path\n- /next\n- \n- \n");
+        block(&mut c, "0 5 3 1 10 6 2000 7,25 block 0 default 0 5 0 0 8\n");
+        let t = &c.panes[&1].term;
+        for row in 0..3 {
+            assert_eq!(t.link_at(1, row, 10).as_deref(), Some("https://example.org/path"));
+        }
+        assert_eq!(t.link_at(1, 3, 10), None);
+    }
+
+    #[test]
     fn wrapped_tab_keeps_its_width_after_resize() {
         let mut c = client();
         c.seed(1);

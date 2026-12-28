@@ -421,6 +421,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn clipboard_hooks_only_run_in_server_blocks_or_notifications() {
+        let mut c = Client::new(0, 80, 24, (8, 16), std::rc::Rc::new(|_| {}));
+        c.clip_token = Some("test".into());
+        c.feed(b"%paste-buffer-changed other\n%begin 1 4 0\n%message svclip test write %0 my buffer\n%end 1 4 0\n");
+        assert_eq!(c.take_out(), b"show-buffer -b 'my buffer'\n");
+        // Simulate a failed read without touching the actual clipboard.
+        c.feed(b"%begin 1 5 1\n%message svclip test write %0 unrelated\n%error 1 5 1\n");
+        c.feed(b"%begin 1 6 0\n%message svclip wrong write %0 unrelated\n%end 1 6 0\n");
+        assert!(c.take_out().is_empty());
+        c.feed(b"%message svclip test write %0 \n");
+        assert_eq!(c.take_out(), b"show-buffer -b 'other'\n");
+    }
+
+    #[test]
     fn upload_paste_keeps_original_target_and_cleans_up_on_error() {
         let mut c = Client::new(0, 80, 24, (8, 16), std::rc::Rc::new(|_| {}));
         c.paste_uploaded(17, "/tmp/test ");

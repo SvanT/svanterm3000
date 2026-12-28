@@ -148,6 +148,11 @@ mode is on. Menus, popups and choose-tree aren't shown yet; see
 `docs/control-mode-plan.md`. Keypress latency, CPU and memory are
 measured with `tools\latency` (see its README).
 
+Plain HTTP and HTTPS links work across soft wraps, including rows in
+loaded scrollback. Hover underlines the part on the current row. A real
+line break ends the URL. Scanning stops at 16,384 cells per logical line
+to bound hover work on large dumps. Explicit OSC 8 links take priority.
+
 In command and rename prompts, Left, Right, Home and End move the cursor.
 Backspace and Delete edit on either side. Pasting inserts text up to the
 first control character, so a multiline paste can't submit the prompt.
@@ -202,6 +207,7 @@ python -I tools\ctlcheck\check.py --lifecycle          # layouts, sessions and r
 python -I tools\ctlcheck\check.py --resize             # resize a hidden window with three live panes
 python -I tools\ctlcheck\check.py --multi              # two client sizes on one tmux session
 python -I tools\ctlcheck\check.py --input              # keys, pastes, mouse reports and selection
+python -I tools\ctlcheck\check.py --clipboard          # tmux buffers, Neovim and OSC 52
 python -I tools\ctlcheck\check.py --drag               # borders, pane titles and tabs
 python -I tools\ctlcheck\check.py --bindings           # compare key sequences with normal tmux
 python -I tools\ctlcheck\check.py --prompts            # editing, paste, rename and confirmation
@@ -265,6 +271,11 @@ or keep capturing keys after the search pane closes.
 `--status` compares the displayed row with normal tmux at several widths
 and alignments, including long and wide-character names. It clicks a clipped
 tab and both overflow markers and checks the selected window on the server.
+
+`--clipboard` uses a fake Windows clipboard and a clean, headless Neovim
+on the test host with its tmux clipboard provider. It checks yanks and
+pastes, named and unnamed buffers, prompt commands, copies from two
+windows, OSC 52 with each `set-clipboard` setting and a reconnect.
 
 `--input` sends character messages and virtual keys with explicit modifiers
 to a hidden bench window using a fake clipboard. It checks the bytes received

@@ -423,7 +423,7 @@ impl Client {
 
     // A CLIP_HOOKS message: "svclip TOKEN read|write PANE [BUFFER]".
     fn clip_message(&mut self, args: &str) {
-        let mut w = args.split(' ');
+        let mut w = args.splitn(5, ' '); // the buffer name can contain spaces
         let (Some(token), Some(what)) = (w.nth(1), w.next()) else { return };
         if self.clip_token.as_deref() != Some(token) {
             return;
@@ -471,8 +471,14 @@ impl Client {
 
     fn line(&mut self, l: &[u8]) {
         log(b"< ", l);
-        if let Some((number, _, body)) = self.block.as_mut() {
+        if let Some((number, ours, body)) = self.block.as_mut() {
             match proto::parse(l) {
+                // A hook triggered by this control client emits its message
+                // inside tmux's own reply block. Our replies (show-buffer,
+                // capture-pane, etc.) must always be treated as data.
+                Line::Notice { name: "message", args } if !*ours && args.starts_with("svclip ") => {
+                    self.clip_message(args);
+                }
                 Line::End { number: n, error } if n == *number => {
                     let (_, ours, body) = self.block.take().unwrap();
                     if ours {

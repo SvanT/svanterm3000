@@ -10,6 +10,7 @@ screen.
     python tools/ctlcheck/check.py --resize
     python tools/ctlcheck/check.py --multi
     python tools/ctlcheck/check.py --input
+    python tools/ctlcheck/check.py --clipboard
     python tools/ctlcheck/check.py --drag
     python tools/ctlcheck/check.py --bindings
     python tools/ctlcheck/check.py --status
@@ -20,10 +21,12 @@ in git). No window takes focus; nothing touches tmux session main or the
 user's tmux config (the server runs with -f /dev/null)."""
 
 import argparse
+import base64
 import ctypes
 import hashlib
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -670,6 +673,91 @@ def lifecycle(name, rdir, hwnd, app_dump, report, resize=False):
 PASTE = "a" * 4095 + "🌍" + "å漢字\t'\"\\$HOME; #{pane_id}\r\nnext\n" * 250 + "end;"
 
 
+def clipboard_checks(t, rdir, hwnd, title, env, report):
+    """Run real tmux and Neovim clipboard commands against the bench clipboard."""
+    got, want = {}, {}
+    log = env["SVCLIPLOG"]
+
+    def copies():
+        if not os.path.exists(log):
+            return []
+        with open(log, encoding="utf-8") as f:
+            return [json.loads(line) for line in f]
+
+    def check(label, expected, action, unordered=False):
+        start = len(copies())
+        action()
+        time.sleep(.25)
+        actual = copies()[start:]
+        got[label] = sorted(actual) if unordered else actual
+        want[label] = sorted(expected) if unordered else expected
+
+    def command(window, cmd):
+        for ch in "\x02:" + cmd + "\r":
+            user32.SendMessageW(wintypes.HWND(window), 0x102, ord(ch), 0)
+
+    def run_in_pane(cmd):
+        remote(f"{t} respawn-pane -kt %0 {shlex.quote(cmd + '; exec sleep 300')}")
+
+    check("plain buffer stays in tmux", [], lambda: remote(f"{t} set-buffer private"))
+    check("unnamed copy before plain buffer", ["first"], lambda: remote(f"{t} set-buffer -w first \\; set-buffer plain"))
+    check("named buffer with spaces", ["named"], lambda: remote(
+        f"{t} set-buffer -b two unrelated; {t} set-buffer -b 'two words' -w named"))
+    check("multiline Unicode and trailing newline", ["漢字\nline\\two\n"], lambda: remote(
+        f"printf '%s\\n' 漢字 'line\\two' | {t} load-buffer -w -"))
+    check("copy from command prompt", ["prompt"], lambda: command(hwnd, "set-buffer -w prompt"))
+    check("untrusted display message", [], lambda: remote(f"{t} display-message 'svclip invalid write %0 two'"))
+
+    with open(env["SVCLIPTEXTFILE"], "wb") as f:
+        f.write("pasted 漢字".encode())
+    command(hwnd, "refresh-client -l")
+    got["paste from command prompt"] = remote(f"sleep .15; {t} save-buffer -")
+    want["paste from command prompt"] = "pasted 漢字"
+    remote(f"{t} set-buffer previous")
+    # Use the installed provider, including its 50 ms refresh-client wait.
+    script = f"""call setreg('+', 'yanked 漢字')
+sleep 200m
+call writefile([getreg('+')], '{rdir}/pasted')
+qa!
+"""
+    remote(f"printf %s {shlex.quote(script)} > {rdir}/clip.vim")
+
+    def nvim():
+        run_in_pane(f"nvim --clean -i NONE --headless --cmd \"let g:clipboard='tmux'\" -S {rdir}/clip.vim")
+        for _ in range(10):
+            value = remote(f"cat {rdir}/pasted 2>/dev/null || true")
+            if value:
+                break
+            time.sleep(.1)
+        got["Neovim paste"] = value
+        want["Neovim paste"] = "pasted 漢字\n"
+
+    check("Neovim yank", ["yanked 漢字"], nvim)
+    for mode in ["external", "on", "off"]:
+        remote(f"{t} set -s set-clipboard {mode}")
+        time.sleep(1.2)  # tmux checks format subscriptions once a second
+        data = base64.b64encode(mode.encode()).decode()
+        check(f"OSC 52 with set-clipboard {mode}", [mode] if mode == "on" else [],
+              lambda: run_in_pane(f"printf '\\033]52;c;{data}\\007'"))
+
+    other = second_window(hwnd, title)
+    try:
+        time.sleep(1)
+
+        def both():
+            command(hwnd, "set-buffer -w -b left L")
+            command(other, "set-buffer -w -b right R")
+
+        check("two clients copying concurrently", ["L", "R"], both, unordered=True)
+    finally:
+        user32.PostMessageW(other, WM_CLOSE, 0, 0)
+    time.sleep(.25)
+    remote(f"{t} detach-client -s cc")
+    time.sleep(2)
+    check("copy after reconnect", ["new"], lambda: remote(f"{t} set-buffer -w new"))
+    return compare_cases(got, want, report)
+
+
 def input_checks(name, rdir, hwnd, app_dump, report, env):
     """Read what each raw PTY received, including escapes invisible in a screenshot."""
     t = f"tmux -L {name}"
@@ -1218,6 +1306,7 @@ def main():
     ap.add_argument("--resize", action="store_true", help="resize the Windows client with three live panes")
     ap.add_argument("--multi", action="store_true", help="check two differently sized clients on one session")
     ap.add_argument("--input", action="store_true", help="check keys, pastes, mouse reports and selection in tmux panes")
+    ap.add_argument("--clipboard", action="store_true", help="check tmux buffers, Neovim and OSC 52 with a fake clipboard")
     ap.add_argument("--drag", action="store_true", help="drag borders, pane titles and tabs")
     ap.add_argument("--bindings", action="store_true", help="compare control-mode bindings with a normal tmux client")
     ap.add_argument("--status", action="store_true", help="compare window list overflow and tab targets")
@@ -1267,7 +1356,7 @@ def main():
                 print(f"{state} {scen} {seed} {cols}x{rows}" + ("".join("\n  " + d for d in detail) if state == "DIFF" else ""), flush=True)
         return
     name = f"svbench-ctl{uuid.uuid4().hex[:12]}"
-    mode = next((k for k in ("multi", "input", "resize", "lifecycle", "drag", "bindings", "status", "prompts") if getattr(args, k)), "")
+    mode = next((k for k in ("multi", "input", "clipboard", "resize", "lifecycle", "drag", "bindings", "status", "prompts") if getattr(args, k)), "")
     out = os.path.join(HERE, "out", mode)
     os.makedirs(out, exist_ok=True)
     for f in os.listdir(out):
@@ -1281,7 +1370,9 @@ def main():
     remote(f"mkdir -p {rdir}")
     scp(os.path.join(HERE, "gen.py"), os.path.join(HERE, "cap.py"), f"{HOST}:{rdir}/")
     t = f"tmux -L {name}"
-    if args.status:
+    if args.clipboard:
+        remote(f"{t} -f /dev/null new-session -d -s cc 'exec sleep 300' && {t} set -g assume-paste-time 0")
+    elif args.status:
         remote(f"{t} -f /dev/null new-session -d -s cc -n alpha 'exec sleep 300' && "
                f"{t} set -g status-left 'L:' && {t} set -g status-right ':END' && "
                f"{t} setw -g window-status-format '#I:#W' && {t} setw -g window-status-current-format '#I:#W*' && "
@@ -1320,7 +1411,7 @@ def main():
     title = "SVTEST-" + name.removeprefix("svbench-")
     env = dict(os.environ, SVMONITOR="DISPLAY1", SVPANEDUMP=dump, SVNOCLIPBOARD="1")
     si = subprocess.STARTUPINFO()
-    if args.input:
+    if args.input or args.clipboard:
         env["SVCLIPBUSY"] = os.path.join(out, "clipboard-busy")
         env["SVCLIPLOG"] = os.path.join(out, "copies.txt")
         env["SVCLIPTEXTFILE"] = os.path.join(out, "paste.txt")
@@ -1343,7 +1434,7 @@ def main():
         json.dump({"sshHost": host}, f)
     if args.prompts:
         env["SVCLIPTEXTFILE"] = os.path.join(out, "paste.txt")
-    if args.drag or args.bindings or args.status or args.prompts:
+    if args.drag or args.bindings or args.status or args.prompts or args.clipboard:
         env.update(SVHIDDEN="1", SVTMUXLOG=os.path.join(out, "tmux.log"))
     app = subprocess.Popen([os.path.abspath(args.exe), "--exec", f"{t} -C attach -t cc", "--exec-other", f"{t} attach -t cc", "--control", "--title", title], env=env, cwd=out, startupinfo=si)
     report = []
@@ -1404,6 +1495,8 @@ def main():
             failed = status_checks(t, hwnd, app_dump, report)
         elif args.prompts:
             failed = prompt_checks(t, rdir, hwnd, app_dump, report, env["SVCLIPTEXTFILE"])
+        elif args.clipboard:
+            failed = clipboard_checks(t, rdir, hwnd, title, env, report)
         elif args.input:
             failed = input_checks(name, rdir, hwnd, app_dump, report, env)
         elif args.lifecycle or args.resize:

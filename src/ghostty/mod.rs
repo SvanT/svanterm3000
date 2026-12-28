@@ -297,6 +297,8 @@ impl Terminal {
     /// The link at a cell (an OSC 8 hyperlink, or a URL in the text) and the
     /// columns it covers on that row, inclusive.
     pub fn link_span(&self, col: u16, row: u16, cols: u16) -> Option<(String, u16, u16)> {
+        let cols = cols.min(self.size().0);
+        if col >= cols { return None; }
         if let Some(uri) = self.hyperlink(col, row) {
             let (mut a, mut b) = (col, col);
             while a > 0 && self.hyperlink(a - 1, row).as_ref() == Some(&uri) {
@@ -307,9 +309,37 @@ impl Terminal {
             }
             return Some((uri, a, b));
         }
-        let base = self.grid_ref(0, row)?;
-        let cells = unsafe { Self::row_at(base, cols.min(self.size().0)) };
-        crate::links::url_at(&cells, col)
+        // A soft wrap can split even the scheme. Follow it through scrollback
+        // and below the viewport, then clip the underline to the hovered row.
+        // Bound mouse work on very long lines (e.g. a base64 dump).
+        const MAX_CELLS: u32 = 16384;
+        let (back, history) = self.scrolled();
+        let hit = u32::try_from(history - back).ok()?.checked_add(row.into())?;
+        let mut y = hit;
+        let mut base = self.screen_row(y)?;
+        while y > 0 && Self::row_flag(&base, GhosttyRowData_GHOSTTY_ROW_DATA_WRAP_CONTINUATION) {
+            y -= 1;
+            if (hit - y) * u32::from(cols) >= MAX_CELLS { return None; }
+            base = self.screen_row(y)?;
+        }
+        let mut line = crate::copymode::Row::new(false);
+        let mut span = None;
+        loop {
+            let start = line.cellsize();
+            if start + u32::from(cols) > MAX_CELLS { return None; }
+            unsafe { Self::append_row(&mut line, base, cols, true) };
+            if y == hit {
+                span = Some(start as u16..line.cellsize() as u16);
+            }
+            if !line.wrapped { break; }
+            y += 1;
+            base = self.screen_row(y)?;
+        }
+        let span = span?;
+        let x = span.start + col;
+        if x >= span.end { return None; } // wide character wrapped before this cell
+        let (url, a, b) = crate::links::url_at(&line, x)?;
+        Some((url, a.saturating_sub(span.start), b.min(span.end - 1) - span.start))
     }
 
     /// Clipboard text as the terminal wants it pasted: bracketed when the
@@ -418,25 +448,36 @@ impl Terminal {
 
     /// Row `y` of the scrollback and screen (0: the oldest), for copy mode.
     pub fn read_row(&self, y: u32, cols: u16) -> crate::copymode::Row {
+        let mut out = crate::copymode::Row::new(false);
+        if let Some(base) = self.screen_row(y) {
+            unsafe { Self::append_row(&mut out, base, cols, false) };
+        }
+        out
+    }
+
+    fn screen_row(&self, y: u32) -> Option<GhosttyGridRef> {
         unsafe {
             let point = GhosttyPoint { tag: GhosttyPointTag_GHOSTTY_POINT_TAG_SCREEN, value: GhosttyPointValue { coordinate: GhosttyPointCoordinate { x: 0, y } } };
             let mut base: GhosttyGridRef = std::mem::zeroed();
-            if ghostty_terminal_grid_ref(self.raw, point, &mut base) != GhosttyResult_GHOSTTY_SUCCESS {
-                return crate::copymode::Row::new(false);
+            (ghostty_terminal_grid_ref(self.raw, point, &mut base) == GhosttyResult_GHOSTTY_SUCCESS).then_some(base)
+        }
+    }
+
+    fn row_flag(base: &GhosttyGridRef, flag: GhosttyRowData) -> bool {
+        unsafe {
+            let mut row: GhosttyRow = 0;
+            let mut value = false;
+            if ghostty_grid_ref_row(base, &mut row) == GhosttyResult_GHOSTTY_SUCCESS {
+                ghostty_row_get(row, flag, &mut value as *mut _ as *mut c_void);
             }
-            Self::row_at(base, cols)
+            value
         }
     }
 
     // The first cell of a valid row with at least cols columns.
-    unsafe fn row_at(base: GhosttyGridRef, cols: u16) -> crate::copymode::Row {
+    unsafe fn append_row(out: &mut crate::copymode::Row, base: GhosttyGridRef, cols: u16, for_link: bool) {
         unsafe {
-            let mut row: GhosttyRow = 0;
-            let mut wrapped = false;
-            if ghostty_grid_ref_row(&base, &mut row) == GhosttyResult_GHOSTTY_SUCCESS {
-                ghostty_row_get(row, GhosttyRowData_GHOSTTY_ROW_DATA_WRAP, &mut wrapped as *mut _ as *mut c_void);
-            }
-            let mut out = crate::copymode::Row::new(wrapped);
+            out.wrapped = Self::row_flag(&base, GhosttyRowData_GHOSTTY_ROW_DATA_WRAP);
             let mut s = String::new();
             for x in 0..cols {
                 // The row's cells are side by side in its page.
@@ -450,7 +491,9 @@ impl Terminal {
                     continue;
                 }
                 if wide == GhosttyCellWide_GHOSTTY_CELL_WIDE_SPACER_HEAD {
-                    out.push(' ');
+                    // This cell is empty because a wide glyph moved to the
+                    // next row. Keep its column in copy mode, omit it in a URL.
+                    if !for_link { out.push(' '); }
                     continue;
                 }
                 let mut tag: GhosttyCellContentTag = 0;
@@ -466,10 +509,9 @@ impl Terminal {
                     out.push(if cp == 0 { ' ' } else { char::from_u32(cp).unwrap_or(' ') });
                 }
             }
-            if !wrapped {
+            if !out.wrapped {
                 out.trim();
             }
-            out
         }
     }
 
@@ -841,6 +883,68 @@ mod tests {
         assert!(!t.held());
         t.write_output(b"\x1b[?2026hF\x1bc", &mut rs);
         assert!(!t.held());
+    }
+
+    #[test]
+    fn wrapped_url_has_one_target_and_row_local_spans() {
+        let mut t = term(12, 5);
+        let url = "https://example.org/abc?x=1";
+        t.write(format!("see this {url}.\r\nunrelated").as_bytes());
+        for (row, a, b) in [(0, 9, 11), (1, 0, 11), (2, 0, 11)] {
+            for col in a..=b {
+                assert_eq!(t.link_span(col, row, 12), Some((url.into(), a, b)));
+            }
+        }
+        assert_eq!(t.link_at(8, 0, 12), None);
+        assert_eq!(t.link_at(0, 3, 12), None);
+        assert_eq!(t.link_at(2, 4, 12), None);
+        t.resize(20, 5, 8, 16);
+        assert_eq!(t.link_at(10, 0, 20).as_deref(), Some(url));
+        assert_eq!(t.link_at(0, 1, 20).as_deref(), Some(url));
+    }
+
+    #[test]
+    fn link_crosses_viewport_edges_but_not_hard_breaks() {
+        let mut t = term(10, 2);
+        t.set_scrollback(100);
+        let url = "https://example.org/path";
+        t.write(url.as_bytes());
+        assert_eq!(t.link_at(2, 1, 10).as_deref(), Some(url));
+        t.set_scrolled(1);
+        assert_eq!(t.link_at(1, 0, 10).as_deref(), Some(url));
+        assert_eq!(t.link_at(9, 1, 10).as_deref(), Some(url));
+        let mut t = term(10, 2);
+        t.write(b"http://a.b\r\n/elsewhere");
+        assert_eq!(t.link_at(4, 0, 10).as_deref(), Some("http://a.b"));
+        assert_eq!(t.link_at(1, 1, 10), None);
+    }
+
+    #[test]
+    fn wide_character_wrap_spacer_is_not_part_of_the_url() {
+        let mut t = term(10, 4);
+        let url = "http://a/漢e\u{301}";
+        t.write(format!("{url} next").as_bytes());
+        assert_eq!(t.link_span(8, 0, 10), Some((url.into(), 0, 8)));
+        assert_eq!(t.link_at(9, 0, 10), None);
+        assert_eq!(t.link_span(1, 1, 10), Some((url.into(), 0, 2)));
+    }
+
+    #[test]
+    fn oversized_logical_lines_do_not_open_a_partial_target() {
+        let mut t = term(200, 100);
+        t.write(format!("https://example.org/{}", "a".repeat(17000)).as_bytes());
+        assert_eq!(t.link_at(1, 0, 200), None);
+        assert_eq!(t.link_at(1, 84, 200), None);
+    }
+
+    #[test]
+    fn explicit_hyperlink_wins_on_both_rows() {
+        let mut t = term(12, 3);
+        let uri = "https://target.example/";
+        t.write(format!("\x1b]8;;{uri}\x1b\\https://visible.example/\x1b]8;;\x1b\\").as_bytes());
+        for row in 0..2 {
+            assert_eq!(t.link_span(3, row, 12), Some((uri.into(), 0, 11)));
+        }
     }
 
     #[test]
