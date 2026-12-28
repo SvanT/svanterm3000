@@ -424,13 +424,13 @@ def second_window(hwnd, title):
     user32.FindWindowExW.argtypes = [wintypes.HWND, wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCWSTR]
     user32.FindWindowExW.restype = wintypes.HWND
     user32.PostMessageW(hwnd, 0x8002, 0, 0)
-    for _ in range(100):
+    for _ in range(1000):
         other = user32.FindWindowExW(None, None, "svanterm", title)
         if other == hwnd:
             other = user32.FindWindowExW(None, hwnd, "svanterm", title)
         if other:
             return other
-        time.sleep(0.05)
+        time.sleep(0.005)
     raise RuntimeError("no second window")
 
 
@@ -918,11 +918,31 @@ def main():
             raise RuntimeError("no dump from the app")
 
         if args.multi:
+            # Close during SSH channel setup, then exercise a fully attached
+            # window on the same connection. Neither should leave a client.
+            for _ in range(3):
+                other = second_window(hwnd, title)
+                user32.PostMessageW(other, WM_CLOSE, 0, 0)
+                for _ in range(100):
+                    if not user32.IsWindow(wintypes.HWND(other)):
+                        break
+                    time.sleep(0.05)
+                else:
+                    raise RuntimeError("second window did not close")
             other = second_window(hwnd, title)
             try:
                 failed = multi(name, rdir, hwnd, other, app_dump, report)
             finally:
                 user32.PostMessageW(other, WM_CLOSE, 0, 0)
+            for _ in range(5):
+                clients = remote(f"{t} list-clients -F '#{{client_pid}}'").split()
+                if len(clients) == 1:
+                    break
+                time.sleep(0.2)
+            else:
+                raise RuntimeError(f"expected one tmux client after closing windows, got {clients}")
+            report.append("same one remaining tmux client")
+            print(report[-1], flush=True)
         elif args.input:
             failed = input_checks(name, rdir, hwnd, app_dump, report)
         elif args.lifecycle or args.resize:

@@ -13,10 +13,10 @@ use base64::Engine;
 use russh::client;
 use russh::keys::{PrivateKeyWithHashAlg, PublicKeyOrCertificate, load_secret_key};
 use russh::{Channel, ChannelMsg};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 
@@ -353,7 +353,7 @@ impl Ssh {
 /// server (its reply queues behind the output already sent, so its round
 /// trip is the base one plus the queue an echo would wait in) and counts
 /// what arrives meanwhile. Over TARGET_QUEUE of queue: the window becomes
-/// bandwidth (the most of the last RATE_SAMPLES) × (base round trip +
+/// bandwidth (the most of the last FLOW_SAMPLES) × (base round trip +
 /// TARGET_QUEUE). Under half that, with the window used up: it doubles;
 /// with tmux's output late instead (OUTPUT_AGE), it grows up to 1.5 times
 /// that. Bounded by the mode's floor and MAX_WINDOW.
@@ -416,41 +416,91 @@ const TARGET_QUEUE: f64 = 0.005;
 /// the most since tune last looked; output this late grows the window.
 pub static OUTPUT_AGE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 const GROW_AGE_MS: u32 = 20;
-const RATE_SAMPLES: usize = 16;
+const FLOW_SAMPLES: usize = 16;
+
+fn record_sample<T>(samples: &mut VecDeque<T>, value: T) {
+    if samples.len() == FLOW_SAMPLES {
+        samples.pop_front();
+    }
+    samples.push_back(value);
+}
+
+// On a slower link a single queued ping can take hundreds of milliseconds.
+// Don't keep sizing the window for the old link for 16 such pings.
+fn bandwidth(rates: &mut VecDeque<(Instant, f64)>, control: bool, now: Instant, rtt: f64, bytes: u64) -> f64 {
+    if control {
+        while rates.front().is_some_and(|(at, _)| now.duration_since(*at) >= Duration::from_secs(1)) {
+            rates.pop_front();
+        }
+    }
+    if bytes > 0 {
+        record_sample(rates, (now, bytes as f64 / rtt));
+    }
+    rates.iter().map(|&(_, rate)| rate).fold(0.0, f64::max)
+}
+
+#[test]
+fn control_bandwidth_expires_old_peaks_even_with_few_probes() {
+    let mut rates = VecDeque::new();
+    let start = Instant::now();
+    assert_eq!(bandwidth(&mut rates, true, start, 0.125, 1000), 8000.0);
+    assert_eq!(bandwidth(&mut rates, true, start + Duration::from_millis(500), 0.25, 100), 8000.0);
+    assert_eq!(bandwidth(&mut rates, true, start + Duration::from_secs(1), 0.25, 0), 400.0);
+}
+
+// Keeping the fastest ping forever makes a slower route look permanently
+// congested. In control mode the window can shrink enough to drain the queue.
+// Direct mode's 2 MiB floor can keep every ping queued on a slow link.
+fn base_rtt(recent: &mut VecDeque<f64>, control: bool, base: f64, rtt: f64) -> f64 {
+    if !control {
+        return base.min(rtt);
+    }
+    record_sample(recent, rtt);
+    recent.iter().copied().fold(rtt, f64::min)
+}
+
+#[test]
+fn control_rtt_follows_route_changes_but_ignores_short_queues() {
+    for control in [true, false] {
+        let mut recent = Default::default();
+        let mut base = base_rtt(&mut recent, control, f64::INFINITY, 0.004);
+        for _ in 1..FLOW_SAMPLES {
+            base = base_rtt(&mut recent, control, base, 0.044);
+            assert_eq!(base, 0.004);
+        }
+        base = base_rtt(&mut recent, control, base, 0.060);
+        assert_eq!(base, if control { 0.044 } else { 0.004 });
+        assert_eq!(base_rtt(&mut recent, control, base, 0.003), 0.003);
+    }
+}
 
 // Adapt the connection's window while it lasts (see Flow).
 async fn tune(h: Arc<Handle>, flow: Arc<Flow>, control: bool, mut activity: mpsc::Receiver<()>) {
     let floor = if control { MIN_WINDOW } else { WINDOW };
-    // The lowest round trip seen: the link's own, with no queue.
     let mut base = f64::INFINITY;
-    // Bytes a second over the last pings that saw output; the most of them
-    // is the bandwidth (one ping's can be low: a paused pane, a lull).
-    let mut rates: std::collections::VecDeque<f64> = std::collections::VecDeque::new();
+    let mut rtts = VecDeque::new();
+    let mut rates = VecDeque::new();
     #[cfg(feature = "bench")]
     let log = std::env::var("SVFLOWLOG").ok();
     #[cfg(feature = "bench")]
-    let t_start = std::time::Instant::now();
+    let t_start = Instant::now();
     while !h.is_closed() {
         let b0 = flow.bytes.load(Relaxed);
-        let t0 = std::time::Instant::now();
+        let t0 = Instant::now();
         if !matches!(tokio::time::timeout(Duration::from_secs(3), h.send_ping()).await, Ok(Ok(()))) {
             tokio::time::sleep(Duration::from_secs(1)).await;
             continue;
         }
-        let rtt = t0.elapsed().as_secs_f64();
+        let now = Instant::now();
+        let rtt = now.duration_since(t0).as_secs_f64();
         let got = flow.bytes.load(Relaxed) - b0;
         let first = base.is_infinite();
-        base = base.min(rtt);
+        base = base_rtt(&mut rtts, control, base, rtt);
         let queue = rtt - base;
         let w = flow.window.load(Relaxed);
         let age = OUTPUT_AGE.swap(0, Relaxed);
-        if got > 0 {
-            if rates.len() == RATE_SAMPLES {
-                rates.pop_front();
-            }
-            rates.push_back(got as f64 / rtt);
-        }
-        let bandwidth = rates.iter().copied().fold(0.0, f64::max);
+        // A paused pane or a lull can underestimate the available bandwidth.
+        let bandwidth = bandwidth(&mut rates, control, now, rtt, got);
         // The link's worth: full, plus TARGET_QUEUE queued.
         let fits = (bandwidth * (base + TARGET_QUEUE)) as u32;
         let mut next = w;
@@ -662,6 +712,12 @@ async fn shell(
         Ok(ch) => ch,
         Err(e) => return Some(format!("ssh: {e}")),
     };
+    // The window can close during the round trip to open the channel.
+    // Dropping a russh channel alone leaves it open on the shared connection.
+    if events.is_closed() {
+        let _ = ch.close().await;
+        return None;
+    }
     // A control client reads commands and writes lines: no terminal (a pty
     // would echo the commands back).
     if !control {
@@ -677,9 +733,18 @@ async fn shell(
         return Some(format!("ssh: {e}"));
     }
     crate::presentlog::mark("shell-started");
-    events.send(Event::Started(generation)).await.ok()?;
-    wake();
     let (mut rd, wr) = ch.split();
+    // Closing a window can also interrupt a send to a full UI queue,
+    // before we read the close from the command channel.
+    let emit = async |event| {
+        if events.send(event).await.is_err() {
+            let _ = wr.close().await;
+            return None;
+        }
+        wake();
+        Some(())
+    };
+    emit(Event::Started(generation)).await?;
     // The SSH connection can outlive this shell. An upload belongs only
     // to the shell that will receive its paths.
     let session = Arc::new(());
@@ -710,8 +775,7 @@ async fn shell(
                     }
                 }
                 if !out.is_empty() {
-                    events.send(Event::Output(out)).await.ok()?;
-                    wake();
+                    emit(Event::Output(out)).await?;
                 }
                 if closed {
                     break;
@@ -733,8 +797,7 @@ async fn shell(
                 }
                 Some(ShellCommand::Upload(target, files)) => {
                     if target.generation != generation {
-                        events.send(Event::Uploaded(target, Err("session changed".into()))).await.ok()?;
-                        wake();
+                        emit(Event::Uploaded(target, Err("session changed".into()))).await?;
                         continue;
                     }
                     let (handle, events, wake) = (handle.clone(), events.clone(), wake.clone());
