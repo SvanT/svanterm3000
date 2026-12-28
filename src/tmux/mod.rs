@@ -189,6 +189,8 @@ enum PromptKind {
 struct Prompt {
     label: String,
     input: String,
+    cursor: usize, // byte offset at a character boundary
+    pending: Option<Vec<prompt::Input>>,
     kind: PromptKind,
     // command-prompt -P: shown over this pane's last row (its first with
     // the status line on top) rather than in the status line.
@@ -640,6 +642,7 @@ impl Client {
                     // A tab index in the new session can refer to an
                     // unrelated window. Never finish the old drag here.
                     self.drag = None;
+                    self.prompt = None;
                     self.panes.clear();
                     self.windows.clear();
                     self.current = None;
@@ -886,12 +889,7 @@ impl Client {
                     self.rebuild_decor();
                 }
             }
-            Req::PromptInput => {
-                if let Some(p) = self.prompt.as_mut() {
-                    p.input = text();
-                    self.rebuild_decor();
-                }
-            }
+            Req::PromptInput => self.prompt_initial(text()),
         }
     }
 
@@ -989,6 +987,14 @@ impl Client {
 }
 
 impl Panes for Client {
+    #[cfg(feature = "bench")]
+    fn status_line(&self) -> Option<String> {
+        let start = self.status_row() * self.cols as usize;
+        Some(self.decor.get(start..start + self.cols as usize)?.iter()
+            .filter_map(|c| c.as_ref().map(|c| c.ch).filter(|&ch| ch != 0).and_then(char::from_u32))
+            .collect())
+    }
+
     fn feed(&mut self, data: &[u8]) {
         let mut lines = std::mem::take(&mut self.lines);
         lines.feed(data, |l| self.line(l));
@@ -1280,8 +1286,7 @@ impl Panes for Client {
     }
 
     fn search_step(&mut self) -> bool {
-        let Some(PromptKind::Command { copy: Some(CopyPrompt { pane, search: Some(_), .. }), .. }) = self.prompt.as_ref().map(|p| &p.kind) else { return false };
-        let id = *pane;
+        let Some((id, _)) = self.prompt.as_ref().and_then(Prompt::search) else { return false };
         match self.with_copy(id, |m, g| m.preview_step(g)).flatten() {
             Some(true) => return true,
             Some(false) => self.copy_changed(id),
@@ -1319,6 +1324,10 @@ impl Panes for Client {
     /// asked for it; newlines as carriage returns).
     fn paste(&mut self, text: &str) {
         if text.is_empty() {
+            return;
+        }
+        if self.prompt.is_some() {
+            self.prompt_paste(text);
             return;
         }
         self.scroll_to_bottom();

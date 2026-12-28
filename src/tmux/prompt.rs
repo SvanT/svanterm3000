@@ -4,7 +4,67 @@
 use crate::panes::Panes;
 use super::proto::quote;
 use super::{Client, CopyPrompt, Prompt, PromptKind, Req};
-use super::keys::tokens;
+use super::keys::{join_words, tokens};
+use super::style::{self, Cell, Style};
+
+pub(super) enum Input {
+    Key(String),
+    Paste(String),
+}
+
+impl Prompt {
+    pub(super) fn search(&self) -> Option<(u32, bool)> {
+        let PromptKind::Command { copy: Some(cp), .. } = &self.kind else { return None };
+        Some((cp.pane, cp.search?))
+    }
+
+    fn insert(&mut self, text: &str) {
+        self.input.insert_str(self.cursor, text);
+        self.cursor += text.len();
+    }
+
+    fn edit(&mut self, name: &str) {
+        let at = self.cursor;
+        let prev = || self.input[..at].char_indices().next_back().map_or(0, |(i, _)| i);
+        let next = || at + self.input[at..].chars().next().map_or(0, char::len_utf8);
+        match name {
+            "Left" | "C-b" => self.cursor = prev(),
+            "Right" | "C-f" => self.cursor = next(),
+            "Home" | "C-a" => self.cursor = 0,
+            "End" | "C-e" => self.cursor = self.input.len(),
+            "BSpace" | "C-h" => {
+                self.cursor = prev();
+                self.input.drain(self.cursor..at);
+            }
+            "DC" | "C-d" => { self.input.drain(at..next()); }
+            "C-k" => self.input.truncate(at),
+            "C-u" => {
+                self.input.clear();
+                self.cursor = 0;
+            }
+            "Space" => self.insert(" "),
+            n if n.chars().count() == 1 => self.insert(n),
+            _ => {}
+        }
+    }
+
+    // Keep the label fixed and scroll the input far enough to show the cursor.
+    pub(super) fn line(&self, width: usize, style: Style) -> (Vec<Option<Cell>>, usize) {
+        let label: usize = self.label.chars().map(style::char_width).sum();
+        let mut x = label;
+        let mut start = self.cursor;
+        for (i, c) in self.input[..self.cursor].char_indices().rev() {
+            let w = style::char_width(c);
+            if x + w >= width { break; }
+            start = i;
+            x += w;
+        }
+        let end = self.input[self.cursor..].char_indices().nth(width.saturating_sub(x))
+            .map_or(self.input.len(), |(i, _)| self.cursor + i);
+        let text = format!("{}{}", self.label, &self.input[start..end]).replace('#', "##");
+        (style::draw(&text, style, width), x.min(width.saturating_sub(1)))
+    }
+}
 
 impl Client {
     // command-prompt's arguments; from copy mode (`copy`: its pane), the
@@ -84,15 +144,48 @@ impl Client {
         if label.contains('#') {
             self.send(&format!("display-message -p {}", quote(&label)), Req::PromptLabel);
         }
-        if input.contains('#') {
+        let pending = input.contains('#').then(Vec::new);
+        if pending.is_some() {
             self.send(&format!("display-message -p {}", quote(&input)), Req::PromptInput);
         }
-        self.prompt = Some(Prompt { label, input, kind, pane: None });
+        self.prompt = Some(Prompt { label, cursor: input.len(), input, pending, kind, pane: None });
         self.rebuild_decor();
+    }
+
+    // A rename can be edited or submitted before tmux expands #W.
+    pub(super) fn prompt_initial(&mut self, input: String) {
+        let Some(p) = self.prompt.as_mut() else { return };
+        let Some(events) = p.pending.take() else { return };
+        p.cursor = input.len();
+        p.input = input;
+        self.rebuild_decor();
+        for event in events {
+            match event {
+                Input::Key(k) => self.key_name(&k),
+                Input::Paste(text) => self.paste(&text),
+            }
+        }
+    }
+
+    pub(super) fn prompt_paste(&mut self, text: &str) {
+        let Some(p) = self.prompt.as_mut() else { return };
+        if let Some(queue) = &mut p.pending {
+            queue.push(Input::Paste(text.into()));
+            return;
+        }
+        // A paste cannot confirm a command or submit a second line.
+        let PromptKind::Command { copy, .. } = &p.kind else { return };
+        if copy.is_some_and(|c| c.single || c.numeric) { return; }
+        p.insert(text.split(char::is_control).next().unwrap_or_default());
+        self.prompt_changed();
     }
 
     pub(super) fn prompt_key(&mut self, name: &str) {
         let Some(p) = self.prompt.as_mut() else { return };
+        if let Some(queue) = &mut p.pending {
+            queue.push(Input::Key(name.into()));
+            return;
+        }
         if let PromptKind::Command { copy: Some(cp), template } = &p.kind {
             let (cp, template) = (*cp, template.clone().unwrap_or_default());
             // -1: the next key is the answer.
@@ -129,10 +222,7 @@ impl Client {
             self.rebuild_decor();
             return;
         }
-        let search = match &p.kind {
-            PromptKind::Command { copy: Some(CopyPrompt { pane, search: Some(down), .. }), .. } => Some((*pane, *down)),
-            _ => None,
-        };
+        let search = p.search();
         match name {
             "Enter" => {
                 let p = self.prompt.take().unwrap();
@@ -157,16 +247,14 @@ impl Client {
                     self.copy_changed(pane);
                 }
             }
-            "BSpace" | "C-h" => {
-                p.input.pop();
-            }
-            "C-u" => p.input.clear(),
-            "Space" => p.input.push(' '),
-            n if n.chars().count() == 1 => p.input.push_str(n),
-            _ => {}
+            _ => p.edit(name),
         }
+        self.prompt_changed();
+    }
+
+    fn prompt_changed(&mut self) {
         // A search shows where it would go as it's typed.
-        if let (Some((pane, down)), Some(p)) = (search, self.prompt.as_ref()) {
+        if let Some(p) = &self.prompt && let Some((pane, down)) = p.search() {
             let text = p.input.clone();
             self.with_copy(pane, |m, g| m.search_preview(g, down, Some(&text)));
             self.copy_changed(pane);
@@ -174,22 +262,95 @@ impl Client {
         self.rebuild_decor();
     }
 
-    // A prompt's command with its input put in: from copy mode, its words
-    // are filled in one by one (no quoting needed) and run there.
+    // Substitute into parsed arguments once. Quotes, dollars, semicolons
+    // and percent signs typed into a rename are data.
     pub(super) fn run_template(&mut self, template: &str, input: &str, copy: Option<u32>) {
-        let fill = |s: &str| s.replace("%%%", input).replace("%%", input).replace("%1", input);
-        if copy.is_some() {
-            let words: Vec<String> = tokens(template).iter().map(|w| fill(w)).collect();
-            for c in words.split(|w| w == ";") {
-                if !c.is_empty() {
-                    self.run_command(c, copy);
-                }
-            }
-        } else {
-            let line = fill(template);
-            if !line.trim().is_empty() {
-                self.send(&line, Req::User);
+        for command in tokens(template).split(|s| s == ";").filter(|c| !c.is_empty()) {
+            let words: Vec<_> = command.iter().map(|word| fill(word, input)).collect();
+            if copy.is_some() {
+                self.run_command(&words, copy);
+            } else {
+                self.send(&join_words(&words), Req::User);
             }
         }
+    }
+}
+
+fn fill(mut word: &str, input: &str) -> String {
+    let mut out = String::new();
+    while let Some((before, after)) = word.split_once('%') {
+        out.push_str(before);
+        if let Some(tail) = after.strip_prefix("%%").or_else(|| after.strip_prefix(['%', '1'])) {
+            out.push_str(input);
+            word = tail;
+        } else {
+            out.push('%');
+            word = after;
+        }
+    }
+    out + word
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn client() -> Client {
+        Client::new(0, 80, 24, (8, 16), std::rc::Rc::new(|_| {}))
+    }
+
+    #[test]
+    fn early_edits_and_paste_follow_the_expanded_window_name() {
+        let mut c = client();
+        c.open_command_prompt(&tokens("-I '#W' { rename-window \"%%\" }"), None);
+        c.take_out();
+        c.key_name("Left");
+        c.paste("字 %1");
+        c.text("!\r", false);
+        assert!(c.take_out().is_empty());
+        c.reply(Req::PromptInput, false, "漢🌍\n".as_bytes().to_vec());
+        assert_eq!(c.take_out(), "'rename-window' '漢字 %1!🌍'\n".as_bytes());
+        assert!(c.prompt.is_none());
+    }
+
+    #[test]
+    fn paste_cannot_submit_or_confirm() {
+        let mut c = client();
+        c.open_command_prompt(&[], None);
+        c.paste("rename-window new\r\nkill-window");
+        assert_eq!(c.prompt.as_ref().unwrap().input, "rename-window new");
+        c.key_name("Escape");
+        c.open_confirm("kill-window");
+        c.paste("y");
+        assert!(c.prompt.is_some());
+        c.key_name("n");
+        assert!(c.take_out().is_empty());
+    }
+
+    #[test]
+    fn prompt_arguments_are_literal_and_substituted_once() {
+        let mut c = client();
+        let input = "it's \"$HOME\" ; %1 %%";
+        c.run_template("rename-window \"%%%\"", input, None);
+        assert_eq!(c.take_out(), format!("'rename-window' {}\n", quote(input)).as_bytes());
+        assert_eq!(fill("x%%:%1/%2", "%1"), "x%1:%1/%2");
+        c.run_template("unbind -n %%", "F4", None);
+        assert_eq!(c.take_out(), b"'unbind' '-n' 'F4'\nlist-keys\n");
+    }
+
+    #[test]
+    fn prompt_scroll_and_edit_use_character_boundaries() {
+        let mut c = client();
+        c.open_command_prompt(&[], None);
+        c.paste("ab漢字!");
+        c.key_name("Left");
+        let p = c.prompt.as_ref().unwrap();
+        let (line, x) = p.line(6, Style::default());
+        assert_eq!(x, 5);
+        assert_eq!(line.iter().filter_map(|cell| cell.as_ref()?.ch).collect::<String>(), ":漢字!");
+        c.key_name("BSpace");
+        c.key_name("Left");
+        c.key_name("DC");
+        assert_eq!(c.prompt.as_ref().unwrap().input, "ab!");
     }
 }

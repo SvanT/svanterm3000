@@ -12,6 +12,8 @@ screen.
     python tools/ctlcheck/check.py --input
     python tools/ctlcheck/check.py --drag
     python tools/ctlcheck/check.py --bindings
+    python tools/ctlcheck/check.py --status
+    python tools/ctlcheck/check.py --prompts
 
 Writes a report and each difference's details to tools/ctlcheck/out/ (not
 in git). No window takes focus; nothing touches tmux session main or the
@@ -980,6 +982,7 @@ def binding_checks(t, rdir, hwnd, app_dump, report):
         ("repeat pane switch", prefix, right, left, "back"),
         ("reload binding", prefix, "r", .35, f4),
         ("unbind from prompt", prefix, ":unbind -n F4\r", .35, f4),
+        ("bind from prompt template", prefix, "vQ\r", .35, f4),
     ]
 
     def run():
@@ -1002,23 +1005,160 @@ def binding_checks(t, rdir, hwnd, app_dump, report):
 
     control = run()
     remote(f"{t} unbind -qn F4; {t} select-pane -t %0")
-    send(hwnd, 0x8004, 0, 0)
+    normal_client(t, hwnd, app_dump)
+    normal = run()
+    if normal[1] != b"UUD" or normal[-2:] != [b"Q", b"\x1b[Aright"]:
+        raise RuntimeError(f"unexpected native tmux input: {normal!r}")
+    labels = [c[0] for c in cases] + ["other pane input"]
+    return compare_cases(dict(zip(labels, control)), dict(zip(labels, normal)), report)
+
+
+def normal_client(t, hwnd, app_dump):
+    user32.PostMessageW(hwnd, 0x8004, 0, 0)
     for _ in range(30):
         if len(app_dump()) == 1 and remote(f"{t} list-clients -F '#{{client_control_mode}}'").strip() == "0":
-            break
+            return
         time.sleep(.15)
-    else:
-        raise RuntimeError("normal tmux client did not attach")
-    normal = run()
-    if normal[1] != b"UUD" or normal[-1] != b"\x1b[Aright":
-        raise RuntimeError(f"unexpected native tmux input: {normal!r}")
+    raise RuntimeError("normal tmux client did not attach")
+
+
+def compare_cases(control, normal, report):
     failed = 0
-    for i, (label, *_) in enumerate(cases + [("other pane input",)]):
-        got, want = control[i], normal[i]
+    for label, want in normal.items():
+        got = control[label]
         failed += got != want
-        report.append("same " + label if got == want else f"DIFF {label}: native {want!r}, control {got!r}")
+        report.append("same " + label if got == want else f"DIFF {label}: expected {want!r}, control {got!r}")
         print(report[-1], flush=True)
     return failed
+
+
+def status_row(p):
+    return p["status"] if "status" in p else "".join(cell[0] for cell in p["rows"][-1])
+
+
+def status_checks(t, hwnd, app_dump, report):
+    cw, ch = app_dump()["0"]["cell"]
+
+    def run():
+        results = {}
+        for cols, indices in [(72, (0, 6, 11)), (41, (2, 5, 10)), (30, (0, 5, 11)), (26, (1, 9)), (15, (0, 5, 11)), (120, (0,))]:
+            if not user32.SetWindowPos(wintypes.HWND(hwnd), None, 0, 0, cols * cw, 16 * ch, 0x16):
+                raise ctypes.WinError(ctypes.get_last_error())
+            for index in indices:
+                remote(f"{t} select-window -t :{index}")
+                time.sleep(.12)
+                p = next(iter(app_dump().values()))
+                if p["grid"][0] != cols:
+                    raise RuntimeError(f"wrong width {p['grid']}")
+                results[f"{cols} cols, active {index}"] = status_row(p)
+        for justify, index in [("centre", 2), ("right", 3)]:
+            remote(f"{t} set -g status-justify {justify}; {t} select-window -t :{index}")
+            time.sleep(.2)
+            results[justify] = status_row(next(iter(app_dump().values())))
+        remote(f"{t} set -g status-justify left")
+        user32.SetWindowPos(wintypes.HWND(hwnd), None, 0, 0, 15 * cw, 16 * ch, 0x16)
+        for name in ["long-window-title-for-testing", "漢字資料", "emoji🌍"]:
+            remote(f"{t} rename-window -t :5 '{name}'; {t} select-window -t :0; {t} select-window -t :5")
+            time.sleep(.2)
+            results[name] = status_row(next(iter(app_dump().values())))
+        remote(f"{t} rename-window -t :5 foxtrot")
+        return results
+
+    control = run()
+    send = user32.SendMessageW
+    send.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    user32.SetWindowPos(wintypes.HWND(hwnd), None, 0, 0, 41 * cw, 16 * ch, 0x16)
+    remote(f"{t} select-window -t :0; {t} select-window -t :5")
+    time.sleep(.2)
+    clicks = {}
+    for label, x, want in [("left marker", 2, "5"), ("right marker", 36, "5"), ("clipped tab", 3, "3")]:
+        point = ((15 * ch + 1) << 16) | (x * cw + 1)
+        send(hwnd, 0x201, 1, point)
+        send(hwnd, 0x202, 0, point)
+        clicks[label] = want
+        control[label] = remote(f"sleep .15; {t} display-message -p '#{{window_index}}'").strip()
+    normal_client(t, hwnd, app_dump)
+    return compare_cases(control, run() | clicks, report)
+
+
+def prompt_checks(t, rdir, hwnd, app_dump, report, clipboard):
+    """Compare the effects of rename prompts, editing and confirmation on tmux."""
+    send = user32.SendMessageW
+    send.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+
+    def text(s):
+        raw = s.encode("utf-16-le")
+        for i in range(0, len(raw), 2):
+            send(hwnd, 0x102, int.from_bytes(raw[i:i + 2], "little"), 0)
+
+    def paste(s):
+        with open(clipboard, "wb") as f:
+            f.write(s.encode())
+        send(hwnd, 0x8007, ord("V"), 2)
+        text("\x16")
+
+    def run():
+        results = {}
+
+        def check(label):
+            output = remote(f"sleep .15; {t} display-message -p '#{{window_name}}'; "
+                            f"od -An -v -tx1 {rdir}/keys; : > {rdir}/keys")
+            name, _, data = output.partition("\n")
+            results[label] = name, bytes.fromhex(data)
+
+        for label, keys in [
+            ("edit rename", ["abc", 0x25, "Z"]),
+            ("delete and home", ["漢字cd", 0x24, 0x2e, 0x23, "!"]),
+            ("clear from middle", ["abc", 0x25, "\x15Z"]),
+            ("paste into prompt", ["paste"]),
+            ("quote rename", ['a "two" $HOME \\ # %1']),
+            ("cancel", ["cancel"]),
+        ]:
+            text("\x02,")
+            time.sleep(.15)
+            text("\x15")
+            for key in keys:
+                if isinstance(key, int):
+                    send(hwnd, 0x8007, key, 0)
+                elif key == "paste":
+                    paste("pasted 漢字")
+                else:
+                    text(key)
+            text("\x03" if label == "cancel" else "\r")
+            check(label)
+        text("\x02,\x15fast")
+        time.sleep(.15)
+        text("\r")
+        check("type before initial value arrives")
+        text("\x02,more\r")
+        check("append before initial value arrives")
+        text("\x02,\x15")
+        time.sleep(.15)
+        text("\x15" + "0123456789"*9)
+        time.sleep(.15)
+        results["long input"] = status_row(next(iter(app_dump().values())))
+        text("\x03")
+        text("\x02:rename-window command\r")
+        check("command prompt")
+        text("\x02yn")
+        check("decline confirmation")
+        text("\x02yk")
+        check("accept custom confirmation")
+        return results
+
+    control = run()
+    text("\x02y")
+    remote(f"sleep .1; {t} new-session -ds other -n safe 'exec sleep 300'; {t} switch-client -t other")
+    time.sleep(.35)
+    text("k")
+    control["confirmation cancelled on session switch"] = remote(
+        f"sleep .15; {t} display-message -t other: -p '#{{window_name}}'; {t} switch-client -t cc").strip()
+    time.sleep(.2)
+    remote(f"{t} rename-window original")
+    normal_client(t, hwnd, app_dump)
+    normal = run()
+    normal["confirmation cancelled on session switch"] = "safe"
+    return compare_cases(control, normal, report)
 
 
 def main():
@@ -1033,6 +1173,8 @@ def main():
     ap.add_argument("--input", action="store_true", help="check keys, pastes, mouse reports and selection in tmux panes")
     ap.add_argument("--drag", action="store_true", help="drag borders, pane titles and tabs")
     ap.add_argument("--bindings", action="store_true", help="compare control-mode bindings with a normal tmux client")
+    ap.add_argument("--status", action="store_true", help="compare window list overflow and tab targets")
+    ap.add_argument("--prompts", action="store_true", help="compare command prompts and confirmations")
     ap.add_argument("--recheck", action="store_true", help="compare the saved differences in out/ again (after changing this script)")
     ap.add_argument("--replay", action="store_true", help="the scenarios straight into tmux and libghostty-vt, no window: do they mean the same?")
     ap.add_argument("--probe", metavar="BYTES", help="what tmux and the app each make of these bytes (escapes as in Python: \x1b[3g)")
@@ -1078,7 +1220,7 @@ def main():
                 print(f"{state} {scen} {seed} {cols}x{rows}" + ("".join("\n  " + d for d in detail) if state == "DIFF" else ""), flush=True)
         return
     name = f"svbench-ctl{uuid.uuid4().hex[:12]}"
-    mode = next((k for k in ("multi", "input", "resize", "lifecycle", "drag", "bindings") if getattr(args, k)), "")
+    mode = next((k for k in ("multi", "input", "resize", "lifecycle", "drag", "bindings", "status", "prompts") if getattr(args, k)), "")
     out = os.path.join(HERE, "out", mode)
     os.makedirs(out, exist_ok=True)
     for f in os.listdir(out):
@@ -1092,12 +1234,23 @@ def main():
     remote(f"mkdir -p {rdir}")
     scp(os.path.join(HERE, "gen.py"), os.path.join(HERE, "cap.py"), f"{HOST}:{rdir}/")
     t = f"tmux -L {name}"
-    if args.bindings:
+    if args.status:
+        remote(f"{t} -f /dev/null new-session -d -s cc -n alpha 'exec sleep 300' && "
+               f"{t} set -g status-left 'L:' && {t} set -g status-right ':END' && "
+               f"{t} setw -g window-status-format '#I:#W' && {t} setw -g window-status-current-format '#I:#W*' && "
+               + " && ".join(f"{t} new-window -d -n {s} 'exec sleep 300'" for s in
+                           ["bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel", "india", "juliet", "kilo", "lima"]))
+    elif args.prompts:
+        remote(f"{t} -f /dev/null new-session -d -s cc -n original 'stty raw -echo; exec cat >> {rdir}/keys' && "
+               f"{t} set -g status-keys emacs && {t} set -g assume-paste-time 0 && "
+               f"{t} bind y confirm-before -c k -p 'apply?' 'rename-window confirmed'")
+    elif args.bindings:
         remote(f"{t} -f /dev/null new-session -d -s cc 'stty raw -echo; exec cat >> {rdir}/keys0' && "
                f"{t} split-window -hd -t cc 'stty raw -echo; exec cat >> {rdir}/keys1' && "
                f"{t} set -g assume-paste-time 0 && {t} set -g repeat-time 400 && {t} set -g prefix2 C-a && "
                f"{t} bind -r Up send-keys -l U && {t} bind -r Down send-keys -l D && "
                f"{t} bind -r z send-keys -l Z && {t} bind p switch-client -T other && "
+               f"{t} bind v command-prompt 'bind-key -n F4 send-keys -l \"%%\"' && "
                f"{t} bind -T other F1 send-keys -l F && {t} bind -T other x select-pane -R && "
                f"{t} bind -r -T other Up send-keys -l A && {t} bind -r -T other Down send-keys -l B && "
                f"echo 'bind-key -n F4 send-keys -l R' > {rdir}/reload && {t} bind r source-file {rdir}/reload")
@@ -1127,9 +1280,9 @@ def main():
             f.write(PASTE.encode())
     if mode:
         env["SVSIZE"] = "960x640"
-        if args.multi:
+        if args.multi or args.status:
             env.update(SVWHOLE="1", SVHIDDEN="1")
-        if args.resize or args.multi or args.drag:
+        if args.resize or args.multi or args.drag or args.status:
             user32.SetThreadDpiAwarenessContext(ctypes.c_void_p(-4))
             env["SVPRESENTLOG"] = os.path.join(out, "present.log")
         else:
@@ -1140,7 +1293,9 @@ def main():
         host = json.load(f)["sshHost"]
     with open(os.path.join(out, "config.json"), "w", encoding="utf-8") as f:
         json.dump({"sshHost": host}, f)
-    if args.drag or args.bindings:
+    if args.prompts:
+        env["SVCLIPTEXTFILE"] = os.path.join(out, "paste.txt")
+    if args.drag or args.bindings or args.status or args.prompts:
         env.update(SVHIDDEN="1", SVTMUXLOG=os.path.join(out, "tmux.log"))
     app = subprocess.Popen([os.path.abspath(args.exe), "--exec", f"{t} -C attach -t cc", "--exec-other", f"{t} attach -t cc", "--control", "--title", title], env=env, cwd=out, startupinfo=si)
     report = []
@@ -1197,6 +1352,10 @@ def main():
             failed = drag_checks(t, hwnd, app_dump, report)
         elif args.bindings:
             failed = binding_checks(t, rdir, hwnd, app_dump, report)
+        elif args.status:
+            failed = status_checks(t, hwnd, app_dump, report)
+        elif args.prompts:
+            failed = prompt_checks(t, rdir, hwnd, app_dump, report, env["SVCLIPTEXTFILE"])
         elif args.input:
             failed = input_checks(name, rdir, hwnd, app_dump, report, env)
         elif args.lifecycle or args.resize:

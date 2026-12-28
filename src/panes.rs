@@ -73,6 +73,9 @@ pub enum ChromeCursor {
 }
 
 pub trait Panes {
+    #[cfg(feature = "bench")]
+    fn status_line(&self) -> Option<String> { None }
+
     /// Output from the connection.
     fn feed(&mut self, data: &[u8]);
     /// The connection (re)started or ended.

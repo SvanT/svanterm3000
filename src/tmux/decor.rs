@@ -216,9 +216,7 @@ impl Client {
             let r = place.view;
             let py = if self.status_on && self.status_top { place.y } else { place.y + place.h as i32 - 1 };
             if py >= r.y as i32 && py < (r.y + r.h) as i32 && (py as usize) < rows {
-                let text = format!("{}{}", p.label, p.input).replace('#', "##");
-                let w: usize = p.label.chars().chain(p.input.chars()).map(style::char_width).sum();
-                let line = style::draw(&text, self.styles.message, place.w as usize);
+                let (line, w) = p.line(place.w as usize, self.styles.message);
                 let blank = style::Cell { ch: Some(' '), style: self.styles.message };
                 for i in 0..place.w as usize {
                     let x = place.x + i as i32;
@@ -226,7 +224,7 @@ impl Client {
                         d[py as usize * cols + x as usize] = Some(cell(line[i].as_ref().unwrap_or(&blank)));
                     }
                 }
-                let cx = (place.x + w.min(place.w.saturating_sub(1) as usize) as i32).clamp(r.x as i32, (r.x + r.w).saturating_sub(1) as i32);
+                let cx = (place.x + w as i32).clamp(r.x as i32, (r.x + r.w).saturating_sub(1) as i32);
                 self.prompt_cursor = Some((cx as u16, py as u16));
             }
         }
@@ -234,10 +232,9 @@ impl Client {
         self.tabs.clear();
         if rows > 0 && (self.status_on || status_prompt.is_some() || self.message.is_some()) {
             let (line, base) = if let Some(p) = status_prompt {
-                let text = format!("{}{}", p.label, p.input).replace('#', "##");
-                let w: usize = p.label.chars().chain(p.input.chars()).map(style::char_width).sum();
-                self.prompt_cursor = Some((w.min(cols.saturating_sub(1)) as u16, y as u16));
-                (style::draw(&text, self.styles.message, cols), self.styles.message)
+                let (line, x) = p.line(cols, self.styles.message);
+                self.prompt_cursor = Some((x as u16, y as u16));
+                (line, self.styles.message)
             } else if let Some(m) = &self.message {
                 (style::draw(&m.replace('#', "##"), self.styles.message, cols), self.styles.message)
             } else {

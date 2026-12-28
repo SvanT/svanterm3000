@@ -12,7 +12,9 @@ pub(super) struct Binding {
 }
 
 pub(super) fn changes_bindings(command: &str) -> bool {
-    matches!(command.split_whitespace().next(), Some("source" | "source-file" | "bind" | "bind-key" | "unbind" | "unbind-key"))
+    // Prompt templates quote every word, including the command name.
+    let first = command.split_whitespace().next().unwrap_or_default().trim_matches(['\'', '"']);
+    matches!(first, "source" | "source-file" | "bind" | "bind-key" | "unbind" | "unbind-key")
 }
 
 impl Client {

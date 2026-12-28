@@ -70,8 +70,9 @@ pub struct Directives {
     pub range: Option<Option<u32>>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Align {
+    #[default]
     Left,
     Centre,
     Right,
@@ -167,21 +168,63 @@ pub struct Cell {
 }
 
 /// Lays out expanded format markup in `width` cells, as tmux's
-/// format_draw: left, centre and right parts; list markers left out (the
-/// window list fits or is cut). Cells nothing is drawn in are None.
+/// format_draw. Cells nothing is drawn in are None.
 pub fn draw(markup: &str, base: Style, width: usize) -> Vec<Option<Cell>> {
     draw_ranges(markup, base, width).0
+}
+
+type Item = (Cell, Option<u32>);
+
+// Keep the tab targets with their cells as the window list scrolls.
+#[derive(Default)]
+struct WindowList {
+    cells: Vec<Item>,
+    left: Vec<Item>,
+    right: Vec<Item>,
+    focus: std::ops::Range<usize>,
+    align: Align,
+}
+
+impl WindowList {
+    fn draw(&self, x: usize, width: usize, mut put: impl FnMut(usize, &[Item])) {
+        let len = self.cells.len();
+        if len <= width {
+            let offset = match self.align {
+                Align::Left => 0,
+                Align::Centre => width / 2 - len / 2,
+                Align::Right => width - len,
+            };
+            put(x + offset, &self.cells);
+            return;
+        }
+        let left = self.left.len().min(width);
+        let right = self.right.len().min(width - left);
+        let centre = (self.focus.start + self.focus.end) / 2;
+        let start = centre.saturating_sub(width / 2);
+        if start == 0 {
+            put(x, &self.cells[..width - right]);
+            put(x + width - right, &self.right[..right]);
+        } else if start + width >= len {
+            put(x, &self.left[..left]);
+            put(x + left, &self.cells[len - width + left..]);
+        } else {
+            put(x, &self.left[..left]);
+            put(x + left, &self.cells[start + left..start + width - right]);
+            put(x + width - right, &self.right[..right]);
+        }
+    }
 }
 
 /// draw, and each cell's window (range=window|N: the window index), for
 /// clicks in the status line.
 pub fn draw_ranges(markup: &str, base: Style, width: usize) -> (Vec<Option<Cell>>, Vec<Option<u32>>) {
-    let mut parts: [Vec<(Cell, Option<u32>)>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+    let mut parts: [Vec<Item>; 3] = Default::default();
+    let mut list = WindowList::default();
     let mut range: Option<u32> = None;
-    let mut part = 0;
+    let mut part = Align::Left;
     let mut defaults = vec![base];
     let mut st = base;
-    let mut skip = false; // inside a list marker
+    let mut mode = List::Off;
     let mut fill: Option<Color> = None;
     let mut chars = markup.chars().peekable();
     while let Some(c) = chars.next() {
@@ -209,10 +252,15 @@ pub fn draw_ranges(markup: &str, base: Style, width: usize) -> (Vec<Option<Cell>
                         st = *defaults.last().unwrap();
                     }
                     if let Some(a) = d.align {
-                        part = a as usize;
+                        part = a;
                     }
                     if let Some(l) = d.list {
-                        skip = matches!(l, List::LeftMarker | List::RightMarker);
+                        mode = l;
+                        if l == List::On {
+                            list.align = part;
+                        } else if l == List::Focus {
+                            list.focus.start = list.cells.len();
+                        }
                     }
                     if d.fill.is_some() {
                         fill = d.fill;
@@ -225,12 +273,21 @@ pub fn draw_ranges(markup: &str, base: Style, width: usize) -> (Vec<Option<Cell>
                 _ => {}
             }
         }
-        if skip || c < ' ' {
+        if c < ' ' {
             continue;
         }
-        parts[part].push((Cell { ch: Some(c), style: st }, range));
+        let target = match mode {
+            List::Off => &mut parts[part as usize],
+            List::LeftMarker => &mut list.left,
+            List::RightMarker => &mut list.right,
+            List::On | List::Focus => &mut list.cells,
+        };
+        target.push((Cell { ch: Some(c), style: st }, range));
         if char_width(c) == 2 {
-            parts[part].push((Cell { ch: None, style: st }, range));
+            target.push((Cell { ch: None, style: st }, range));
+        }
+        if mode == List::Focus {
+            list.focus.end = target.len();
         }
     }
     let mut out: Vec<Option<Cell>> = vec![None; width];
@@ -240,15 +297,21 @@ pub fn draw_ranges(markup: &str, base: Style, width: usize) -> (Vec<Option<Cell>
             *c = Some(Cell { ch: Some(' '), style: Style { bg: f, ..base } });
         }
     }
-    let mut put = |at: usize, cells: &[(Cell, Option<u32>)]| {
-        for (i, (c, r)) in cells.iter().enumerate() {
-            if at + i < width {
-                out[at + i] = Some(*c);
-                ranges[at + i] = *r;
+    let mut put = |at: usize, cells: &[Item]| {
+        let len = cells.len().min(width.saturating_sub(at));
+        for (i, (c, r)) in cells[..len].iter().enumerate() {
+            // Don't draw half a wide glyph over an overflow marker.
+            if (i == 0 && c.ch.is_none()) || (i + 1 == len && c.ch.is_some_and(|c| char_width(c) == 2)) {
+                continue;
             }
+            out[at + i] = Some(*c);
+            ranges[at + i] = *r;
         }
     };
     let [left, centre, right] = &parts;
+    if !list.cells.is_empty() {
+        list.draw(left.len(), width.saturating_sub(left.len() + right.len() + centre.len()), &mut put);
+    }
     put(width.saturating_sub(right.len()), right);
     put(width.saturating_sub(centre.len()) / 2, centre);
     put(0, left);
@@ -285,6 +348,27 @@ mod tests {
         assert_eq!(r(8), None); // the space between
         assert_eq!((r(9), r(20)), (Some(1), Some(1)));
         assert_eq!(r(21), None);
+    }
+
+    #[test]
+    fn clipped_tabs_keep_their_targets() {
+        let markup = "L#[list=on]#[list=left-marker]<#[list=right-marker]>#[list=on]\
+            #[range=window|1]abcdef#[list=focus range=window|2]漢字#[list=on range=window|3]ghijkl\
+            #[norange nolist align=right]R";
+        let (cells, ranges) = draw_ranges(markup, Style::default(), 10);
+        assert_eq!(text(&cells), "L<f漢.字.g>R");
+        assert_eq!(ranges, [None, None, Some(1), Some(2), Some(2), Some(2), Some(2), Some(3), None, None]);
+        let (cells, ranges) = draw_ranges(markup, Style::default(), 6);
+        assert_eq!(text(&cells), "L<..>R");
+        assert_eq!(ranges, [None; 6]);
+        assert_eq!(text(&draw(markup, Style::default(), 3)), "L<R");
+        assert!(draw(markup, Style::default(), 0).is_empty());
+    }
+
+    #[test]
+    fn window_list_uses_space_between_fixed_labels() {
+        let markup = "L:#[list=on align=centre]abc#[nolist align=right]R";
+        assert_eq!(text(&draw(markup, Style::default(), 9)), "L:..abc.R");
     }
 
     #[test]

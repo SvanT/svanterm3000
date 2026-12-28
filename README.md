@@ -148,12 +148,19 @@ mode is on. Menus, popups and choose-tree aren't shown yet; see
 `docs/control-mode-plan.md`. Keypress latency, CPU and memory are
 measured with `tools\latency` (see its README).
 
+In command and rename prompts, Left, Right, Home and End move the cursor.
+Backspace and Delete edit on either side. Pasting inserts text up to the
+first control character, so a multiline paste can't submit the prompt.
+Confirmations require a keypress and are cancelled on session changes.
+
 Around the panes the mouse manages them (`src/tmux/drag.rs`; tmux sends a
 control client no mouse, so the app works out the drag and sends the
 commands):
 
 - **Tabs:** clicking one selects it. Dragging one onto another moves it
-  there, and the tabs between shift over.
+  there, and the tabs between shift over. When the list overflows, it
+  scrolls to keep the current window visible. Even a partly visible tab
+  selects its own window.
 - **Borders:** dragging one resizes the panes on either side, as tmux's
   own mouse resize would. The app works out the new layout and sends it
   whole with `select-layout`; unit tests check it against layouts tmux
@@ -195,6 +202,8 @@ python -I tools\ctlcheck\check.py --multi              # two client sizes on one
 python -I tools\ctlcheck\check.py --input              # keys, pastes, mouse reports and selection
 python -I tools\ctlcheck\check.py --drag               # borders, pane titles and tabs
 python -I tools\ctlcheck\check.py --bindings           # compare key sequences with normal tmux
+python -I tools\ctlcheck\check.py --prompts            # editing, paste, rename and confirmation
+python -I tools\ctlcheck\check.py --status             # window list layout and clicks
 python -I tools\ctlcheck\check.py --scenarios fuzz --seeds 3
 python -I tools\ctlcheck\check.py --replay             # no window: tmux and libghostty-vt only
 python -I tools\ctlcheck\check.py --replay --scenarios unicode
@@ -244,6 +253,14 @@ panes and reloading bindings. tmux decides whether a repeat is still active.
 SvanTerm refreshes its key list after a binding or prompt in that client
 runs `source-file`, `bind-key` or `unbind-key` directly. Changes made from
 another client or a shell are picked up on reattach.
+
+`--prompts` compares prompt edits and the bytes reaching the pane with
+normal tmux, including edits sent before the initial window name arrives.
+It also checks that a pending confirmation cannot affect another session.
+
+`--status` compares the displayed row with normal tmux at several widths
+and alignments, including long and wide-character names. It clicks a clipped
+tab and both overflow markers and checks the selected window on the server.
 
 `--input` sends character messages and virtual keys with explicit modifiers
 to a hidden bench window using a fake clipboard. It checks the bytes received
