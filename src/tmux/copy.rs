@@ -170,7 +170,7 @@ impl Client {
             return;
         }
         clipboard_set(self.hwnd, text);
-        self.set_buffer(text, append, None);
+        self.set_buffer(text, append);
     }
 
     // refresh-now: what the pane printed since copy mode began comes in

@@ -17,6 +17,7 @@ user's tmux config (the server runs with -f /dev/null)."""
 
 import argparse
 import ctypes
+import hashlib
 import json
 import os
 import shutil
@@ -663,7 +664,7 @@ def lifecycle(name, rdir, hwnd, app_dump, report, resize=False):
 PASTE = "a" * 4095 + "🌍" + "å漢字\t'\"\\$HOME; #{pane_id}\r\nnext\n" * 250 + "end;"
 
 
-def input_checks(name, rdir, hwnd, app_dump, report):
+def input_checks(name, rdir, hwnd, app_dump, report, env):
     """Read what each raw PTY received, including escapes invisible in a screenshot."""
     t = f"tmux -L {name}"
     failed = 0
@@ -719,10 +720,42 @@ def input_checks(name, rdir, hwnd, app_dump, report):
     key(ord("V"), 2)
     text("\x16")
     check("multiline paste", paste)
+    # Simulate another app briefly holding the clipboard, including a key
+    # typed before it releases the lock. The paste must still come first.
+    busy = env["SVCLIPBUSY"]
+    open(busy, "wb").close()
+    try:
+        key(ord("V"), 2)
+        text("\x16")
+        key(ord("A"))
+        text("a")
+    finally:
+        os.remove(busy)
+    check("busy clipboard followed by typing", paste + b"a")
+
+    # More than the SSH channel window. A per-chunk reply can stall both
+    # directions. Compare on the server to avoid dumping megabytes of hex.
+    with open(env["SVCLIPTEXTFILE"], "wb") as f:
+        f.write(PASTE.encode() * 320)
+    key(ord("V"), 2)
+    text("\x16!")
+    with open(env["SVCLIPTEXTFILE"], "wb") as f:
+        f.write(PASTE.encode())
+    expected = paste * 320 + b"!"
+    got = remote(f"for i in $(seq 1 100); do [ $(wc -c < {rdir}/keys0) -ge {len(expected)} ] && break; "
+                 f"sleep .1; done; sha256sum {rdir}/keys0; : > {rdir}/keys0")
+    if got.split()[0] != hashlib.sha256(expected).hexdigest():
+        raise RuntimeError("large paste or following key stalled or differed")
+    report.append("same large paste followed by typing")
+    print(report[-1], flush=True)
+
     text("\x02x")
     key(0x26)
     text("next")
-    check("prefix switch immediately followed by application Up and text", right=b"\x1bOAnext")
+    key(ord("V"), 2)
+    text("\x16")
+    check("prefix switch immediately followed by application Up, text and paste",
+          right=b"\x1bOAnext\x1b[200~" + paste + b"\x1b[201~")
     key(ord("V"), 2)
     text("\x16")
     check("bracketed paste", right=b"\x1b[200~" + paste + b"\x1b[201~")
@@ -781,7 +814,11 @@ def input_checks(name, rdir, hwnd, app_dump, report):
         send(hwnd, 0x200, 1, left + 24)
         if cancel:
             send(hwnd, 0x001f, 0, 0)
-        send(hwnd, 0x202, 0, left + 220)
+        open(busy, "wb").close()
+        try:
+            send(hwnd, 0x202, 0, left + 220)
+        finally:
+            os.remove(busy)
         got = remote(f"sleep 0.3; {t} show-buffer").rstrip()
         want = "untouched" if cancel else sample
         ok = got == want and not app_dump()["0"]["copy"]
@@ -789,6 +826,12 @@ def input_checks(name, rdir, hwnd, app_dump, report):
         label = "cancel selection" if cancel else "wide selection through button release"
         report.append(("same " if ok else f"DIFF expected {want!r}, got {got!r} ") + label)
         print(report[-1], flush=True)
+    with open(env["SVCLIPLOG"], encoding="utf-8") as f:
+        copies = f.read().splitlines()
+    if len(copies) != 1 or "abc漢字" not in copies[0]:
+        raise RuntimeError(f"expected a single copy after clipboard release, got {copies!r}")
+    report.append("same copy after clipboard release")
+    print(report[-1], flush=True)
     return failed
 
 
@@ -876,7 +919,11 @@ def main():
     env = dict(os.environ, SVMONITOR="DISPLAY1", SVPANEDUMP=dump, SVNOCLIPBOARD="1")
     si = subprocess.STARTUPINFO()
     if args.input:
-        env["SVCLIPTEXT"] = PASTE
+        env["SVCLIPBUSY"] = os.path.join(out, "clipboard-busy")
+        env["SVCLIPLOG"] = os.path.join(out, "copies.txt")
+        env["SVCLIPTEXTFILE"] = os.path.join(out, "paste.txt")
+        with open(env["SVCLIPTEXTFILE"], "wb") as f:
+            f.write(PASTE.encode())
     if mode:
         env["SVSIZE"] = "960x640"
         if args.multi:
@@ -944,7 +991,7 @@ def main():
             report.append("same one remaining tmux client")
             print(report[-1], flush=True)
         elif args.input:
-            failed = input_checks(name, rdir, hwnd, app_dump, report)
+            failed = input_checks(name, rdir, hwnd, app_dump, report, env)
         elif args.lifecycle or args.resize:
             failed = lifecycle(name, rdir, hwnd, app_dump, report, args.resize)
         for scen in [] if mode else args.scenarios.split(","):

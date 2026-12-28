@@ -136,24 +136,23 @@ pub fn quote(s: &str) -> String {
 
 /// Any text (newlines, control characters, quotes) as one double-quoted
 /// tmux word.
-pub fn quote_text(s: &str) -> String {
-    let mut q = String::with_capacity(s.len() + 2);
-    q.push('"');
-    for c in s.chars() {
+pub fn quote_text(q: &mut Vec<u8>, s: &str) {
+    q.reserve(s.len() + 2);
+    q.push(b'"');
+    for c in s.bytes() {
         match c {
-            '"' | '\\' | '$' => {
-                q.push('\\');
+            b'"' | b'\\' | b'$' => {
+                q.push(b'\\');
                 q.push(c);
             }
-            '\n' => q.push_str("\\n"),
-            '\r' => q.push_str("\\r"),
-            '\t' => q.push_str("\\t"),
-            c if (c as u32) < 0x20 || c as u32 == 0x7f => q.push_str(&format!("\\{:03o}", c as u32)),
+            b'\n' => q.extend_from_slice(b"\\n"),
+            b'\r' => q.extend_from_slice(b"\\r"),
+            b'\t' => q.extend_from_slice(b"\\t"),
+            0..=31 | 127 => q.extend_from_slice(&[b'\\', b'0' + (c >> 6), b'0' + ((c >> 3) & 7), b'0' + (c & 7)]),
             c => q.push(c),
         }
     }
-    q.push('"');
-    q
+    q.push(b'"');
 }
 
 /// Splits a byte stream into lines, keeping a partial last line for later.
@@ -279,7 +278,9 @@ mod tests {
         assert_eq!(quote(";"), "';'");
         assert_eq!(quote("'"), "\"'\"");
         assert_eq!(quote("M-'"), "\"M-'\"");
-        assert_eq!(quote_text("a\"b$c\\d\ne\x01"), "\"a\\\"b\\$c\\\\d\\ne\\001\"");
+        let mut out = Vec::new();
+        quote_text(&mut out, "a\"b$c\\d\ne\x01");
+        assert_eq!(out, b"\"a\\\"b\\$c\\\\d\\ne\\001\"");
     }
 
     #[test]

@@ -161,7 +161,9 @@ enum Req {
     ClipOption,
     // A buffer for the Windows clipboard (load-buffer -w).
     ClipCopy,
-    UploadPaste(String),
+    MaySwitch,
+    SetPaste(String),
+    Paste(String),
 }
 
 #[derive(Clone, Default)]
@@ -419,7 +421,7 @@ impl Client {
             "read" => {
                 // As a terminal answers tmux: the clipboard in a new buffer.
                 if let Some(text) = clipboard_get(self.hwnd) {
-                    self.set_buffer(&text, false, None);
+                    self.set_buffer(&text, false);
                 }
             }
             "write" => {
@@ -434,16 +436,25 @@ impl Client {
         }
     }
 
-    // Keep each command small and split only at UTF-8 boundaries.
-    fn set_buffer(&mut self, mut text: &str, mut append: bool, name: Option<&str>) {
-        let target = name.map(|n| format!("-b {n} ")).unwrap_or_default();
-        while !text.is_empty() {
-            let (chunk, rest) = text.split_at(text.floor_char_boundary(4096));
-            let a = if append { "-a " } else { "" };
-            self.send(&format!("set-buffer {a}{target}-- {}", quote_text(chunk)), Req::Ignore);
-            text = rest;
-            append = true;
+    fn set_buffer(&mut self, text: &str, append: bool) {
+        if text.is_empty() {
+            return;
         }
+        self.out.extend_from_slice(if append { b"set-buffer -a -- " } else { b"set-buffer -- " });
+        quote_text(&mut self.out, text);
+        self.out.push(b'\n');
+        self.reqs.push_back(Req::Ignore);
+    }
+
+    fn paste_buffer(&mut self, text: &str, pane: Option<u32>) {
+        // A control line executes only once complete. Interrupting the write
+        // cannot leave a partial buffer, and tmux sends no per-chunk replies
+        // that could fill SSH's receive queue while we're still writing.
+        let name = format!("svpaste-{}", random_token());
+        let target = pane.map(|id| format!(" -t %{id}")).unwrap_or_default();
+        self.out.extend_from_slice(format!("set-buffer -b {name} -- ").as_bytes());
+        quote_text(&mut self.out, text);
+        self.send(&format!(" ; paste-buffer -p -d -b {name}{target}"), Req::SetPaste(name));
     }
 
     fn line(&mut self, l: &[u8]) {
@@ -693,12 +704,21 @@ impl Client {
     fn reply(&mut self, req: Req, error: bool, body: Vec<u8>) {
         let text = || String::from_utf8_lossy(reply_lines(&body).next().unwrap_or_default()).into_owned();
         match req {
-            Req::Ignore => {}
-            Req::UploadPaste(name) => {
+            Req::Ignore | Req::MaySwitch => {}
+            Req::SetPaste(name) => {
+                if error {
+                    // tmux skips the rest of the command group on failure.
+                    self.message = Some(format!("Paste failed: {}", text()));
+                    self.rebuild_decor();
+                } else {
+                    self.reqs.push_front(Req::Paste(name));
+                }
+            }
+            Req::Paste(name) => {
                 if error {
                     // -d only removes the temporary buffer on success.
                     self.send(&format!("delete-buffer -b {name}"), Req::Ignore);
-                    self.message = Some(format!("Upload paste failed: {}", text()));
+                    self.message = Some(format!("Paste failed: {}", text()));
                     self.rebuild_decor();
                 }
             }
@@ -1167,7 +1187,7 @@ impl Panes for Client {
     /// Make a pane the active one (a click in it).
     fn select(&mut self, id: u32) {
         if self.active_pane() != Some(id) {
-            self.send(&format!("select-pane -t %{id}"), Req::Ignore);
+            self.send(&format!("select-pane -t %{id}"), Req::MaySwitch);
         }
     }
 
@@ -1281,24 +1301,29 @@ impl Panes for Client {
     /// Text into the active pane, as tmux pastes (bracketed if the pane
     /// asked for it; newlines as carriage returns).
     fn paste(&mut self, text: &str) {
-        let text = text.replace("\r\n", "\n");
         if text.is_empty() {
             return;
         }
         self.scroll_to_bottom();
-        // Buffers are shared across clients, including other SvanTerm windows.
-        let name = format!("svpaste-{}", random_token());
-        self.set_buffer(&text, false, Some(&name));
-        self.send(&format!("paste-buffer -p -d -b {name}"), Req::Ignore);
+        // Pin the destination before a slow transfer. If a preceding binding
+        // can still switch panes, let tmux resolve it in command order.
+        let pane = if self.reqs.iter().any(|r| matches!(r, Req::MaySwitch | Req::User)) {
+            None
+        } else {
+            self.active_pane()
+        };
+        if text.contains("\r\n") {
+            self.paste_buffer(&text.replace("\r\n", "\n"), pane);
+        } else {
+            self.paste_buffer(text, pane);
+        }
     }
 
     fn paste_uploaded(&mut self, pane: u32, paths: &str) {
         if self.active_pane() == Some(pane) {
             self.scroll_to_bottom();
         }
-        let name = format!("svpaste-{}", random_token());
-        self.set_buffer(paths, false, Some(&name));
-        self.send(&format!("paste-buffer -p -d -b {name} -t %{pane}"), Req::UploadPaste(name));
+        self.paste_buffer(paths, Some(pane));
     }
 
     fn set_hover(&mut self, hover: Option<Hover>) {

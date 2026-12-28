@@ -104,6 +104,8 @@ const DISPLAY_TIMER: usize = 7;
 const DISPLAY_SETTLE_MS: u32 = 500;
 const CURSOR_TIMER: usize = 8;
 const UPLOAD_ERROR_TIMER: usize = 9;
+const CLIP_COPY_TIMER: usize = 10;
+const PASTE_TIMER: usize = 11;
 const UNCLOAK_AFTER_MS: u32 = 500;
 const PREWARM_FIRST_MS: u32 = 1;
 const PREWARM_EVERY_MS: u32 = 10;
@@ -185,6 +187,17 @@ impl CopyPress {
     }
 }
 
+enum DeferredKey {
+    Down(u16, GhosttyMods),
+    Char(u16, bool),
+}
+
+struct PendingPaste {
+    retry: clipboard::Retry,
+    pane: Option<u32>,
+    keys: Vec<DeferredKey>,
+}
+
 struct App {
     id: ssh::WindowId,
     hwnd: HWND,
@@ -202,6 +215,7 @@ struct App {
     rows: u16,
     high_surrogate: Option<u16>,
     suppress_char: bool,
+    pending_paste: Option<PendingPaste>,
     mouse: ghostty::MouseEncoder,
     // Fractional wheel deltas belong to one pane and one Shift state.
     wheel: Option<(u32, bool, i32)>,
@@ -562,6 +576,7 @@ impl App {
                     any = true;
                 }
                 ssh::Event::Ended(reason) => {
+                    self.cancel_paste();
                     crate::presentlog::mark("shell-ended");
                     trace!(mark(format!("message {reason}")));
                     self.generation = 0;
@@ -619,6 +634,10 @@ impl App {
         // Some shortcuts (Ctrl+Tab) never generate WM_CHAR. Suppression
         // belongs only to the keydown that requested it.
         self.suppress_char = false;
+        if let Some(paste) = &mut self.pending_paste {
+            paste.keys.push(DeferredKey::Down(vk, mods));
+            return true;
+        }
         let ctrl = mods as u32 & GHOSTTY_MODS_CTRL != 0;
         let shift = mods as u32 & GHOSTTY_MODS_SHIFT != 0;
         let alt = mods as u32 & GHOSTTY_MODS_ALT != 0;
@@ -673,20 +692,56 @@ impl App {
         self.ssh.send(ssh::Command::Upload(self.id, target, upload));
     }
 
+    fn cancel_paste(&mut self) {
+        if self.pending_paste.take().is_some() {
+            unsafe { let _ = KillTimer(Some(self.hwnd), PASTE_TIMER); }
+        }
+    }
+
     fn paste(&mut self) {
-        // Copied files and screenshots are uploaded and their paths pasted.
-        let files = clipboard::get_files(self.hwnd);
-        if !files.is_empty() {
-            self.upload(ssh::Upload::Files(files));
-            return;
+        let content = clipboard::paste(self.hwnd);
+        if matches!(content, clipboard::Paste::Busy) && unsafe { SetTimer(Some(self.hwnd), PASTE_TIMER, 10, None) } != 0 {
+            self.pending_paste = Some(PendingPaste {
+                retry: clipboard::Retry::new(),
+                pane: self.panes.active_pane(),
+                keys: Vec::new(),
+            });
+        } else {
+            self.apply_paste(content);
         }
-        if let Some(image) = clipboard::get_image(self.hwnd) {
-            self.upload(ssh::Upload::Image(image));
-            return;
+    }
+
+    // Keep following keys in order while waiting for the clipboard. A click
+    // can change the target, so give the paste one last try before it.
+    fn retry_paste(&mut self, last_try: bool) {
+        let Some(pending) = self.pending_paste.take() else { return };
+        if pending.retry.valid() && pending.pane == self.panes.active_pane() {
+            let content = clipboard::paste(self.hwnd);
+            if matches!(content, clipboard::Paste::Busy) && !last_try {
+                self.pending_paste = Some(pending);
+                return;
+            }
+            self.apply_paste(content);
         }
-        let Some(text) = clipboard::get_text(self.hwnd) else { return };
-        self.panes.paste(&text);
-        self.after_input();
+        unsafe { let _ = KillTimer(Some(self.hwnd), PASTE_TIMER); }
+        for key in pending.keys {
+            match key {
+                DeferredKey::Down(vk, mods) => { self.on_keydown(vk, mods); }
+                DeferredKey::Char(unit, alt) => self.on_char(unit, alt),
+            }
+        }
+    }
+
+    fn apply_paste(&mut self, content: clipboard::Paste) {
+        match content {
+            clipboard::Paste::Empty | clipboard::Paste::Busy => {}
+            clipboard::Paste::Files(files) => self.upload(ssh::Upload::Files(files)),
+            clipboard::Paste::Image(image) => self.upload(ssh::Upload::Image(image)),
+            clipboard::Paste::Text(text) => {
+                self.panes.paste(&text);
+                self.after_input();
+            }
+        }
     }
 
     fn on_focus(&mut self, gained: bool) {
@@ -711,6 +766,9 @@ impl App {
     // left button selects, a click opens a link and the wheel scrolls.
     // bit: 0 left, 1 middle, 2 right.
     fn on_button(&mut self, bit: u8, down: bool, x: i32, y: i32) {
+        if down {
+            self.retry_paste(true);
+        }
         if !down && self.buttons & (1 << bit) == 0 {
             return; // already released on capture loss
         }
@@ -1075,6 +1133,10 @@ impl App {
         if std::mem::take(&mut self.suppress_char) {
             return;
         }
+        if let Some(paste) = &mut self.pending_paste {
+            paste.keys.push(DeferredKey::Char(unit, alt));
+            return;
+        }
         let mut units = Vec::with_capacity(2);
         if (0xD800..0xDC00).contains(&unit) {
             self.high_surrogate = Some(unit);
@@ -1097,6 +1159,7 @@ impl App {
     // new connection; what the old mode had going (a press, a hold)
     // is dropped.
     fn switch_mode(&mut self, control: bool, exec: Option<String>, title: &HSTRING) {
+        self.cancel_paste();
         if self.buttons != 0 && unsafe { GetCapture() } == self.hwnd {
             let _ = unsafe { ReleaseCapture() };
         }
@@ -1297,6 +1360,14 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 });
                 LRESULT(0)
             }
+            WM_TIMER if wp.0 == CLIP_COPY_TIMER => {
+                clipboard::retry_copy(hwnd, false);
+                LRESULT(0)
+            }
+            WM_TIMER if wp.0 == PASTE_TIMER => {
+                with_app(&mut |app| app.retry_paste(false));
+                LRESULT(0)
+            }
             WM_TIMER if wp.0 == UPLOAD_ERROR_TIMER => {
                 let _ = KillTimer(Some(hwnd), UPLOAD_ERROR_TIMER);
                 SHARED.with(|s| {
@@ -1405,6 +1476,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 LRESULT(0)
             }
             WM_DESTROY => {
+                clipboard::retry_copy(hwnd, true);
                 // End this window's shell; quit with the last window.
                 let left = APPS.with(|a| {
                     let mut a = a.borrow_mut();
@@ -1731,6 +1803,7 @@ unsafe fn init_window(hwnd: HWND, ssh: ssh::Ssh, id: ssh::WindowId, control: boo
                     rows,
                     high_surrogate: None,
                     suppress_char: false,
+                    pending_paste: None,
                     mouse: ghostty::MouseEncoder::new(),
                     wheel: None,
                     last_hover_cell: None,

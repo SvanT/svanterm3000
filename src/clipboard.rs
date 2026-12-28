@@ -1,23 +1,34 @@
-// The Windows clipboard, as Unicode text.
+// The Windows clipboard. Read all paste formats under one lock.
 use windows::Win32::Foundation::*;
 use windows::Win32::System::DataExchange::*;
 use windows::Win32::System::Memory::*;
 use windows::Win32::System::Ole::CF_UNICODETEXT;
+use windows::Win32::UI::WindowsAndMessaging::{KillTimer, SetTimer};
 
-// Another program can hold the clipboard open for a moment; retry briefly.
-fn open(hwnd: HWND) -> bool {
-    for _ in 0..10 {
-        if unsafe { OpenClipboard(Some(hwnd)) }.is_ok() {
-            return true;
+struct Open;
+
+impl Drop for Open {
+    fn drop(&mut self) {
+        if !fake() {
+            unsafe { let _ = CloseClipboard(); }
         }
-        std::thread::sleep(std::time::Duration::from_millis(5));
     }
-    false
+}
+
+fn open(hwnd: HWND) -> Option<Open> {
+    #[cfg(feature = "bench")]
+    if fake() {
+        let busy = std::env::var_os("SVCLIPBUSY").is_some_and(|p| std::path::Path::new(&p).exists());
+        return (!busy).then_some(Open);
+    }
+    unsafe { OpenClipboard(Some(hwnd)).ok()? };
+    Some(Open)
 }
 
 // Bench builds: with SVNOCLIPBOARD (test scripts) the clipboard is left
 // alone. Copies are appended to the file SVCLIPLOG names, a paste gets
-// SVCLIPTEXT, the files in SVCLIPFILES or a bitmap from SVCLIPDIB.
+// SVCLIPTEXT or SVCLIPTEXTFILE, files in SVCLIPFILES or a bitmap from
+// SVCLIPDIB. While the SVCLIPBUSY file exists, opening the clipboard fails.
 #[cfg(feature = "bench")]
 fn fake() -> bool {
     std::env::var_os("SVNOCLIPBOARD").is_some()
@@ -27,7 +38,64 @@ fn fake() -> bool {
     false
 }
 
+// A busy clipboard used to sleep on the UI thread for 50 ms. Retry on
+// window timers for the same interval, never across a clipboard change.
+pub struct Retry {
+    start: std::time::Instant,
+    sequence: u32,
+}
+
+impl Retry {
+    fn sequence() -> u32 {
+        if fake() { 0 } else { unsafe { GetClipboardSequenceNumber() } }
+    }
+
+    pub fn new() -> Self {
+        Self { start: std::time::Instant::now(), sequence: Self::sequence() }
+    }
+
+    pub fn valid(&self) -> bool {
+        self.start.elapsed().as_millis() < 50 && self.sequence == Self::sequence()
+    }
+}
+
+// All windows share one clipboard. Only the newest copy can still apply.
+thread_local! {
+    static COPY: std::cell::Cell<Option<(HWND, Retry, String)>> = const { std::cell::Cell::new(None) };
+}
+
 pub fn set_text(hwnd: HWND, text: &str) {
+    if let Some((old, ..)) = COPY.take() {
+        unsafe { let _ = KillTimer(Some(old), crate::CLIP_COPY_TIMER); }
+    }
+    let retry = Retry::new();
+    if let Some(_open) = open(hwnd) {
+        write_text(text);
+    } else if unsafe { SetTimer(Some(hwnd), crate::CLIP_COPY_TIMER, 10, None) } != 0 {
+        COPY.set(Some((hwnd, retry, text.to_owned())));
+    }
+}
+
+pub fn retry_copy(hwnd: HWND, closing: bool) {
+    let Some((owner, retry, text)) = COPY.take() else { return };
+    if owner != hwnd {
+        COPY.set(Some((owner, retry, text)));
+        return;
+    }
+    if !closing && retry.valid() {
+        if let Some(_open) = open(hwnd) {
+            if retry.valid() {
+                write_text(&text);
+            }
+        } else {
+            COPY.set(Some((owner, retry, text)));
+            return;
+        }
+    }
+    unsafe { let _ = KillTimer(Some(hwnd), crate::CLIP_COPY_TIMER); }
+}
+
+fn write_text(text: &str) {
     if fake() {
         if let Some(path) = std::env::var_os("SVCLIPLOG") {
             use std::io::Write;
@@ -38,34 +106,36 @@ pub fn set_text(hwnd: HWND, text: &str) {
         return;
     }
     let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
-    if !open(hwnd) {
-        return;
-    }
     unsafe {
-        let _ = EmptyClipboard();
         if let Ok(mem) = GlobalAlloc(GMEM_MOVEABLE, wide.len() * 2) {
             let p = GlobalLock(mem) as *mut u16;
             if !p.is_null() {
                 std::ptr::copy_nonoverlapping(wide.as_ptr(), p, wide.len());
                 let _ = GlobalUnlock(mem);
                 // On success the clipboard owns the memory.
-                if SetClipboardData(CF_UNICODETEXT.0 as u32, Some(HANDLE(mem.0))).is_err() {
-                    let _ = GlobalFree(Some(mem));
+                if EmptyClipboard().is_ok() && SetClipboardData(CF_UNICODETEXT.0 as u32, Some(HANDLE(mem.0))).is_ok() {
+                    return;
                 }
             }
+            let _ = GlobalFree(Some(mem));
         }
-        let _ = CloseClipboard();
     }
 }
 
 pub fn get_text(hwnd: HWND) -> Option<String> {
+    // Terminal clipboard queries need an immediate reply.
+    let _open = open(hwnd)?;
+    read_text()
+}
+
+fn read_text() -> Option<String> {
     if fake() {
+        if let Some(path) = std::env::var_os("SVCLIPTEXTFILE") {
+            return std::fs::read_to_string(path).ok();
+        }
         return std::env::var("SVCLIPTEXT").ok();
     }
-    if !open(hwnd) {
-        return None;
-    }
-    let text = unsafe {
+    unsafe {
         GetClipboardData(CF_UNICODETEXT.0 as u32).ok().and_then(|h| {
             let p = GlobalLock(HGLOBAL(h.0)) as *const u16;
             if p.is_null() {
@@ -77,22 +147,38 @@ pub fn get_text(hwnd: HWND) -> Option<String> {
             let _ = GlobalUnlock(HGLOBAL(h.0));
             Some(s)
         })
-    };
-    unsafe {
-        let _ = CloseClipboard();
     }
-    text
+}
+
+pub enum Paste {
+    Busy,
+    Empty,
+    Files(Vec<std::path::PathBuf>),
+    Image(Image),
+    Text(String),
+}
+
+pub fn paste(hwnd: HWND) -> Paste {
+    let Some(_open) = open(hwnd) else { return Paste::Busy };
+    let files = get_files();
+    if !files.is_empty() {
+        Paste::Files(files)
+    } else if let Some(image) = get_image() {
+        Paste::Image(image)
+    } else {
+        read_text().map_or(Paste::Empty, Paste::Text)
+    }
 }
 
 /// Files copied in Explorer (CF_HDROP).
-pub fn get_files(hwnd: HWND) -> Vec<std::path::PathBuf> {
+fn get_files() -> Vec<std::path::PathBuf> {
     use windows::Win32::System::Ole::CF_HDROP;
     use windows::Win32::UI::Shell::HDROP;
     #[cfg(feature = "bench")]
     if fake() {
         return std::env::var_os("SVCLIPFILES").map(|s| std::env::split_paths(&s).collect()).unwrap_or_default();
     }
-    if !unsafe { IsClipboardFormatAvailable(CF_HDROP.0 as u32) }.is_ok() || !open(hwnd) {
+    if !unsafe { IsClipboardFormatAvailable(CF_HDROP.0 as u32) }.is_ok() {
         return Vec::new();
     }
     let mut files = Vec::new();
@@ -100,7 +186,6 @@ pub fn get_files(hwnd: HWND) -> Vec<std::path::PathBuf> {
         if let Ok(h) = GetClipboardData(CF_HDROP.0 as u32) {
             files = dropped_files(HDROP(h.0));
         }
-        let _ = CloseClipboard();
     }
     files
 }
@@ -128,7 +213,7 @@ pub enum Image {
 
 // Only copy the bytes while the clipboard is locked. The upload worker
 // encodes a Windows bitmap if the source didn't provide PNG directly.
-pub fn get_image(hwnd: HWND) -> Option<Image> {
+fn get_image() -> Option<Image> {
     use windows::Win32::System::Ole::CF_DIB;
     #[cfg(feature = "bench")]
     if fake() {
@@ -137,7 +222,7 @@ pub fn get_image(hwnd: HWND) -> Option<Image> {
     let png_format = unsafe { RegisterClipboardFormatW(windows::core::w!("PNG")) };
     let has_png = png_format != 0 && unsafe { IsClipboardFormatAvailable(png_format) }.is_ok();
     let has_dib = unsafe { IsClipboardFormatAvailable(CF_DIB.0 as u32) }.is_ok();
-    if !(has_png || has_dib) || !open(hwnd) {
+    if !(has_png || has_dib) {
         return None;
     }
     let read = |format: u32| -> Option<Vec<u8>> {
@@ -154,11 +239,7 @@ pub fn get_image(hwnd: HWND) -> Option<Image> {
         }
     };
     let png = if has_png { read(png_format) } else { None };
-    let result = png.map(Image::Png).or_else(|| read(CF_DIB.0 as u32).map(Image::Dib));
-    unsafe {
-        let _ = CloseClipboard();
-    }
-    result
+    png.map(Image::Png).or_else(|| read(CF_DIB.0 as u32).map(Image::Dib))
 }
 
 // A packed DIB (BITMAPINFOHEADER + optional masks + pixels), 24 or 32 bpp.

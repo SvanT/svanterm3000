@@ -164,7 +164,7 @@ impl Client {
         let Some(hit) = self.hit(col, row) else { return false };
         self.drag = match hit {
             Hit::Tab(index) => {
-                self.send(&format!("select-window -t :{index}"), Req::Ignore);
+                self.send(&format!("select-window -t :{index}"), Req::MaySwitch);
                 Some(Drag::Tab { index, over: None })
             }
             Hit::Status => return false,
@@ -220,7 +220,7 @@ impl Client {
                 // Over a tab: that window shows, to drop into its panes.
                 if let Some(Drop::Window(j)) = now {
                     if drop != now {
-                        self.send(&format!("select-window -t :{j}"), Req::Ignore);
+                        self.send(&format!("select-window -t :{j}"), Req::MaySwitch);
                     }
                 }
                 if now != drop {
@@ -301,7 +301,7 @@ impl Client {
         for (a, b) in steps {
             self.send(&format!("swap-window -d -s :{} -t :{}", order[a], order[b]), Req::User);
         }
-        self.send(&format!("select-window -t :{}", order[q]), Req::Ignore);
+        self.send(&format!("select-window -t :{}", order[q]), Req::MaySwitch);
         self.refresh_status();
     }
 

@@ -94,7 +94,7 @@ impl Client {
                 _ => {}
             }
         }
-        self.send(&format!("send-keys -K {}", quote(name)), Req::Ignore);
+        self.send(&format!("send-keys -K {}", quote(name)), if unbound { Req::Ignore } else { Req::MaySwitch });
     }
 
     /// Run a key binding's commands for a pane in copy mode: copy mode's
@@ -397,6 +397,16 @@ mod tests {
     }
 
     #[test]
+    fn failed_buffer_does_not_consume_the_next_reply() {
+        let mut c = Client::new(0, 80, 24, (8, 16), std::rc::Rc::new(|_| {}));
+        c.paste("text");
+        c.send("display-message", Req::User);
+        c.feed(b"%begin 1 1 1\nbuffer failed\n%error 1 1 1\n%begin 1 2 1\nnext error\n%error 1 2 1\n");
+        assert_eq!(c.message.as_deref(), Some("next error"));
+        assert!(c.reqs.is_empty());
+    }
+
+    #[test]
     fn concurrent_pastes_use_separate_buffers() {
         let paste = || {
             let mut c = Client::new(0, 80, 24, (8, 16), std::rc::Rc::new(|_| {}));
@@ -405,7 +415,7 @@ mod tests {
             let commands = String::from_utf8(c.take_out()).unwrap();
             let name = commands.split_whitespace().nth(2).unwrap();
             assert_eq!(commands, format!(
-                "set-buffer -b {name} -- \"{prefix}\"\nset-buffer -a -b {name} -- \"🌍\\nnext\"\npaste-buffer -p -d -b {name}\n"
+                "set-buffer -b {name} -- \"{prefix}🌍\\nnext\" ; paste-buffer -p -d -b {name}\n"
             ));
             name.to_string()
         };
