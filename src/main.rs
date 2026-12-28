@@ -208,6 +208,7 @@ struct App {
     panes: Box<dyn panes::Panes>,
     fonts: font::Fonts,
     renderer: render::Renderer,
+    blurred_pane: Option<u32>,
     ssh: ssh::Ssh,
     events: Receiver<ssh::Event>,
     generation: ssh::Generation,
@@ -572,6 +573,7 @@ impl App {
                 ssh::Event::Started(generation) => {
                     trace!(mark("started".into()));
                     self.generation = generation;
+                    self.blurred_pane = None;
                     self.panes.started();
                     any = true;
                 }
@@ -601,6 +603,11 @@ impl App {
         }
         trace!(batch(waiting, started.elapsed()));
         if any {
+            // A background window can attach or change panes without
+            // another Windows focus event.
+            if !self.renderer.focused {
+                self.sync_focus();
+            }
             trace!(count(if self.panes.active_pane().and_then(|id| self.panes.term(id)).is_some_and(|t| t.held()) { trace::BATCH_HELD } else { trace::BATCH_FREE }));
         }
         #[cfg(feature = "bench")]
@@ -744,12 +751,26 @@ impl App {
         }
     }
 
+    // tmux assumes a control client is focused on attach and pane switches.
+    // Correct that once, then only report changes to the pane that opted in.
+    fn sync_focus(&mut self) {
+        let Some((id, focused)) = self.panes.focus_target(self.renderer.focused) else {
+            self.blurred_pane = None;
+            return;
+        };
+        let was_focused = self.blurred_pane != Some(id);
+        self.blurred_pane = (!focused).then_some(id);
+        if focused != was_focused {
+            self.panes.send_bytes(id, &ghostty::focus_report(focused));
+        }
+    }
+
     fn on_focus(&mut self, gained: bool) {
         if gained {
             self.sync_window(false);
         }
         self.renderer.focused = gained;
-        self.panes.focus(gained);
+        self.sync_focus();
         self.flush();
         self.draw(true);
     }
@@ -1786,6 +1807,8 @@ unsafe fn init_window(hwnd: HWND, ssh: ssh::Ssh, id: ssh::WindowId, control: boo
         let cell = (fonts.cell_w as u32, fonts.cell_h as u32);
         let at = attach(&ssh, id, h, control, exec, cols, rows, cell);
         let mut renderer = render::Renderer::new(hwnd);
+        // ShowWindow can deliver WM_SETFOCUS before the app is registered.
+        renderer.focused = GetFocus() == hwnd;
         renderer.resize(rc.right, rc.bottom);
         APPS.with(|a| {
             a.borrow_mut().insert(
@@ -1796,6 +1819,7 @@ unsafe fn init_window(hwnd: HWND, ssh: ssh::Ssh, id: ssh::WindowId, control: boo
                     panes: at.panes,
                     fonts,
                     renderer,
+                    blurred_pane: None,
                     ssh,
                     events: at.events,
                     generation: 0,

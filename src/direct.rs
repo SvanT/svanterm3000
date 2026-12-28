@@ -1,7 +1,7 @@
 // Normal mode: one terminal covering the window, its bytes straight to and
 // from the connection (ssh into tmux, or a shell). One pane, id 0.
 use crate::ghostty::bindings::*;
-use crate::ghostty::{self, KeyEncoder, RenderState, SelectionGesture, Terminal};
+use crate::ghostty::{KeyEncoder, RenderState, SelectionGesture, Terminal};
 use crate::panes::{Hover, Panes, Place, Rect};
 use crate::render::{PaneView, Scene};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
@@ -51,7 +51,8 @@ impl Panes for Direct {
     }
 
     fn ended(&mut self, reason: &str) {
-        self.feed(format!("\r\n\x1b[33m[{reason}, reconnecting in 1s...]\x1b[0m\r\n").as_bytes());
+        // A new shell must opt in before it can receive focus reports.
+        self.feed(format!("\x1b[?1004l\r\n\x1b[33m[{reason}, reconnecting in 1s...]\x1b[0m\r\n").as_bytes());
     }
 
     fn take_out(&mut self) -> Vec<u8> {
@@ -130,10 +131,8 @@ impl Panes for Direct {
         self.changed = true;
     }
 
-    fn focus(&mut self, gained: bool) {
-        if self.term.mode(1004) {
-            self.out.extend_from_slice(&ghostty::focus_report(gained));
-        }
+    fn focus_target(&self, focused: bool) -> Option<(u32, bool)> {
+        self.term.mode(1004).then_some((0, focused))
     }
 
     fn key(&mut self, vk: u16, mods: GhosttyMods) -> Option<bool> {

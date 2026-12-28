@@ -146,8 +146,8 @@ pub trait Panes {
     fn chrome_mouse(&mut self, _ev: ChromeMouse, _col: u16, _row: u16) -> bool {
         false
     }
-    /// The window got or lost the keyboard.
-    fn focus(&mut self, gained: bool);
+    /// The pane requesting keyboard focus reports and its effective focus.
+    fn focus_target(&self, focused: bool) -> Option<(u32, bool)>;
     /// A key the WM_CHAR path doesn't cover: Some(whether its WM_CHAR is to
     /// be dropped) if handled.
     fn key(&mut self, vk: u16, mods: crate::ghostty::bindings::GhosttyMods) -> Option<bool>;

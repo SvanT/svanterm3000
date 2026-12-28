@@ -832,6 +832,31 @@ def input_checks(name, rdir, hwnd, app_dump, report, env):
         raise RuntimeError(f"expected a single copy after clipboard release, got {copies!r}")
     report.append("same copy after clipboard release")
     print(report[-1], flush=True)
+
+    # Read actual CSI I/O reports. tmux sends focus-in on pane switches
+    # and attachment even when the control window is in the background.
+    send(hwnd, 7, 0, 0)  # WM_SETFOCUS
+    remote(f"{t} select-pane -t %0 && " + " && ".join(
+        f"{t} respawn-pane -k -t %{i} 'stty raw -echo; printf \"\\033[?1004h\"; exec cat >> {rdir}/keys{i}'"
+        for i in (0, 1)))
+    time.sleep(0.5)
+    remote(f": > {rdir}/keys0; : > {rdir}/keys1")
+    gained, lost = b"\x1b[I", b"\x1b[O"
+    send(hwnd, 8, 0, 0)  # WM_KILLFOCUS
+    check("window loses focus", lost)
+    remote(f"{t} select-pane -t %1")
+    check("background pane switch ends unfocused", lost, gained + lost)
+    send(hwnd, 7, 0, 0)
+    check("window regains focus in new pane", right=gained)
+    remote(f"{t} select-pane -t %0")
+    check("foreground pane switch reported once", gained, lost)
+    send(hwnd, 8, 0, 0)
+    check("background before reattach", lost)
+    remote(f"{t} detach-client -s cc")
+    time.sleep(2)
+    check("reattach in background ends unfocused", lost + gained + lost)
+    send(hwnd, 7, 0, 0)
+    check("focus after reattach", gained)
     return failed
 
 
@@ -907,7 +932,7 @@ def main():
     if args.input:
         remote(f"{t} -f /dev/null new-session -d -s cc 'stty raw -echo; exec cat >> {rdir}/keys0' && "
                f"{t} split-window -hd -t cc 'stty raw -echo; printf \"\\033[?1h\\033[?2004h\"; exec cat >> {rdir}/keys1' && "
-               f"{t} bind-key x select-pane -t %1 && {t} set-buffer -b svpaste keep && "
+               f"{t} set -g focus-events on && {t} bind-key x select-pane -t %1 && {t} set-buffer -b svpaste keep && "
                f"{t} bind-key -n C-Tab send-keys -l TAB && {t} bind-key -n S-Enter send-keys -l SHIFT && "
                f"{t} bind-key -n C-Enter send-keys -l CTRL")
     else:

@@ -90,10 +90,11 @@ draws what tmux describes, with nothing of our own design yet.
   cost ~25% more parse time in a flood. Only the shown window's panes keep
   it: a window going out of view drops its panes' history (unless in copy
   mode), so memory stays at one window's worth.
-- **Focus**: tmux counts a control client as always focused and sends
-  `\e[I`/`\e[O` itself when panes change (with `focus-events` on); the
-  window gaining or losing focus is sent to the active pane, if its program
-  asked for mode 1004.
+- **Focus**. With `focus-events` on, tmux treats a control client as
+  focused and sends focus reports to programs that enabled mode 1004.
+  SvanTerm reports Windows focus changes and corrects tmux's focus-in
+  after a background attach or pane switch. While several clients share
+  a session, SvanTerm assumes another client may be focused.
 - **One path for both modes** (`src/panes.rs`): the window deals only in
   panes. Normal mode is one pane covering the window (`src/direct.rs`:
   its terminal, bytes straight to the connection); control mode is

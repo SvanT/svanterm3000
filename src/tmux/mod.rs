@@ -177,6 +177,7 @@ struct Styles {
     prefix: String,
     prefix2: String,
     focus_events: bool,
+    shared: bool,
 }
 
 enum PromptKind {
@@ -309,8 +310,8 @@ fn random_token() -> String {
 
 // The options shown, in one format; message-style last: it can hold
 // formats with | in them.
-const STYLES: &str = "#{window-style}|#{window-active-style}|#{pane-border-style}|#{pane-active-border-style}|#{status-style}|#{prefix}|#{prefix2}|#{pane-border-status}|#{status}|#{status-position}|#{focus-events}|#{message-style}";
-const STYLE_FIELDS: usize = 12;
+const STYLES: &str = "#{window-style}|#{window-active-style}|#{pane-border-style}|#{pane-active-border-style}|#{status-style}|#{prefix}|#{prefix2}|#{pane-border-status}|#{status}|#{status-position}|#{focus-events}|#{session_attached}|#{message-style}";
+const STYLE_FIELDS: usize = 13;
 
 // Copy mode's options; word-separators last: it can hold a |.
 const COPY_OPTIONS: &str = "#{mode-keys}|#{wrap-search}|#{E:copy-mode-selection-style}|#{E:copy-mode-match-style}|#{E:copy-mode-current-match-style}|#{E:copy-mode-mark-style}|#{E:copy-mode-position-style}|#{word-separators}";
@@ -898,11 +899,12 @@ impl Client {
                 border: st(f[2], Style::default()),
                 border_active: st(f[3], Style::default()),
                 status,
-                message: st(f[11], Style::default()),
+                message: st(f[12], Style::default()),
                 prefix: f[5].to_string(),
                 prefix2: f[6].to_string(),
                 // A flag option: 1 in a format.
                 focus_events: f[10] == "1" || f[10] == "on",
+                shared: f[11] != "1",
             };
             let titles = match f[7] {
                 "top" => Titles::Top,
@@ -1269,17 +1271,13 @@ impl Panes for Client {
         false
     }
 
-    /// The window got or lost the keyboard: tell the active pane, if its
-    /// program asked (tmux itself only does so when panes change, as it
-    /// counts a control client as always focused).
-    fn focus(&mut self, gained: bool) {
+    /// A background window shouldn't blur another client using this session.
+    fn focus_target(&self, focused: bool) -> Option<(u32, bool)> {
         if !self.styles.focus_events {
-            return;
+            return None;
         }
-        let Some(id) = self.active_pane() else { return };
-        if self.panes.get(&id).is_some_and(|p| p.term.mode(1004)) {
-            self.send_bytes(id, if gained { b"\x1b[I" } else { b"\x1b[O" });
-        }
+        let id = self.active_pane()?;
+        self.panes.get(&id)?.term.mode(1004).then_some((id, focused || self.styles.shared))
     }
 
     /// Keys by their tmux names (tmux runs its bindings and encodes them

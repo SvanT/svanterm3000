@@ -18,7 +18,7 @@ use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 pub type WindowId = u64;
 
@@ -98,6 +98,7 @@ pub struct Forwards {
 }
 
 type Handle = client::Handle<Handler>;
+type Connected = (Arc<Handle>, watch::Receiver<()>);
 
 pub struct Handler {
     target: Target,
@@ -105,6 +106,7 @@ pub struct Handler {
     problem: Arc<Mutex<Option<String>>>,
     flow: Arc<Flow>,
     activity: mpsc::Sender<()>,
+    lifetime: watch::Sender<()>,
 }
 
 impl client::Handler for Handler {
@@ -163,13 +165,17 @@ impl client::Handler for Handler {
         if !self.remote_ports.iter().any(|&p| p as u32 == connected_port) {
             return Ok(()); // not ours; dropping the reply rejects it
         }
-        reply.accept().await;
+        // A refused local connection must reject the SSH open. Accepting
+        // first and dropping the bare channel leaves the peer waiting.
+        // Connect off the session loop so other channels still make progress.
+        let closed = self.lifetime.subscribe();
         tokio::spawn(async move {
-            if let Ok(mut local) = TcpStream::connect(("127.0.0.1", connected_port as u16)).await {
-                let _ = local.set_nodelay(true);
-                let mut remote = channel.into_stream();
-                let _ = tokio::io::copy_bidirectional(&mut local, &mut remote).await;
-            }
+            let Ok(local) = TcpStream::connect(("127.0.0.1", connected_port as u16)).await else {
+                reply.reject(russh::ChannelOpenFailure::ConnectFailed).await;
+                return;
+            };
+            reply.accept().await;
+            forward(local, channel, closed).await;
         });
         Ok(())
     }
@@ -181,22 +187,22 @@ struct Connection {
     target: Target,
     forwards: Forwards,
     control: std::sync::atomic::AtomicBool,
-    current: Mutex<Option<Arc<Handle>>>,
+    current: Mutex<Option<Connected>>,
     connecting: tokio::sync::Mutex<()>,
 }
 
 impl Connection {
-    fn current(&self) -> Option<Arc<Handle>> {
-        self.current.lock().unwrap().clone().filter(|h| !h.is_closed())
+    fn current(&self) -> Option<Connected> {
+        self.current.lock().unwrap().clone().filter(|(h, _)| !h.is_closed())
     }
 
     async fn get(&self) -> Result<Arc<Handle>, String> {
         let _one_at_a_time = self.connecting.lock().await;
-        if let Some(h) = self.current() {
+        if let Some((h, _)) = self.current() {
             return Ok(h);
         }
         let control = self.control.load(Relaxed);
-        let h = connect(&self.target, &self.forwards, control).await?;
+        let (h, closed) = connect(&self.target, &self.forwards, control).await?;
         // -R: ask the server to listen on "localhost", like OpenSSH without
         // a bind address. A port another client already holds fails quietly.
         // Send the requests together, but wait for all replies before the
@@ -207,7 +213,7 @@ impl Connection {
             requests.spawn(async move { h.tcpip_forward("localhost", port as u32).await });
         }
         while requests.join_next().await.is_some() {}
-        *self.current.lock().unwrap() = Some(h.clone());
+        *self.current.lock().unwrap() = Some((h.clone(), closed));
         Ok(h)
     }
 }
@@ -215,7 +221,7 @@ impl Connection {
 /// Why a server without post-quantum key exchange is refused.
 const PQ_REFUSED: &str = "offers no post-quantum key exchange (mlkem768x25519 needs OpenSSH 9.9, sntrup761x25519 8.5). Refusing to connect";
 
-async fn connect(target: &Target, forwards: &Forwards, control: bool) -> Result<Arc<Handle>, String> {
+async fn connect(target: &Target, forwards: &Forwards, control: bool) -> Result<Connected, String> {
     let problem = Arc::new(Mutex::new(None));
     let start = if control { WINDOW_CONTROL } else { WINDOW };
     // Bench builds: SVWINDOW=<bytes> fixes the window there.
@@ -268,12 +274,14 @@ async fn connect(target: &Target, forwards: &Forwards, control: bool) -> Result<
         ..Default::default()
     });
     let (activity, rx) = mpsc::channel(1);
+    let (lifetime, closed) = watch::channel(());
     let handler = Handler {
         target: target.clone(),
         remote_ports: forwards.remote.clone(),
         problem: problem.clone(),
         flow: flow.clone(),
         activity,
+        lifetime,
     };
     let connect = async {
         // Bench builds: SVCONNECT=<addr:port> connects there instead (a test
@@ -313,7 +321,7 @@ async fn connect(target: &Target, forwards: &Forwards, control: bool) -> Result<
             if r.success() {
                 let h = Arc::new(session);
                 tokio::spawn(tune(h.clone(), flow, control, rx));
-                return Ok(h);
+                return Ok((h, closed));
             }
         }
     }
@@ -561,7 +569,7 @@ pub fn spawn(target: Target, forwards: Forwards, control: bool) -> Ssh {
                         Command::Reconnect(control) => {
                             conn.control.store(control, Relaxed);
                             let old = conn.current.lock().unwrap().take();
-                            if let Some(h) = old {
+                            if let Some((h, _)) = old {
                                 tokio::spawn(async move {
                                     let _ = h.disconnect(russh::Disconnect::ByApplication, "", "en").await;
                                 });
@@ -831,17 +839,26 @@ fn listen_local(port: u16, conn: Arc<Connection>) {
         tokio::spawn(async move {
             let Ok(listener) = TcpListener::bind((addr, port)).await else { return };
             loop {
-                let Ok((mut sock, peer)) = listener.accept().await else { continue };
-                let Some(handle) = conn.current() else { continue }; // not connected: drop it
+                let Ok((sock, peer)) = listener.accept().await else { continue };
+                let Some((handle, closed)) = conn.current() else { continue }; // not connected: drop it
                 tokio::spawn(async move {
-                    let _ = sock.set_nodelay(true);
                     if let Ok(ch) = handle.channel_open_direct_tcpip("127.0.0.1", port as u32, peer.ip().to_string(), peer.port() as u32).await {
-                        let mut remote = ch.into_stream();
-                        let _ = tokio::io::copy_bidirectional(&mut sock, &mut remote).await;
+                        forward(sock, ch, closed).await;
                     }
                 });
             }
         });
+    }
+}
+
+// A channel EOF can be a legitimate half-close. Only when the whole SSH
+// session dies (Handler drops the sender) stop waiting for the other half.
+async fn forward(mut local: TcpStream, channel: Channel<client::Msg>, mut closed: watch::Receiver<()>) {
+    let _ = local.set_nodelay(true);
+    let mut remote = channel.into_stream();
+    tokio::select! {
+        _ = tokio::io::copy_bidirectional(&mut local, &mut remote) => {}
+        _ = closed.changed() => {}
     }
 }
 
