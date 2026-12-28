@@ -47,6 +47,11 @@ impl Panes for Direct {
     }
 
     fn started(&mut self) {
+        // A new PTY starts from terminal defaults. On a broken connection
+        // the previous program never got a chance to undo its modes.
+        self.gesture.reset(&self.term);
+        self.term.write(b"\x1bc");
+        self.hover = None;
         self.changed = true;
     }
 
@@ -179,9 +184,8 @@ impl Panes for Direct {
         self.out.extend_from_slice(&bytes);
     }
 
-    // Bracketed, as the old app did.
     fn paste_uploaded(&mut self, _pane: u32, paths: &str) {
-        self.out.extend_from_slice(format!("\x1b[200~{paths}\x1b[201~").as_bytes());
+        self.paste(paths);
     }
 
     fn set_hover(&mut self, hover: Option<Hover>) {

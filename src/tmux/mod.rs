@@ -988,6 +988,8 @@ impl Panes for Client {
         self.panes.clear();
         self.windows.clear();
         self.current = None;
+        self.drag = None;
+        self.hover = None;
         self.prompt = None;
         self.message = None;
         self.styles_raw.clear();

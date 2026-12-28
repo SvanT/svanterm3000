@@ -578,7 +578,7 @@ impl App {
                     any = true;
                 }
                 ssh::Event::Ended(reason) => {
-                    self.cancel_paste();
+                    self.reset_input();
                     crate::presentlog::mark("shell-ended");
                     trace!(mark(format!("message {reason}")));
                     self.generation = 0;
@@ -1176,23 +1176,17 @@ impl App {
         self.after_input();
     }
 
-    // The other mode (toggle_mode): new panes, and a shell for them on the
-    // new connection; what the old mode had going (a press, a hold)
-    // is dropped.
-    fn switch_mode(&mut self, control: bool, exec: Option<String>, title: &HSTRING) {
+    // A drag, partial wheel step or deferred paste belongs to the old PTY.
+    fn reset_input(&mut self) {
         self.cancel_paste();
         if self.buttons != 0 && unsafe { GetCapture() } == self.hwnd {
             let _ = unsafe { ReleaseCapture() };
         }
         self.chrome_drag = false;
         self.wheel = None;
-        let cell = (self.fonts.cell_w as u32, self.fonts.cell_h as u32);
-        let at = unsafe { attach(&self.ssh, self.id, self.hwnd.0 as isize, control, exec, self.cols, self.rows, cell) };
-        self.panes = at.panes;
-        self.events = at.events;
-        self.generation = 0;
-        self.wake_pending = at.wake_pending;
-        self.hold_armed = at.hold_armed;
+        self.last_hover_cell = None;
+        self.high_surrogate = None;
+        self.suppress_char = false;
         self.buttons = 0;
         self.reporting = false;
         self.mouse_pane = None;
@@ -1202,6 +1196,17 @@ impl App {
         self.copy_press = None;
         self.last_click = None;
         self.echo_from = None;
+    }
+
+    fn switch_mode(&mut self, control: bool, exec: Option<String>, title: &HSTRING) {
+        self.reset_input();
+        let cell = (self.fonts.cell_w as u32, self.fonts.cell_h as u32);
+        let at = unsafe { attach(&self.ssh, self.id, self.hwnd.0 as isize, control, exec, self.cols, self.rows, cell) };
+        self.panes = at.panes;
+        self.events = at.events;
+        self.generation = 0;
+        self.wake_pending = at.wake_pending;
+        self.hold_armed = at.hold_armed;
         #[cfg(feature = "bench")]
         {
             self.switched = Some(Instant::now());
@@ -1984,6 +1989,7 @@ fn upload_completion_cannot_cross_a_reconnect() {
         assert_eq!(target, ssh::UploadTarget { generation: 1, pane: 0 });
         events.try_send(ssh::Event::Ended("disconnected".into())).unwrap();
         events.try_send(ssh::Event::Started(2)).unwrap();
+        events.try_send(ssh::Event::Output(b"\x1b[?2004h".to_vec())).unwrap();
         events.try_send(ssh::Event::Uploaded(target, Ok(vec!["/tmp/stale".into()]))).unwrap();
         events.try_send(ssh::Event::Uploaded(ssh::UploadTarget { generation: 2, pane: 0 }, Ok(vec!["/tmp/new".into()]))).unwrap();
         app.on_output(std::time::Duration::from_secs(1));

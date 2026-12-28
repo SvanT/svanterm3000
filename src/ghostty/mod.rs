@@ -217,7 +217,11 @@ impl Terminal {
     }
 
     pub fn alt_screen(&self) -> bool {
-        self.mode(1049) || self.mode(1047) || self.mode(47)
+        // A tmux capture tells us which screen is active, not which escape
+        // selected it. Leaving with a different escape can leave a mode set.
+        let mut screen = GhosttyTerminalScreen_GHOSTTY_TERMINAL_SCREEN_PRIMARY;
+        unsafe { ghostty_terminal_get(self.raw, GhosttyTerminalData_GHOSTTY_TERMINAL_DATA_ACTIVE_SCREEN, &mut screen as *mut _ as *mut c_void) };
+        screen == GhosttyTerminalScreen_GHOSTTY_TERMINAL_SCREEN_ALTERNATE
     }
 
     pub fn grid_ref(&self, x: u16, y: u16) -> Option<GhosttyGridRef> {
@@ -792,6 +796,31 @@ mod tests {
         }
         assert_eq!(&*copied.borrow(), &["héllo"]);
         assert!(reply.borrow().starts_with(b"\x1b]52;c;aMOpbGxv"), "{:?}", reply.borrow());
+    }
+
+    #[test]
+    fn new_direct_shell_starts_with_default_modes() {
+        use crate::panes::Panes;
+        use windows::Win32::UI::Input::KeyboardAndMouse::VK_UP;
+
+        let mut d = crate::direct::Direct::new(term(40, 8), 40, 8, (8, 16));
+        d.started();
+        d.feed(b"old\x1b[?1049h\x1b[?1;1002;1004;1006;2004h\x1b[?25;7l\x1b[2;5r\x1b[?6h\x1b[6 q");
+        assert!(d.term(0).unwrap().mouse_tracking());
+        d.paste_uploaded(0, "path");
+        assert_eq!(d.take_out(), b"\x1b[200~path\x1b[201~");
+        d.ended("lost");
+        d.started();
+        d.feed(b"new");
+        let t = d.term(0).unwrap();
+        assert!(!t.alt_screen() && !t.mouse_tracking());
+        assert!(t.mode(7) && t.mode(25));
+        assert!(!t.mode(6) && !t.mode(1004));
+        assert_eq!(t.cursor(), (3, 0));
+        d.key(VK_UP.0, 0);
+        d.paste("text");
+        d.paste_uploaded(0, "path");
+        assert_eq!(d.take_out(), b"\x1b[Atextpath");
     }
 
     #[test]

@@ -39,7 +39,7 @@ KNOWN = {
     "notintmux": "CHT (CSI n I), HPR (CSI n a), VPR (CSI n e) and mode 1048 (save and restore the cursor): tmux doesn't implement them; libghostty-vt does",
     "repwrap": "REP (CSI n b) past the line's end: tmux stops at the last column; libghostty-vt wraps on, like any text",
     "repcontrol": "REP (CSI n b) after a control character, a sequence or a string: tmux has forgotten the character by then and does nothing; libghostty-vt repeats it",
-    "altmix": "the alternate screen entered with one of modes 47, 1047, 1049 and left with another: tmux has one switch for all three and leaves; libghostty-vt keeps them apart and stays",
+    "altmix": "repeatedly mixing alternate-screen modes 47, 1047 and 1049 can restore different text or cursor positions in tmux and libghostty-vt",
     "acsuc": "a line-drawing character written again over itself with only the underline colour changed: tmux keeps the old cell (it doesn't count the underline colour as a change there); libghostty-vt takes the new one",
     "nowrapcombine": "autowrap off and a character in the last column: tmux puts a combining mark that follows on the cell before it; libghostty-vt on the character (as xterm)",
     "altagain": "mode 1049 set while set, or reset while reset: libghostty-vt clears the screen or restores the cursor again (as xterm), tmux does nothing",
@@ -553,6 +553,8 @@ def lifecycle(name, rdir, hwnd, app_dump, report, resize=False):
                 a, b = tm[pid], app[pid]
                 if b["copy"]:
                     diffs.append(f"%{pid} still in copy mode")
+                if a["modes"] != b["modes"]:
+                    diffs.append(f"%{pid} modes: tmux {a['modes']}, app {b['modes']}")
                 for key in ("active", "left", "top"):
                     if a[key] != b[key]:
                         diffs.append(f"%{pid} {key}: tmux {a[key]}, app {b[key]}")
@@ -613,10 +615,10 @@ def lifecycle(name, rdir, hwnd, app_dump, report, resize=False):
 
     # Each pane carries different state across the same disconnect. Change
     # the visible text while detached so an old screen can't pass the check.
-    check("before detach", write(0, b"\x1bcNORMAL\x1b[3;6H\x1b[?1049h\x1b[HEDITOR"),
+    check("before detach", write(0, b"\x1bcNORMAL\x1b[3;6H\x1b[?1049h\x1b[HEDITOR\x1b[?1;1002;1006;2004h\x1b[?25l"),
           write(1, b"\x1bc\x1b[3g\x1b[5G\x1bH\r"), write(2, b"\x1bc\x1b[31mred\r\n" + b"a" * tm["2"]["w"] + b"\x1b[m"))
     check("reattach", "detach-client -s cc", write(0, b"-offline"))
-    check("exit editor, tab, wrap", write(0, b"\x1b[?1049l!"), write(1, b"\tT"), write(2, b"X"))
+    check("exit editor, tab, wrap", write(0, b"\x1b[?1;1002;1006;2004l\x1b[?25h\x1b[?1049l!"), write(1, b"\tT"), write(2, b"X"))
     check("scroll region", write(0, b"\x1bc\x1b[2;4r\x1b[?6h\x1b[3;3Hbottom"))
     check("reattach with scroll region", "detach-client -s cc", write(1, b"-offline"))
     check("scroll after attach", write(0, b"\r\nnext"))
@@ -768,6 +770,10 @@ def input_checks(name, rdir, hwnd, app_dump, report, env):
     time.sleep(2)
     text("online")
     check("reconnect drops stale input", right=b"online")
+    key(0x26)
+    key(ord("V"), 2)
+    text("\x16")
+    check("application Up and bracketed paste after reattach", right=b"\x1bOA\x1b[200~" + paste + b"\x1b[201~")
 
     # SGR mouse reporting with button motion, as used by editors. Read
     # the pane-relative bytes, including a drag across the split.
@@ -803,6 +809,19 @@ def input_checks(name, rdir, hwnd, app_dump, report, env):
     send(hwnd, 0x200, 0, right)
     send(hwnd, 0x202, 0, right)
     check("cancel releases the original button exactly once", b"\x1b[<0;1;1M\x1b[<0;1;1m")
+
+    # Lose the client mid-drag. The old press mustn't pin motion to pane 0
+    # or send a stray release into the newly attached client.
+    send(hwnd, 0x201, 1, left)
+    check("press before disconnect", b"\x1b[<0;1;1M")
+    remote(f"{t} detach-client -s cc")
+    time.sleep(2)
+    send(hwnd, 0x200, 1, right)
+    send(hwnd, 0x202, 0, right)
+    check("old drag discarded on reattach")
+    send(hwnd, 0x201, 1, left)
+    send(hwnd, 0x202, 0, left)
+    check("SGR mouse after reattach", b"\x1b[<0;1;1M\x1b[<0;1;1m")
 
     # No mouse tracking. Release beyond the last move, as happens when
     # Windows coalesces motion. Check the tmux buffer, leaving Windows alone.

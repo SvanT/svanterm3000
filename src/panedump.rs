@@ -54,7 +54,9 @@ fn pane(id: u32, t: &crate::ghostty::Terminal) -> Value {
     let (w, h) = t.size();
     let (cx, cy) = t.cursor();
     let rows: Vec<Value> = (0..h).map(|y| Value::Array((0..w).map(|x| cell(t.raw(), x, y)).collect())).collect();
-    json!({ "id": id, "w": w, "h": h, "cursor": [cx, cy], "alt": t.alt_screen(), "rows": rows })
+    let modes: Vec<_> = [1, 6, 7, 25, 1000, 1002, 1003, 1004, 1005, 1006, 1015, 1016, 2004]
+        .into_iter().filter(|&m| t.mode(m)).collect();
+    json!({ "id": id, "w": w, "h": h, "cursor": [cx, cy], "alt": t.alt_screen(), "modes": modes, "rows": rows })
 }
 
 /// [text, style]: text "" for the right half of a wide character and for

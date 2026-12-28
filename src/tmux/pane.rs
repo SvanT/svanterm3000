@@ -501,6 +501,20 @@ mod tests {
     }
 
     #[test]
+    fn exit_captured_alternate_screen_allows_scrollback() {
+        for mode in [47, 1047, 1049] {
+            let mut c = client();
+            c.seed(1);
+            block(&mut c, "- normal\n");
+            block(&mut c, "- editor\n");
+            block(&mut c, "1 0 0 1 10 6 2000 7,25 bar 0 default\n");
+            assert!(!c.can_scroll(1));
+            c.feed(format!("%output %1 \\033[?{mode}l\n").as_bytes());
+            assert!(c.can_scroll(1), "exit mode {mode}");
+        }
+    }
+
+    #[test]
     fn capture_restores_cursor_behind_alternate_screen() {
         let mut c = client();
         c.seed(1);
