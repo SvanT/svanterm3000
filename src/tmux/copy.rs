@@ -5,7 +5,7 @@ use crate::panes::{CopyMouse, Panes};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
-use super::{Client, Copy, Pane, clipboard_set};
+use super::{Client, Copy, Pane, PromptKind, clipboard_set};
 
 impl Pane {
     pub(super) fn regrid_copy(&mut self) {
@@ -106,6 +106,11 @@ impl Client {
             self.seed(id);
         } else if !c.pending.is_empty() {
             p.term.write_output(&c.pending, &mut p.rs);
+        }
+        if matches!(self.prompt.as_ref().map(|p| &p.kind),
+            Some(PromptKind::Command { copy: Some(cp), .. }) if cp.pane == id)
+        {
+            self.invalidate_input();
         }
         self.changed = true;
         self.update_positions();

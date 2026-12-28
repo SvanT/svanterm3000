@@ -194,7 +194,7 @@ enum DeferredKey {
 
 struct PendingPaste {
     retry: clipboard::Retry,
-    pane: Option<u32>,
+    generation: u64,
     keys: Vec<DeferredKey>,
 }
 
@@ -593,6 +593,7 @@ impl App {
                 }
                 ssh::Event::Started(generation) => {
                     trace!(mark("started".into()));
+                    self.cancel_paste(); // discard anything queued while disconnected
                     self.generation = generation;
                     self.blurred_pane = None;
                     self.panes.started();
@@ -662,7 +663,7 @@ impl App {
         // Some shortcuts (Ctrl+Tab) never generate WM_CHAR. Suppression
         // belongs only to the keydown that requested it.
         self.suppress_char = false;
-        if let Some(paste) = &mut self.pending_paste {
+        if let Some(paste) = self.current_paste() {
             paste.keys.push(DeferredKey::Down(vk, mods));
             return true;
         }
@@ -720,6 +721,15 @@ impl App {
         self.ssh.send(ssh::Command::Upload(self.id, target, upload));
     }
 
+    // The following keys belong to the same target as the paste. Drop
+    // both before replay or before a fresh key can join a stale queue.
+    fn current_paste(&mut self) -> &mut Option<PendingPaste> {
+        if self.pending_paste.as_ref().is_some_and(|p| p.generation != self.panes.input_generation()) {
+            self.cancel_paste();
+        }
+        &mut self.pending_paste
+    }
+
     fn cancel_paste(&mut self) {
         if self.pending_paste.take().is_some() {
             unsafe { let _ = KillTimer(Some(self.hwnd), PASTE_TIMER); }
@@ -731,7 +741,7 @@ impl App {
         if matches!(content, clipboard::Paste::Busy) && unsafe { SetTimer(Some(self.hwnd), PASTE_TIMER, 10, None) } != 0 {
             self.pending_paste = Some(PendingPaste {
                 retry: clipboard::Retry::new(),
-                pane: self.panes.active_pane(),
+                generation: self.panes.input_generation(),
                 keys: Vec::new(),
             });
         } else {
@@ -742,8 +752,8 @@ impl App {
     // Keep following keys in order while waiting for the clipboard. A click
     // can change the target, so give the paste one last try before it.
     fn retry_paste(&mut self, last_try: bool) {
-        let Some(pending) = self.pending_paste.take() else { return };
-        if pending.retry.valid() && pending.pane == self.panes.active_pane() {
+        let Some(pending) = self.current_paste().take() else { return };
+        if pending.retry.valid() {
             let content = clipboard::paste(self.hwnd);
             if matches!(content, clipboard::Paste::Busy) && !last_try {
                 self.pending_paste = Some(pending);
@@ -1180,7 +1190,7 @@ impl App {
         if std::mem::take(&mut self.suppress_char) {
             return;
         }
-        if let Some(paste) = &mut self.pending_paste {
+        if let Some(paste) = self.current_paste() {
             paste.keys.push(DeferredKey::Char(unit, alt));
             return;
         }
@@ -1994,6 +2004,53 @@ fn shortcut_without_wm_char_keeps_the_next_letter() {
             assert_eq!(data, format!("send-keys -K '{expected}'\n").as_bytes());
         }
         assert!(commands.try_recv().is_err());
+        DestroyWindow(hwnd).unwrap();
+    }
+}
+
+#[test]
+fn delayed_input_stays_with_its_tmux_pane() {
+    unsafe {
+        let hwnd = CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!("SVTEST-paste"), WS_POPUP, 0, 0, 800, 600, None, None, None, None).unwrap();
+        let (ssh, mut commands) = ssh::Ssh::test_channel();
+        assert!(init_window(hwnd, ssh, 1, Shell::Control("tmux -C".into())));
+        let ssh::Command::Open { events, .. } = commands.try_recv().unwrap() else { panic!("missing open") };
+        let mut app = APPS.with(|apps| apps.borrow_mut().remove(&(hwnd.0 as isize)).unwrap());
+        app.minimized = true;
+        app.panes.feed(b"%session-changed $0 cc\n%layout-change @0 - abcd,21x6,0,0{10x6,0,0,1,10x6,11,0,2} *\n%session-window-changed $0 @0\n%window-pane-changed @0 %1\n");
+        app.panes.take_out();
+        assert_eq!(app.panes.active_pane(), Some(1));
+        // Start just after Ctrl+V found the clipboard busy. No real clipboard
+        // access or race against the 50 ms retry deadline.
+        let defer = |app: &mut App| {
+            app.pending_paste = Some(PendingPaste {
+                retry: clipboard::Retry::new(), generation: app.panes.input_generation(), keys: Vec::new(),
+            });
+            app.on_char(b'x' as u16, false);
+            app.on_keydown(VK_UP.0, 0);
+        };
+        defer(&mut app);
+        events.try_send(ssh::Event::Output(b"%window-pane-changed @0 %2\n".to_vec())).unwrap();
+        app.on_output(OUTPUT_SLICE);
+        assert_eq!(app.panes.active_pane(), Some(2));
+        app.on_char(b'y' as u16, false);
+        app.retry_paste(false);
+        let ssh::Command::Data(_, _, data) = commands.try_recv().unwrap() else { panic!("missing fresh key") };
+        assert_eq!(data, b"send-keys -K 'y'\n");
+        assert!(commands.try_recv().is_err());
+        defer(&mut app);
+        app.panes.feed(b"%window-pane-changed @1 %3\n%window-pane-changed @0 %2\n");
+        assert_eq!(app.current_paste().as_ref().unwrap().keys.len(), 2);
+        app.panes.feed(b"%window-pane-changed @0 %1\n%window-pane-changed @0 %2\n");
+        assert!(app.current_paste().is_none());
+        defer(&mut app);
+        events.try_send(ssh::Event::Ended("disconnected".into())).unwrap();
+        app.on_output(OUTPUT_SLICE);
+        assert!(app.pending_paste.is_none());
+        defer(&mut app);
+        events.try_send(ssh::Event::Started(2)).unwrap();
+        app.on_output(OUTPUT_SLICE);
+        assert!(app.pending_paste.is_none());
         DestroyWindow(hwnd).unwrap();
     }
 }

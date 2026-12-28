@@ -1147,6 +1147,53 @@ def prompt_checks(t, rdir, hwnd, app_dump, report, clipboard):
         return results
 
     control = run()
+    # A second client can change the active window or pane while a local
+    # prompt is open. Use harmless renames and raw test panes throughout.
+    expected = {}
+    remote(f"{t} rename-window original; {t} new-window -d -n safe 'exec sleep 300'; "
+           f"{t} split-window -hd -t %0 'stty raw -echo; exec cat >> {rdir}/other'")
+    time.sleep(.3)
+
+    def switch(command, active):
+        remote(f"{t} {command}")
+        for _ in range(30):
+            p = app_dump().get(str(active))
+            if p and p["active"]:
+                return p
+        raise RuntimeError(f"pane %{active} did not become active after {command}")
+
+    text("\x02,\x15wrong")
+    time.sleep(.15)
+    if "wrong" not in app_dump()["0"]["status"]:
+        raise RuntimeError("rename prompt did not open")
+    switch("select-window -t :1", 1)
+    text("\r")
+    control["rename cancelled on window switch"] = remote(f"sleep .15; {t} display -p '#{{window_name}}'").strip()
+    expected["rename cancelled on window switch"] = "safe"
+    switch("select-window -t :0", 0)
+    text("\x02y")
+    if "apply?" not in app_dump()["0"]["status"]:
+        raise RuntimeError("confirmation did not open")
+    switch("select-pane -t %2", 2)
+    text("k")
+    control["confirmation cancelled on pane switch"] = remote(f"sleep .15; {t} display -p '#{{window_name}}'").strip()
+    expected["confirmation cancelled on pane switch"] = "original"
+
+    for label, command in [("switch", "select-pane -t %0"), ("close", "kill-pane -t %2")]:
+        if label == "close":
+            switch("select-pane -t %2", 2)
+            text("q")
+        text("\x02[/needle")
+        time.sleep(.15)
+        if not app_dump()["2"]["copy"]:
+            raise RuntimeError("copy mode did not open")
+        switch(command, 0)
+        text("live")
+        control[f"input after search pane {label}"] = remote(f"sleep .15; cat {rdir}/keys; : > {rdir}/keys")
+        expected[f"input after search pane {label}"] = "live"
+        text("\x03")  # also recover if the prompt was left open
+        remote(f"sleep .1; : > {rdir}/keys")
+
     text("\x02y")
     remote(f"sleep .1; {t} new-session -ds other -n safe 'exec sleep 300'; {t} switch-client -t other")
     time.sleep(.35)
@@ -1154,11 +1201,11 @@ def prompt_checks(t, rdir, hwnd, app_dump, report, clipboard):
     control["confirmation cancelled on session switch"] = remote(
         f"sleep .15; {t} display-message -t other: -p '#{{window_name}}'; {t} switch-client -t cc").strip()
     time.sleep(.2)
-    remote(f"{t} rename-window original")
+    remote(f"{t} rename-window original; {t} kill-window -t :1")
     normal_client(t, hwnd, app_dump)
     normal = run()
     normal["confirmation cancelled on session switch"] = "safe"
-    return compare_cases(control, normal, report)
+    return compare_cases(control, normal | expected, report)
 
 
 def main():
@@ -1242,6 +1289,7 @@ def main():
                            ["bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel", "india", "juliet", "kilo", "lima"]))
     elif args.prompts:
         remote(f"{t} -f /dev/null new-session -d -s cc -n original 'stty raw -echo; exec cat >> {rdir}/keys' && "
+               f"{t} setw -g mode-keys vi && "
                f"{t} set -g status-keys emacs && {t} set -g assume-paste-time 0 && "
                f"{t} bind y confirm-before -c k -p 'apply?' 'rename-window confirmed'")
     elif args.bindings:

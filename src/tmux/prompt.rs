@@ -67,6 +67,22 @@ impl Prompt {
 }
 
 impl Client {
+    pub(super) fn cancel_prompt(&mut self) {
+        let Some(p) = self.prompt.take() else { return };
+        // Keep the reply queue aligned, but don't apply an old #W or #P
+        // expansion to a new prompt.
+        for req in &mut self.reqs {
+            if matches!(req, Req::PromptLabel | Req::PromptInput) {
+                *req = Req::Ignore;
+            }
+        }
+        if let Some((pane, down)) = p.search() {
+            self.with_copy(pane, |m, g| m.search_preview(g, down, None));
+            self.copy_changed(pane);
+        }
+        self.rebuild_decor();
+    }
+
     // command-prompt's arguments; from copy mode (`copy`: its pane), the
     // commands it runs run there.
     pub(super) fn open_command_prompt(&mut self, words: &[String], copy: Option<u32>) {
@@ -240,13 +256,7 @@ impl Client {
                     self.copy_changed(pane);
                 }
             }
-            "Escape" | "C-c" | "C-g" => {
-                self.prompt = None;
-                if let Some((pane, down)) = search {
-                    self.with_copy(pane, |m, g| m.search_preview(g, down, None));
-                    self.copy_changed(pane);
-                }
-            }
+            "Escape" | "C-c" | "C-g" => return self.cancel_prompt(),
             _ => p.edit(name),
         }
         self.prompt_changed();
@@ -311,6 +321,48 @@ mod tests {
         c.reply(Req::PromptInput, false, "漢🌍\n".as_bytes().to_vec());
         assert_eq!(c.take_out(), "'rename-window' '漢字 %1!🌍'\n".as_bytes());
         assert!(c.prompt.is_none());
+    }
+
+    #[test]
+    fn late_format_replies_cannot_replace_a_new_prompt() {
+        let mut c = client();
+        c.feed(b"%session-changed $0 cc\n%session-window-changed $0 @1\n");
+        c.feed(b"%begin 1 1 1\n%end 1 1 1\n"); // status
+        let rename = tokens("-p '#P' -I '#W' { rename-window \"%%\" }");
+        c.open_command_prompt(&rename, None);
+        c.text("lost\r", false);
+        c.feed(b"%session-window-changed $0 @2\n");
+        assert!(c.prompt.is_none());
+        c.open_command_prompt(&rename, None);
+        c.text("new", false);
+        for value in ["old label", "old input", "status", "label", "window"] {
+            c.feed(format!("%begin 1 1 1\n{value}\n%end 1 1 1\n").as_bytes());
+        }
+        let p = c.prompt.unwrap();
+        assert_eq!(p.label, "label");
+        assert_eq!(p.input, "windownew");
+    }
+
+    #[test]
+    fn switching_panes_restores_search_preview() {
+        let mut c = client();
+        c.reply(Req::Windows, false, b"@0 1 %1 abcd,21x6,0,0{10x6,0,0,1,10x6,11,0,2}\n".to_vec());
+        c.panes.get_mut(&1).unwrap().term.write(b"needle\r\n");
+        c.enter_copy(1, "");
+        let cursor = c.panes[&1].copy_cursor();
+        let search = tokens("-P { send-keys -X search-backward -- \"%%\" }");
+        c.open_command_prompt(&search, Some(1));
+        c.paste("needle");
+        assert_ne!(c.panes[&1].copy_cursor(), cursor);
+        c.feed(b"%window-pane-changed @1 %3\n%window-pane-changed @0 %1\n");
+        assert!(c.prompt.is_some());
+        c.feed(b"%window-pane-changed @0 %2\n");
+        assert!(c.prompt.is_none() && c.prompt_cursor.is_none());
+        assert_eq!(c.panes[&1].copy_cursor(), cursor);
+        c.feed(b"%window-pane-changed @0 %1\n");
+        c.open_command_prompt(&search, Some(1));
+        c.exit_copy(1);
+        assert!(c.prompt.is_none() && c.prompt_cursor.is_none());
     }
 
     #[test]

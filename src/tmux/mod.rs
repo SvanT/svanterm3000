@@ -234,6 +234,7 @@ pub struct Client {
     panes: HashMap<u32, Pane>,
     windows: HashMap<u32, Window>,
     current: Option<u32>,
+    input_generation: u64,
     styles: Styles,
     styles_raw: String,
     // pane-border-status; the status line (status, status-position).
@@ -334,6 +335,7 @@ impl Client {
             panes: HashMap::new(),
             windows: HashMap::new(),
             current: None,
+            input_generation: 0,
             styles: Styles::default(),
             styles_raw: String::new(),
             titles: Titles::Off,
@@ -578,6 +580,16 @@ impl Client {
         }
     }
 
+    fn input_target(&self) -> (Option<u32>, Option<u32>) {
+        // A layout can remove a pane before tmux names its replacement.
+        (self.current, self.active_pane().filter(|id| self.panes.contains_key(id)))
+    }
+
+    fn invalidate_input(&mut self) {
+        self.input_generation += 1;
+        self.cancel_prompt();
+    }
+
     fn notice(&mut self, name: &str, args: &str) {
         // The initial resize can announce every layout before capture flags
         // are known. The following list-windows includes them and tells us
@@ -587,6 +599,7 @@ impl Client {
         {
             return;
         }
+        let previous = self.input_target();
         let mut words = args.split(' ');
         match name {
             "layout-change" => {
@@ -642,13 +655,14 @@ impl Client {
                     // A tab index in the new session can refer to an
                     // unrelated window. Never finish the old drag here.
                     self.drag = None;
-                    self.prompt = None;
                     self.panes.clear();
                     self.windows.clear();
                     self.current = None;
+                    self.invalidate_input();
                     self.sync();
                 }
                 self.session = id;
+                return;
             }
             "window-renamed" | "session-renamed" | "session-window-renamed" => {
                 // A burst of automatic renames on attach needs one status line.
@@ -712,6 +726,9 @@ impl Client {
                 self.rebuild_decor();
             }
             _ => {}
+        }
+        if previous != self.input_target() {
+            self.invalidate_input();
         }
     }
 
@@ -779,6 +796,7 @@ impl Client {
             }
             Req::Windows => {
                 crate::presentlog::mark("tmux-windows");
+                let previous = self.input_target();
                 for l in reply_lines(&body) {
                     let l = String::from_utf8_lossy(l);
                     let mut w = l.split(' ');
@@ -792,6 +810,9 @@ impl Client {
                     }
                 }
                 self.sync_panes();
+                if previous != self.input_target() {
+                    self.invalidate_input();
+                }
                 self.drop_hidden_history();
                 self.moved = true;
                 self.rebuild_decor();
@@ -1209,6 +1230,10 @@ impl Panes for Client {
 
     fn active_pane(&self) -> Option<u32> {
         self.current_layout().and_then(|(_, a)| a)
+    }
+
+    fn input_generation(&self) -> u64 {
+        self.input_generation
     }
 
     /// Make a pane the active one (a click in it).

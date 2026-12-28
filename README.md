@@ -151,7 +151,9 @@ measured with `tools\latency` (see its README).
 In command and rename prompts, Left, Right, Home and End move the cursor.
 Backspace and Delete edit on either side. Pasting inserts text up to the
 first control character, so a multiline paste can't submit the prompt.
-Confirmations require a keypress and are cancelled on session changes.
+Confirmations require a keypress. When tmux switches the active pane,
+window or session, SvanTerm cancels the old prompt and any paste still
+waiting for the clipboard, including keys queued behind that paste.
 
 Around the panes the mouse manages them (`src/tmux/drag.rs`; tmux sends a
 control client no mouse, so the app works out the drag and sends the
@@ -256,7 +258,9 @@ another client or a shell are picked up on reattach.
 
 `--prompts` compares prompt edits and the bytes reaching the pane with
 normal tmux, including edits sent before the initial window name arrives.
-It also checks that a pending confirmation cannot affect another session.
+It also switches windows, panes and sessions from a second client and
+checks that stale prompts cannot rename another window, run a confirmation
+or keep capturing keys after the search pane closes.
 
 `--status` compares the displayed row with normal tmux at several widths
 and alignments, including long and wide-character names. It clicks a clipped

@@ -101,6 +101,9 @@ pub trait Panes {
     fn term(&self, id: u32) -> Option<&Terminal>;
     fn pane(&mut self, id: u32) -> Option<(&mut Terminal, &mut SelectionGesture)>;
     fn active_pane(&self) -> Option<u32>;
+    /// Changes when deferred input would go to a different target, even
+    /// if tmux switches away and back in a single read.
+    fn input_generation(&self) -> u64 { 0 }
     /// Make a pane the active one (a click in it).
     fn select(&mut self, id: u32);
 
