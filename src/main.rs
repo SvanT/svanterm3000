@@ -2287,6 +2287,11 @@ fn main() {
     let (shell, other) = shells(config.tmux.as_ref(), args.iter().any(|a| a == "--control"), exec, arg("--exec-other"));
     let forwards = ssh::Forwards { local: config.forward_ports.clone(), remote: config.reverse_forward_ports.clone() };
 
+    // Overlap the first handshake with window creation and font setup.
+    #[cfg(feature = "bench")]
+    presentlog::open();
+    let ssh = ssh::spawn(target, forwards, shell.control());
+
     // The panel's full refresh on battery (src/videohold.rs), on its own thread.
     videohold::start();
     unsafe {
@@ -2310,9 +2315,6 @@ fn main() {
             hIconSm: icon(SM_CXSMICON, SM_CYSMICON),
             ..Default::default()
         });
-        // Connecting starts with the first window's Open, right below.
-        // One connection for all windows, so its window suits the mode.
-        let ssh = ssh::spawn(target, forwards);
         SHARED.with(|s| *s.borrow_mut() = Some(Shared { ssh, title, next_id: 0, shell, other, toggled: false }));
         if !open_window() {
             fatal("could not open a window");

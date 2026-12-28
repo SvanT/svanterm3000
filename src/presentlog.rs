@@ -39,10 +39,8 @@ mod imp {
         LOG.lock().unwrap().is_some()
     }
 
-    /// Opens the log if SVPRESENTLOG is set and starts logging the vblanks of
-    /// the window's monitor.
-    pub fn start(hwnd: HWND) {
-        // Once per process: a second window logs into the same file.
+    /// SSH can start before there's a window to monitor.
+    pub fn open() {
         if enabled() {
             return;
         }
@@ -54,6 +52,19 @@ mod imp {
             let _ = QueryPerformanceFrequency(&mut freq);
         }
         line(format_args!("Q {freq}"));
+    }
+
+    pub fn start(hwnd: HWND) {
+        static START: std::sync::Once = std::sync::Once::new();
+        START.call_once(|| {
+            open();
+            if enabled() {
+                vblanks(hwnd);
+            }
+        });
+    }
+
+    fn vblanks(hwnd: HWND) {
         let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) }.0 as usize;
         std::thread::spawn(move || unsafe {
             let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() else { return };

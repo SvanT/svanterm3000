@@ -222,16 +222,24 @@ impl Connection {
 
     fn get(&self, control: bool) -> Attempt {
         let mut slot = self.attempt.lock().unwrap();
-        if let Some(attempt) = slot.as_ref() {
-            match attempt.peek() {
-                None => return attempt.clone(),
-                Some(Ok(c)) if !c.handle.is_closed() => return attempt.clone(),
-                _ => {}
-            }
+        if let Some(attempt) = slot.as_ref()
+            && !matches!(attempt.peek(), Some(Ok(c)) if c.handle.is_closed())
+        {
+            return attempt.clone();
         }
         let attempt = connect(self.target.clone(), self.forwards.clone(), control).boxed().shared();
         *slot = Some(attempt.clone());
         attempt
+    }
+
+    // Even an immediate startup failure must reach the first window. Retire
+    // it only once observed, without disturbing another window's newer retry.
+    async fn result(&self, attempt: Attempt) -> Result<Connected, String> {
+        let result = attempt.clone().await;
+        if result.is_err() {
+            self.attempt.lock().unwrap().take_if(|a| a.ptr_eq(&attempt));
+        }
+        result
     }
 
     async fn reset(&self) {
@@ -263,11 +271,12 @@ async fn mode_change_retires_pending_connection() {
 #[tokio::test(flavor = "current_thread")]
 async fn waiting_windows_share_failure_then_retry_together() {
     let failed = async { Err("offline".to_string()) }.boxed().shared();
+    assert!(failed.clone().await.is_err()); // finished before the first Open
     let conn = Connection { target: Target::parse("test@localhost"), forwards: Forwards::default(), attempt: Mutex::new(Some(failed)) };
     let (a, b) = (conn.get(true), conn.get(true));
-    assert_eq!(a.await.err().as_deref(), Some("offline"));
+    assert_eq!(conn.result(a).await.err().as_deref(), Some("offline"));
     let retry = conn.get(true);
-    assert_eq!(b.await.err().as_deref(), Some("offline"));
+    assert_eq!(conn.result(b).await.err().as_deref(), Some("offline"));
     assert!(retry.ptr_eq(&conn.get(true)));
 }
 
@@ -275,6 +284,7 @@ async fn waiting_windows_share_failure_then_retry_together() {
 const PQ_REFUSED: &str = "offers no post-quantum key exchange (mlkem768x25519 needs OpenSSH 9.9, sntrup761x25519 8.5). Refusing to connect";
 
 async fn connect(target: Target, forwards: Forwards, control: bool) -> Result<Connected, String> {
+    crate::presentlog::mark("ssh-start");
     let problem = Arc::new(Mutex::new(None));
     let flow = Arc::new(Flow::new(control));
     let config = Arc::new(client::Config {
@@ -341,6 +351,7 @@ async fn connect(target: Target, forwards: Forwards, control: bool) -> Result<Co
         };
         #[cfg(not(feature = "bench"))]
         let socket = TcpStream::connect((target.host.as_str(), target.port)).await?;
+        crate::presentlog::mark("tcp-connected");
         // Nagle would hold a keystroke while the previous one is unacked.
         let _ = socket.set_nodelay(true);
         // russh reads each packet with two exact reads (its length, then the
@@ -360,12 +371,20 @@ async fn connect(target: Target, forwards: Forwards, control: bool) -> Result<Co
         Ok(Err(e)) => return Err(problem.lock().unwrap().take().unwrap_or_else(|| format!("ssh: {e}"))),
         Ok(Ok(s)) => s,
     };
+    crate::presentlog::mark("ssh-negotiated");
     // The user's default keys in OpenSSH's order; passphrase-protected ones are skipped.
     let home = std::path::PathBuf::from(std::env::var("USERPROFILE").unwrap_or_default());
     for name in ["id_rsa", "id_ecdsa", "id_ed25519"] {
         let Ok(key) = load_secret_key(home.join(".ssh").join(name), None) else { continue };
-        let hash = session.best_supported_rsa_hash().await.ok().flatten().flatten();
+        // Waiting for server-sig-algs can cost a second on servers that
+        // don't send it. Only RSA uses this choice of signature hash.
+        let hash = if key.algorithm().is_rsa() {
+            session.best_supported_rsa_hash().await.ok().flatten().flatten()
+        } else {
+            None
+        };
         if let Ok(r) = session.authenticate_publickey(&target.user, PrivateKeyWithHashAlg::new(Arc::new(key), hash)).await && r.success() {
+            crate::presentlog::mark("ssh-authenticated");
             let h = Arc::new(session);
             up.attach(&h);
             // Request all -R ports together before the first shell can
@@ -396,7 +415,7 @@ impl Ssh {
 }
 
 /// Start the connection thread.
-pub fn spawn(target: Target, forwards: Forwards) -> Ssh {
+pub fn spawn(target: Target, forwards: Forwards, control: bool) -> Ssh {
     let (tx, mut rx) = mpsc::unbounded_channel::<Command>();
     std::thread::Builder::new()
         .name("ssh".into())
@@ -406,11 +425,17 @@ pub fn spawn(target: Target, forwards: Forwards) -> Ssh {
             let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
             rt.block_on(async move {
                 let conn = Arc::new(Connection { target, forwards, attempt: Mutex::new(None) });
+                // Poll the shared attempt until the first window takes over.
+                // Don't keep it alive across a subsequent mode switch.
+                let mut startup = Some(tokio::spawn(conn.get(control)));
                 for &port in &conn.forwards.local {
                     listen_local(port, conn.clone());
                 }
                 let mut windows: HashMap<WindowId, mpsc::UnboundedSender<ShellCommand>> = HashMap::new();
                 while let Some(cmd) = rx.recv().await {
+                    if let Some(task) = startup.take() {
+                        task.abort();
+                    }
                     match cmd {
                         Command::Open { id, size, shell, events, wake } => {
                             let (wtx, wrx) = mpsc::unbounded_channel();
@@ -560,7 +585,7 @@ async fn shell(
     let result = tokio::select! {
         biased;
         _ = events.closed() => return None,
-        result = async { conn.get(control).await } => result,
+        result = async { conn.result(conn.get(control)).await } => result,
     };
     let Connected { handle, bulk, uploads } = match result {
         Ok(h) => h,

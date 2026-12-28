@@ -85,6 +85,32 @@ target\release\svanterm3000.exe --exec "sh /tmp/some-test.sh" --title SVTEST-x
 `--exec` runs that command instead of a login shell, and `--title` gives the
 window a unique title for test tools.
 
+### SSH regression tests and timings
+
+Build with `cargo build --release --locked --features bench`, then run
+
+```
+python -I tools\ctlcheck\sshcheck.py
+python -I tools\ctlcheck\sshcheck.py --profile 8
+```
+
+Both use hidden test windows, a local TCP relay and a separate tmux server
+on the `sshHost` in the repo's `config.json`. The host needs noninteractive
+SSH access, tmux and Python 3. The regression checks also require port
+forwarding and SFTP. They exercise four windows sharing a failed connection
+and retry, closing a window during recovery, switching modes mid-handshake,
+local and reverse forwards, and cancelling a file paste mid-upload. The
+test uses a simulated clipboard and a uniquely named temporary file.
+
+`--profile` reports milliseconds through the first submitted frame after
+a visible pane is restored, then checks the contents of both panes. It
+uses two temporary reverse forwards. `launch` starts before process creation.
+`drop` includes the one-second retry after a broken connection. `online`
+starts when the relay accepts connections again, half a second after
+rejecting the second retry. The negotiation column includes the relay's
+connection to the server. Compare medians over several runs since Windows
+can take longer to launch a newly copied executable.
+
 ## Pasting files and screenshots
 
 Ctrl+V uploads files copied in Explorer or a screenshot over SFTP and
