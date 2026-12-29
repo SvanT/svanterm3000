@@ -17,6 +17,10 @@ use super::layout::{self, Node, Titles};
 use super::{Client, Req};
 use crate::panes::{ChromeCursor, ChromeMouse, Panes};
 
+// A window can have several links, even within a session. Capture each
+// index and its window ID alongside the status text in the same expansion.
+pub(super) const TAB_IDS: &str = "#{session_id}/#{W:#{window_index}=#{window_id} }";
+
 /// Where a dragged pane would go.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Drop {
@@ -64,6 +68,27 @@ pub(super) fn tinted(bg: u32) -> u32 {
 }
 
 impl Client {
+    pub(super) fn apply_status(&mut self, value: &str) {
+        let (ids, status) = value.split_once('|').unwrap_or(("", value));
+        if self.tab_ids != ids {
+            if matches!(self.drag, Some(Drag::Tab { .. } | Drag::Pane { drop: Some(Drop::Window(_)), .. })) {
+                self.drag = None;
+            }
+            self.tab_ids = ids.into();
+        }
+        self.status = status.into();
+        self.rebuild_decor();
+    }
+
+    // tmux may have renumbered tabs since the last status update. Check
+    // once on the server, before the first swap, without a round trip.
+    fn tab_commands(&mut self, commands: &[String]) {
+        if self.tab_ids.is_empty() { return; }
+        let same = super::quote(&format!("#{{==:{TAB_IDS},{}}}", self.tab_ids));
+        let body = commands.join(" ; ");
+        self.send(&format!("if -F {same} {{ {body} }} {{ display-message -p stale }}"), Req::TabCommands(commands.len()));
+    }
+
     /// A window cell in the layout's cells (None: the status line).
     fn layout_cell(&self, col: u16, row: u16) -> Option<(i32, i32)> {
         let top = self.top();
@@ -164,7 +189,7 @@ impl Client {
         let Some(hit) = self.hit(col, row) else { return false };
         self.drag = match hit {
             Hit::Tab(index) => {
-                self.send(&format!("select-window -t :{index}"), Req::MaySwitch);
+                self.tab_commands(&[format!("select-window -t :{index}")]);
                 Some(Drag::Tab { index, over: None })
             }
             Hit::Status => return false,
@@ -220,7 +245,7 @@ impl Client {
                 // Over a tab: that window shows, to drop into its panes.
                 if let Some(Drop::Window(j)) = now {
                     if drop != now {
-                        self.send(&format!("select-window -t :{j}"), Req::MaySwitch);
+                        self.tab_commands(&[format!("select-window -t :{j}")]);
                     }
                 }
                 if now != drop {
@@ -264,7 +289,7 @@ impl Client {
         match self.drag.take() {
             Some(Drag::Tab { index, over: Some(to) }) => self.move_tab(index, to),
             Some(Drag::Pane { id, drop: Some(drop) }) => {
-                let cmd = match drop {
+                match drop {
                     Drop::Split(t, side) => {
                         let flags = match side {
                             Side::Left => "-bh",
@@ -272,12 +297,11 @@ impl Client {
                             Side::Top => "-bv",
                             Side::Bottom => "-v",
                         };
-                        format!("join-pane {flags} -s %{id} -t %{t}")
+                        self.send(&format!("join-pane {flags} -s %{id} -t %{t}"), Req::User);
                     }
-                    Drop::Window(j) => format!("join-pane -s %{id} -t :{j}"),
-                    Drop::Break => format!("break-pane -s %{id}"),
-                };
-                self.send(&cmd, Req::User);
+                    Drop::Window(j) => self.tab_commands(&[format!("join-pane -s %{id} -t :{j}")]),
+                    Drop::Break => self.send(&format!("break-pane -s %{id}"), Req::User),
+                }
                 self.changed = true;
                 self.moved = true;
             }
@@ -297,11 +321,15 @@ impl Client {
             }
         }
         let (Some(p), Some(q)) = (order.iter().position(|&i| i == from), order.iter().position(|&i| i == to)) else { return };
-        let steps: Vec<(usize, usize)> = if p < q { (p..q).map(|k| (k, k + 1)).collect() } else { (q..p).rev().map(|k| (k + 1, k)).collect() };
-        for (a, b) in steps {
-            self.send(&format!("swap-window -d -s :{} -t :{}", order[a], order[b]), Req::User);
+        let mut commands = Vec::new();
+        let mut i = p;
+        while i != q {
+            let next = if i < q { i + 1 } else { i - 1 };
+            commands.push(format!("swap-window -d -s :{} -t :{}", order[i], order[next]));
+            i = next;
         }
-        self.send(&format!("select-window -t :{}", order[q]), Req::MaySwitch);
+        commands.push(format!("select-window -t :{}", order[q]));
+        self.tab_commands(&commands);
         self.refresh_status();
     }
 
@@ -329,5 +357,32 @@ impl Client {
             Some(Drag::Pane { drop: Some(Drop::Break), .. }) => Some(None),
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tab_drag_tracks_links_even_when_labels_do_not_change() {
+        let mut c = Client::new(0, 20, 6, (8, 16), std::rc::Rc::new(|_| {}));
+        c.apply_status("$0/0=@0 2=@3 |same");
+        c.drag = Some(Drag::Tab { index: 0, over: Some(2) });
+        c.apply_status("$0/0=@0 2=@3 |renamed");
+        assert!(c.drag.is_some());
+        c.apply_status("$0/0=@0 2=@4 |renamed");
+        assert!(c.drag.is_none());
+    }
+
+    #[test]
+    fn stale_swap_does_not_consume_following_replies() {
+        let mut c = Client::new(0, 20, 6, (8, 16), std::rc::Rc::new(|_| {}));
+        c.apply_status("$0/0=@0 2=@3 |same");
+        c.tabs = vec![Some(0), Some(2)];
+        c.move_tab(0, 2);
+        c.feed(b"%begin 1 1 1\n%end 1 1 1\n%begin 1 2 1\nstale\n%end 1 2 1\n");
+        c.feed(b"%begin 1 3 1\n$0/0=@3 2=@0 |updated\n%end 1 3 1\n");
+        assert_eq!(c.status, "updated");
     }
 }

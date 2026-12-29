@@ -10,6 +10,7 @@ screen.
     python tools/ctlcheck/check.py --resize
     python tools/ctlcheck/check.py --multi
     python tools/ctlcheck/check.py --input
+    python tools/ctlcheck/check.py --sync
     python tools/ctlcheck/check.py --clipboard
     python tools/ctlcheck/check.py --drag
     python tools/ctlcheck/check.py --bindings
@@ -1033,6 +1034,12 @@ def drag_checks(t, hwnd, app_dump, report):
 
     drag(title("2"), (8, 1))
     check("move pane above left pane", "012", lambda p: p["2"]["left"] == 0 and p["2"]["top"] < p["0"]["top"])
+    mouse(0x201, title("2"))
+    mouse(0x200, tabs[1])
+    remote(f"sleep .15; {t} swap-window -d -s :2 -t :5")
+    mouse(0x202, tabs[1])
+    remote(f"sleep .15; {t} swap-window -d -s :2 -t :5; {t} select-window -t :0")
+    check("external swap cancels pane drop onto tab", "012", order=["@0", "@1", "@2"])
     drag(title("2"), tabs[1], tabs[1])
     check("move pane to tab", "23")
     drag(title("2"), (cols-1, rows-1), (cols-1, rows-1))
@@ -1048,7 +1055,108 @@ def drag_checks(t, hwnd, app_dump, report):
     time.sleep(.25)
     mouse(0x202, tabs[1])
     check("session switch cancels tab drag", "5", order=["@4", "@5"])
+
+    # The tab labels stay identical even when the underlying windows move.
+    remote(f"{t} new-window -dt other:5 'exec sleep 300'")
+    time.sleep(1.2)
+    mouse(0x201, tabs[0])
+    mouse(0x200, tabs[1])
+    selected = remote(f"sleep .1; {t} swap-window -d -s other:2 -t other:5; "
+                      f"{t} display -p '#{{pane_id}}'").strip().removeprefix("%")
+    mouse(0x202, tabs[1])
+    check("external swap cancels stale tab drag", selected, order=["@4", "@6", "@5"])
+    # Restore by ID even if the stale drag ran.
+    remote(f"{t} swap-window -d -s @4 -t other:0; {t} select-window -t other:0; "
+           f"{t} link-window -d -s other:0 -t other:8")
+    time.sleep(.2)
+    remote(f"{t} unlink-window -t other:8")
+    check("unlinking another tab preserves the active window", "5", order=["@4", "@6", "@5"])
+    remote(f"{t} select-window -t other:2; {t} select-window -t other:0")
+    time.sleep(.25)
+    mouse(0x201, tabs[0])
+    mouse(0x200, tabs[1])
+    remote(f"sleep .1; {t} kill-window -t other:2; {t} new-window -dt other:2 'exec sleep 300'")
+    time.sleep(.25)
+    mouse(0x202, tabs[1])
+    check("reused window index cancels stale tab drag", "5", order=["@4", "@7", "@5"])
+    mouse(0x201, tabs[0])
+    mouse(0x200, tabs[1])
+    remote(f"sleep .1; {t} move-window -r -t other")
+    mouse(0x202, tabs[1])
+    check("renumbering cancels stale tab drag", "5", order=["@4", "@7", "@5"])
     return failed
+
+
+def sync_checks(t, rdir, hwnd, app_dump, report, clipboard):
+    """Compare the bytes at both PTYs with different cursor and paste modes."""
+    send = user32.SendMessageW
+    send.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    with open(clipboard, "wb") as f:
+        f.write("pasted 漢字\r\nline 2".encode())
+
+    def run():
+        results = {}
+
+        def capture(label):
+            output = remote("sleep .15; " + "; ".join(
+                f"od -An -v -tx1 {rdir}/keys{i}; echo END; : > {rdir}/keys{i}" for i in (0, 1)))
+            results[label] = tuple(bytes.fromhex(s) for s in output.split("END")[:2])
+
+        def text(s):
+            for c in s:
+                send(hwnd, 0x102, ord(c), 0)
+
+        def paste():
+            send(hwnd, 0x8007, ord("V"), 2)
+            text("\x16")
+
+        remote(f"{t} setw synchronize-panes on; {t} select-pane -t %0")
+        time.sleep(.2)
+        text("abc漢字\x01")
+        capture("synchronized typing")
+        for vk in (0x26, 0x25, 0x74):
+            send(hwnd, 0x8007, vk, 0)
+        capture("synchronized special keys")
+        for i in (0, 1):
+            remote(f"{t} select-pane -t %{i}")
+            time.sleep(.15)
+            paste()
+            text("after")
+            capture(f"synchronized paste from %{i}")
+        send(hwnd, 0x201, 1, (1 << 16) | 1)
+        send(hwnd, 0x202, 0, (1 << 16) | 1)
+        capture("mouse click across split")
+        remote(f"{t} select-pane -t %0; {t} set -pt %1 synchronize-panes off")
+        time.sleep(.15)
+        text("solo")
+        send(hwnd, 0x8007, 0x26, 0)
+        paste()
+        capture("pane excluded from synchronization")
+        remote(f"{t} set -put %1 synchronize-panes; {t} select-pane -dt %1")
+        paste()
+        capture("peer with input disabled")
+        remote(f"{t} select-pane -et %1; {t} copy-mode -t %1")
+        paste()
+        capture("peer in copy mode")
+        remote(f"{t} send-keys -t %1 -X cancel; {t} resize-pane -Z -t %0")
+        time.sleep(.15)
+        paste()
+        text("after")
+        capture("paste then type while zoomed")
+        remote(f"{t} resize-pane -Z -t %0; {t} setw synchronize-panes off")
+        time.sleep(.15)
+        paste()
+        capture("synchronization off again")
+        if remote(f"{t} list-buffers -F '#{{buffer_name}}' | grep -E '^sv(paste|report)-' || true"):
+            raise RuntimeError("temporary input buffer left on the server")
+        return results
+
+    control = run()
+    normal_client(t, hwnd, app_dump)
+    normal = run()
+    if not all(normal["synchronized typing"]) or not normal["mouse click across split"][0]:
+        raise RuntimeError(f"unexpected native tmux input: {normal!r}")
+    return compare_cases(control, normal, report)
 
 
 def binding_checks(t, rdir, hwnd, app_dump, report):
@@ -1165,6 +1273,17 @@ def status_checks(t, hwnd, app_dump, report):
         send(hwnd, 0x202, 0, point)
         clicks[label] = want
         control[label] = remote(f"sleep .15; {t} display-message -p '#{{window_index}}'").strip()
+    remote(f"{t} select-window -t :5")
+    time.sleep(.2)
+    row = status_row(app_dump()["5"])
+    start = ((15 * ch + 1) << 16) | (row.index("5:foxtrot") * cw + 1)
+    end = ((15 * ch + 1) << 16) | (3 * cw + 1)
+    send(hwnd, 0x201, 1, start)
+    send(hwnd, 0x200, 1, end)
+    send(hwnd, 0x202, 0, end)
+    control["drag to clipped tab"] = remote(f"sleep .2; {t} list-windows -F '#{{window_id}}'").split()
+    clicks["drag to clipped tab"] = [f"@{i}" for i in [0, 1, 2, 5, 3, 4, 6, 7, 8, 9, 10, 11]]
+    remote(f"{t} swap-window -d -s @3 -t :3; {t} swap-window -d -s @4 -t :4")
     normal_client(t, hwnd, app_dump)
     return compare_cases(control, run() | clicks, report)
 
@@ -1306,6 +1425,7 @@ def main():
     ap.add_argument("--resize", action="store_true", help="resize the Windows client with three live panes")
     ap.add_argument("--multi", action="store_true", help="check two differently sized clients on one session")
     ap.add_argument("--input", action="store_true", help="check keys, pastes, mouse reports and selection in tmux panes")
+    ap.add_argument("--sync", action="store_true", help="compare synchronized panes with native tmux")
     ap.add_argument("--clipboard", action="store_true", help="check tmux buffers, Neovim and OSC 52 with a fake clipboard")
     ap.add_argument("--drag", action="store_true", help="drag borders, pane titles and tabs")
     ap.add_argument("--bindings", action="store_true", help="compare control-mode bindings with a normal tmux client")
@@ -1356,7 +1476,7 @@ def main():
                 print(f"{state} {scen} {seed} {cols}x{rows}" + ("".join("\n  " + d for d in detail) if state == "DIFF" else ""), flush=True)
         return
     name = f"svbench-ctl{uuid.uuid4().hex[:12]}"
-    mode = next((k for k in ("multi", "input", "clipboard", "resize", "lifecycle", "drag", "bindings", "status", "prompts") if getattr(args, k)), "")
+    mode = next((k for k in ("multi", "input", "sync", "clipboard", "resize", "lifecycle", "drag", "bindings", "status", "prompts") if getattr(args, k)), "")
     out = os.path.join(HERE, "out", mode)
     os.makedirs(out, exist_ok=True)
     for f in os.listdir(out):
@@ -1393,6 +1513,12 @@ def main():
                f"{t} bind -T other F1 send-keys -l F && {t} bind -T other x select-pane -R && "
                f"{t} bind -r -T other Up send-keys -l A && {t} bind -r -T other Down send-keys -l B && "
                f"echo 'bind-key -n F4 send-keys -l R' > {rdir}/reload && {t} bind r source-file {rdir}/reload")
+    elif args.sync:
+        remote(f"{t} -f /dev/null new-session -d -s cc "
+               f"'stty raw -echo; printf \"\\033[?1002h\\033[?1006h\"; exec cat >> {rdir}/keys0' && "
+               f"{t} split-window -hd -t cc "
+               f"'stty raw -echo; printf \"\\033[?1h\\033[?2004h\\033[?1002h\\033[?1006h\"; exec cat >> {rdir}/keys1' && "
+               f"{t} set -g mouse on && {t} set -g assume-paste-time 0")
     elif args.input:
         remote(f"{t} -f /dev/null new-session -d -s cc 'stty raw -echo; exec cat >> {rdir}/keys0' && "
                f"{t} split-window -hd -t cc 'stty raw -echo; printf \"\\033[?1h\\033[?2004h\"; exec cat >> {rdir}/keys1' && "
@@ -1432,9 +1558,9 @@ def main():
         host = json.load(f)["sshHost"]
     with open(os.path.join(out, "config.json"), "w", encoding="utf-8") as f:
         json.dump({"sshHost": host}, f)
-    if args.prompts:
+    if args.prompts or args.sync:
         env["SVCLIPTEXTFILE"] = os.path.join(out, "paste.txt")
-    if args.drag or args.bindings or args.status or args.prompts or args.clipboard:
+    if args.drag or args.bindings or args.status or args.prompts or args.clipboard or args.sync:
         env.update(SVHIDDEN="1", SVTMUXLOG=os.path.join(out, "tmux.log"))
     app = subprocess.Popen([os.path.abspath(args.exe), "--exec", f"{t} -C attach -t cc", "--exec-other", f"{t} attach -t cc", "--control", "--title", title], env=env, cwd=out, startupinfo=si)
     report = []
@@ -1491,6 +1617,8 @@ def main():
             failed = drag_checks(t, hwnd, app_dump, report)
         elif args.bindings:
             failed = binding_checks(t, rdir, hwnd, app_dump, report)
+        elif args.sync:
+            failed = sync_checks(t, rdir, hwnd, app_dump, report, env["SVCLIPTEXTFILE"])
         elif args.status:
             failed = status_checks(t, hwnd, app_dump, report)
         elif args.prompts:

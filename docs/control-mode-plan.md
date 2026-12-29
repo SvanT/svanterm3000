@@ -69,14 +69,15 @@ draws what tmux describes, with nothing of our own design yet.
   pane's last row); `copy-mode` bindings open the app's copy mode (see
   Copy mode below); bindings for other UI tmux doesn't show a control
   client (choose-tree, menus, popups) say so in the status line instead.
-- **Paste** goes through a tmux buffer (`set-buffer` + `paste-buffer -p
-  -d`, so bracketed paste follows the pane), with its quoting checked
-  against tmux's own parser.
+- **Paste** goes through a temporary named tmux buffer. tmux expands the
+  recipient list at paste time and runs `paste-buffer -p` for each pane
+  so synchronized panes can use different bracketed paste modes.
 - **Mouse** (per pane, as tmux's default mouse bindings do it): any button
   selects the pane under it. A pane whose program asked for the mouse (vim,
   Claude Code) gets its events, encoded for the pane's own cells and sent
-  with `send-keys -H` (presses, releases, drags, wheel; motion once per
-  cell). Otherwise, as tmux's default mouse bindings, the wheel, a drag and
+  with `send-keys -H` or, for synchronized panes, a targeted raw
+  `paste-buffer` to avoid broadcasting the report. Motion is sent once per
+  cell. Otherwise, as tmux's default mouse bindings, the wheel, a drag and
   a double or triple click go into copy mode, and a click opens a link
   (hovering underlines it); Shift keeps the mouse local: the app's own
   selection, copied with Ctrl+C.

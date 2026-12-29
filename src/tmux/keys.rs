@@ -440,10 +440,24 @@ mod tests {
         c.paste_uploaded(17, "/tmp/test ");
         let commands = String::from_utf8(c.take_out()).unwrap();
         let name = commands.split_whitespace().nth(2).unwrap();
-        assert!(commands.ends_with(&format!("paste-buffer -p -d -b {name} -t %17\n")));
+        assert!(commands.ends_with(&format!("paste-buffer -p -d -b {name} -t %17 ; display -p done\n")));
         c.feed(b"%begin 1 1 1\n%end 1 1 1\n%begin 1 2 1\ncan't find pane: %17\n%error 1 2 1\n");
         assert_eq!(c.take_out(), format!("delete-buffer -b {name}\n").as_bytes());
         assert!(c.message.as_ref().unwrap().contains("%17"));
+    }
+
+    #[test]
+    fn synchronized_paste_replies_end_before_the_next_request() {
+        let mut c = Client::new(0, 80, 24, (8, 16), std::rc::Rc::new(|_| {}));
+        c.paste("line");
+        c.refresh_status();
+        // set-buffer, run -C, three paste-buffer commands and delete-buffer.
+        for n in 1..=6 {
+            c.feed(format!("%begin 1 {n} 1\n%end 1 {n} 1\n").as_bytes());
+        }
+        c.feed(b"%begin 1 7 1\ndone\n%end 1 7 1\n%begin 1 8 1\n$0/0=@0 |updated\n%end 1 8 1\n");
+        assert_eq!(c.status, "updated");
+        assert!(c.reqs.is_empty());
     }
 
     #[test]
@@ -464,9 +478,8 @@ mod tests {
             c.paste(&format!("{prefix}🌍\r\nnext"));
             let commands = String::from_utf8(c.take_out()).unwrap();
             let name = commands.split_whitespace().nth(2).unwrap();
-            assert_eq!(commands, format!(
-                "set-buffer -b {name} -- \"{prefix}🌍\\nnext\" ; paste-buffer -p -d -b {name}\n"
-            ));
+            assert!(commands.starts_with(&format!("set-buffer -b {name} -- \"{prefix}🌍\\nnext\" ; run -C ")));
+            assert!(commands.ends_with(&format!("delete-buffer -b {name} ; display -p done'\n")));
             name.to_string()
         };
         assert_ne!(paste(), paste());

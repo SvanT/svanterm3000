@@ -160,6 +160,11 @@ Confirmations require a keypress. When tmux switches the active pane,
 window or session, SvanTerm cancels the old prompt and any paste still
 waiting for the clipboard, including keys queued behind that paste.
 
+With `synchronize-panes` on, text pastes go to the synchronized panes
+in the window. Each application gets the paste brackets it requested.
+Zoom limits the paste to the visible pane. Mouse and focus reports stay
+with their target pane, as do paths from file uploads.
+
 Around the panes the mouse manages them (`src/tmux/drag.rs`; tmux sends a
 control client no mouse, so the app works out the drag and sends the
 commands):
@@ -167,7 +172,8 @@ commands):
 - **Tabs:** clicking one selects it. Dragging one onto another moves it
   there, and the tabs between shift over. When the list overflows, it
   scrolls to keep the current window visible. Even a partly visible tab
-  selects its own window.
+  selects its own window. If another client changes which windows the tabs
+  refer to during a drag, SvanTerm cancels the drop.
 - **Borders:** dragging one resizes the panes on either side, as tmux's
   own mouse resize would. The app works out the new layout and sends it
   whole with `select-layout`; unit tests check it against layouts tmux
@@ -207,6 +213,7 @@ python -I tools\ctlcheck\check.py --lifecycle          # layouts, sessions and r
 python -I tools\ctlcheck\check.py --resize             # resize a hidden window with three live panes
 python -I tools\ctlcheck\check.py --multi              # two client sizes on one tmux session
 python -I tools\ctlcheck\check.py --input              # keys, pastes, mouse reports and selection
+python -I tools\ctlcheck\check.py --sync               # synchronized panes vs normal tmux
 python -I tools\ctlcheck\check.py --clipboard          # tmux buffers, Neovim and OSC 52
 python -I tools\ctlcheck\check.py --drag               # borders, pane titles and tabs
 python -I tools\ctlcheck\check.py --bindings           # compare key sequences with normal tmux
@@ -252,7 +259,8 @@ markers include the window handle so the two clients can be distinguished.
 `--drag` checks the resulting pane geometry and window order in tmux after
 Windows mouse events, including a release beyond the last move, a cancelled
 drag, a disconnect and a switch to another session with overlapping window
-indices.
+indices. It also swaps, renumbers and replaces windows during drags and
+checks that removing a duplicate link keeps the active pane visible.
 
 `--bindings` sends the same keys to a control client and a normal tmux
 client and compares the bytes received by both panes. It covers the two
@@ -270,7 +278,12 @@ or keep capturing keys after the search pane closes.
 
 `--status` compares the displayed row with normal tmux at several widths
 and alignments, including long and wide-character names. It clicks a clipped
-tab and both overflow markers and checks the selected window on the server.
+tab and both overflow markers, then drags onto a clipped tab and checks
+the resulting order on the server.
+
+`--sync` compares the bytes received in two panes with different cursor
+and paste modes on control and normal clients. It tests typing, special
+keys, paste, mouse clicks, zoom, copy mode and per-pane exclusions.
 
 `--clipboard` uses a fake Windows clipboard and a clean, headless Neovim
 on the test host with its tmux clipboard provider. It checks yanks and

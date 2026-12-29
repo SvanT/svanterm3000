@@ -149,6 +149,7 @@ enum Req {
     Styles,
     Keys,
     Windows,
+    TabCommands(usize),
     Size(u16, u16),
     Status,
     Titles,
@@ -281,6 +282,7 @@ pub struct Client {
     // The status line's cells' windows (by index), and each pane title's
     // text (pane, window row, first and last column): for the mouse.
     tabs: Vec<Option<u32>>,
+    tab_ids: String,
     title_spans: Vec<(u32, u16, u16, u16)>,
     // A tab, border or pane title being dragged (drag.rs).
     drag: Option<drag::Drag>,
@@ -370,6 +372,7 @@ impl Client {
             last_buffer: None,
             osc_copy: Rc::new(StdCell::new(false)),
             tabs: Vec::new(),
+            tab_ids: String::new(),
             title_spans: Vec::new(),
             drag: None,
             title_set: Rc::new(StdCell::new(false)),
@@ -405,9 +408,9 @@ impl Client {
         self.send(&format!("display-message -p '{COPY_OPTIONS}'"), Req::CopyOptions);
         self.send(&format!("refresh-client -B 'svcopy::{COPY_OPTIONS}'"), Req::Ignore);
         self.send("list-commands capture-pane", Req::CaptureOptions);
-        self.send("list-windows -F '#{window_id} #{window_active} #{pane_id} #{window_visible_layout}'", Req::Windows);
+        self.refresh_windows();
         self.send("list-keys", Req::Keys);
-        self.send("refresh-client -B 'svstatus::#{T:status-format[0]}'", Req::Ignore);
+        self.send(&format!("refresh-client -B 'svstatus::{}|#{{T:status-format[0]}}'", drag::TAB_IDS), Req::Ignore);
         self.send("refresh-client -B 'svtitle:%*:#{T:pane-border-format}'", Req::Ignore);
         self.refresh_status();
         self.request_titles();
@@ -458,7 +461,7 @@ impl Client {
         self.reqs.push_back(Req::Ignore);
     }
 
-    fn paste_buffer(&mut self, text: &str, pane: Option<u32>) {
+    fn paste_buffer(&mut self, text: &str, pane: Option<u32>, synchronize: bool) {
         // A control line executes only once complete. Interrupting the write
         // cannot leave a partial buffer, and tmux sends no per-chunk replies
         // that could fill SSH's receive queue while we're still writing.
@@ -466,7 +469,24 @@ impl Client {
         let target = pane.map(|id| format!(" -t %{id}")).unwrap_or_default();
         self.out.extend_from_slice(format!("set-buffer -b {name} -- ").as_bytes());
         quote_text(&mut self.out, text);
-        self.send(&format!(" ; paste-buffer -p -d -b {name}{target}"), Req::SetPaste(name));
+        if !synchronize {
+            // An upload belongs only to its original pane.
+            self.send(&format!(" ; paste-buffer -p -d -b {name}{target} ; display -p done"), Req::SetPaste(name));
+            return;
+        }
+        // paste-buffer doesn't follow synchronize-panes. Let tmux choose
+        // recipients in command order, and bracket separately for each.
+        // run -t can fall back to the active pane if its target disappeared.
+        let visible_sync = "#{?window_zoomed_flag,0,#{pane_synchronized}}";
+        let sync = match pane {
+            Some(id) => format!("#{{&&:#{{==:#{{pane_id}},%{id}}},{visible_sync}}}"),
+            None => visible_sync.into(),
+        };
+        let eligible = "#{?#{||:#{pane_in_mode},#{pane_input_off}},0,#{pane_synchronized}}";
+        let paste = format!("paste-buffer -p -b {name}");
+        let peers = format!("#{{P:#{{?{eligible},{paste} -t #{{pane_id}} ; ,}}}}");
+        let recipients = format!("#{{?{sync},{peers},{paste}{target} ; }}");
+        self.send(&format!(" ; run -C{target} '{recipients}delete-buffer -b {name} ; display -p done'"), Req::SetPaste(name));
     }
 
     fn line(&mut self, l: &[u8]) {
@@ -618,18 +638,10 @@ impl Client {
                     self.rebuild_decor();
                 }
             }
-            "window-add" => {
-                self.send("list-windows -F '#{window_id} #{window_active} #{pane_id} #{window_visible_layout}'", Req::Windows);
-            }
-            "window-close" | "unlinked-window-close" => {
-                if let Some(w) = words.next().and_then(proto::window_id) {
-                    self.windows.remove(&w);
-                    self.sync_panes();
-                    if self.current == Some(w) {
-                        self.current = None;
-                    }
-                    self.refresh_status();
-                }
+            "window-add" | "window-close" => {
+                // Closing one link need not remove the window from this session.
+                self.refresh_windows();
+                self.refresh_status();
             }
             "window-pane-changed" => {
                 if let (Some(w), Some(p)) = (words.next().and_then(proto::window_id), words.next().and_then(proto::pane_id)) {
@@ -680,12 +692,7 @@ impl Client {
                 let Some((head, value)) = args.split_once(" : ") else { return };
                 let mut h = head.split(' ');
                 match h.next() {
-                    Some("svstatus") => {
-                        if self.status != value {
-                            self.status = value.to_string();
-                            self.rebuild_decor();
-                        }
-                    }
+                    Some("svstatus") => self.apply_status(value),
                     Some("svstyles") => {
                         let value = value.to_string();
                         self.apply_styles(&value);
@@ -742,6 +749,20 @@ impl Client {
         let text = || String::from_utf8_lossy(reply_lines(&body).next().unwrap_or_default()).into_owned();
         match req {
             Req::Ignore | Req::MaySwitch => {}
+            Req::TabCommands(remaining) => {
+                // if -F replies first, then either each command (until an
+                // error) or a single "stale" reply from the other branch.
+                if error {
+                    self.message = Some(text());
+                    self.rebuild_decor();
+                } else if body == b"stale\n" {
+                    self.drag = None;
+                    self.refresh_status();
+                    self.rebuild_decor();
+                } else if remaining > 0 {
+                    self.reqs.push_front(Req::TabCommands(remaining - 1));
+                }
+            }
             Req::Repeat => {
                 // if -F and the chosen send-keys each produce a reply.
                 if !error {
@@ -763,6 +784,9 @@ impl Client {
                     self.send(&format!("delete-buffer -b {name}"), Req::Ignore);
                     self.message = Some(format!("Paste failed: {}", text()));
                     self.rebuild_decor();
+                } else if body.is_empty() {
+                    // A variable number of recipients, followed by display -p done.
+                    self.reqs.push_front(Req::Paste(name));
                 }
             }
             Req::User => {
@@ -801,8 +825,11 @@ impl Client {
                 }
             }
             Req::Windows => {
+                if error { return; }
                 crate::presentlog::mark("tmux-windows");
                 let previous = self.input_target();
+                self.windows.clear();
+                self.current = None;
                 for l in reply_lines(&body) {
                     let l = String::from_utf8_lossy(l);
                     let mut w = l.split(' ');
@@ -828,10 +855,7 @@ impl Client {
                     self.refresh_status();
                 }
             }
-            Req::Status => {
-                self.status = text();
-                self.rebuild_decor();
-            }
+            Req::Status => self.apply_status(&text()),
             Req::Titles => {
                 for l in reply_lines(&body) {
                     let l = String::from_utf8_lossy(l);
@@ -1001,8 +1025,12 @@ impl Client {
         self.rebuild_decor();
     }
 
+    fn refresh_windows(&mut self) {
+        self.send("list-windows -F '#{window_id} #{window_active} #{pane_id} #{window_visible_layout}'", Req::Windows);
+    }
+
     fn refresh_status(&mut self) {
-        self.send("display-message -p '#{T:status-format[0]}'", Req::Status);
+        self.send(&format!("display-message -p '{}|#{{T:status-format[0]}}'", drag::TAB_IDS), Req::Status);
     }
 
     fn reparse(&mut self, w: u32) {
@@ -1256,12 +1284,19 @@ impl Panes for Client {
             return;
         }
         use std::fmt::Write;
-        let mut cmd = String::with_capacity(32 + 3 * bytes.len());
-        write!(cmd, "send-keys -t %{id} -H").unwrap();
+        // send-keys -H would broadcast a mouse or focus report to every
+        // synchronized pane. A raw, unbracketed paste targets just one.
+        let name = format!("svreport-{}", random_token());
+        let mut cmd = format!("if -F -t %{id} '#{{pane_synchronized}}' {{ set-buffer -b {name} -- \"");
+        for b in bytes {
+            write!(cmd, "\\{b:03o}").unwrap();
+        }
+        write!(cmd, "\" ; paste-buffer -drS -b {name} -t %{id} ; display -p done }} {{ send-keys -t %{id} -H").unwrap();
         for b in bytes {
             write!(cmd, " {b:02x}").unwrap();
         }
-        self.send(&cmd, Req::Ignore);
+        cmd.push_str(" ; display -p done }");
+        self.send(&cmd, Req::Paste(name));
     }
 
     /// Up or Down by name: tmux encodes them for the pane (send-keys
@@ -1364,15 +1399,15 @@ impl Panes for Client {
         self.scroll_to_bottom();
         // Pin the destination before a slow transfer. If a preceding binding
         // can still switch panes, let tmux resolve it in command order.
-        let pane = if self.reqs.iter().any(|r| matches!(r, Req::MaySwitch | Req::Repeat | Req::User)) {
+        let pane = if self.reqs.iter().any(|r| matches!(r, Req::MaySwitch | Req::Repeat | Req::User | Req::TabCommands(_))) {
             None
         } else {
             self.active_pane()
         };
         if text.contains("\r\n") {
-            self.paste_buffer(&text.replace("\r\n", "\n"), pane);
+            self.paste_buffer(&text.replace("\r\n", "\n"), pane, true);
         } else {
-            self.paste_buffer(text, pane);
+            self.paste_buffer(text, pane, true);
         }
     }
 
@@ -1380,7 +1415,7 @@ impl Panes for Client {
         if self.active_pane() == Some(pane) {
             self.scroll_to_bottom();
         }
-        self.paste_buffer(paths, Some(pane));
+        self.paste_buffer(paths, Some(pane), false);
     }
 
     fn set_hover(&mut self, hover: Option<Hover>) {
