@@ -114,6 +114,7 @@ impl Drop for Pane {
 struct Seed {
     alt: Vec<u8>,
     screen: Vec<u8>,
+    keep_pen: bool,
 }
 
 // Keep each reply in one buffer. A history capture can have 100,000
@@ -567,9 +568,14 @@ impl Client {
         }
         if let Some(p) = self.panes.get_mut(&pane) {
             p.recent += data.len() as u64;
+            if p.seeding.is_some() {
+                // The capture includes these bytes, but our local pen doesn't.
+                p.seed.keep_pen = false;
+                return;
+            }
             if let Some(c) = p.copy.as_mut() {
                 // Copy mode shows the pane as it was: the output waits.
-                if p.seeding.is_none() && !c.stale {
+                if !c.stale {
                     if c.pending.len() + data.len() > PENDING_MAX {
                         c.stale = true;
                         c.pending = Vec::new();
@@ -579,13 +585,11 @@ impl Client {
                 }
                 return;
             }
-            if p.seeding.is_none() {
-                let visible = p.term.write_output(data, &mut p.rs);
-                // A smaller client may see only some of the splits. The
-                // active pane's cursor can pan the view, even from outside.
-                if visible && !self.changed {
-                    self.changed = self.active_pane() == Some(pane) || self.pane_rect(pane).is_some();
-                }
+            let visible = p.term.write_output(data, &mut p.rs);
+            // A smaller client may see only some of the splits. The
+            // active pane's cursor can pan the view, even from outside.
+            if visible && !self.changed {
+                self.changed = self.active_pane() == Some(pane) || self.pane_rect(pane).is_some();
             }
         }
         // tmux has taken the title in by now (it parses output before
@@ -911,7 +915,7 @@ impl Client {
                     let size = p.size;
                     // Copy mode may have ended and the window gone out of
                     // view before the history arrived. Keep only the screen.
-                    apply_seed(p, &state, cell, history && (shown || p.copy.is_some()), flags);
+                    apply_seed(p, &state, cell, history && (shown || p.copy.is_some()), flags, &self.styles);
                     crate::presentlog::mark_n("pane-ready", id.into());
                     if p.copy.is_some() && p.size != size {
                         // The layout changed while the snapshot was in flight.
@@ -1284,19 +1288,22 @@ impl Panes for Client {
             return;
         }
         use std::fmt::Write;
-        // send-keys -H would broadcast a mouse or focus report to every
+        // send-keys would broadcast a mouse or focus report to every
         // synchronized pane. A raw, unbracketed paste targets just one.
-        let name = format!("svreport-{}", random_token());
-        let mut cmd = format!("if -F -t %{id} '#{{pane_synchronized}}' {{ set-buffer -b {name} -- \"");
-        for b in bytes {
-            write!(cmd, "\\{b:03o}").unwrap();
+        // Pass strings to if -F so tmux parses only the chosen branch.
+        // Keep SGR coordinates readable. Escape arbitrary legacy mouse
+        // bytes for the inner command, including both kinds of quotes.
+        let mut raw = String::with_capacity(bytes.len() + 3);
+        for &b in bytes {
+            match b {
+                b'0'..=b'9' | b'[' | b'<' | b';' | b'M' | b'm' | b'I' | b'O' => raw.push(b as char),
+                _ => write!(raw, "\\{b:03o}").unwrap(),
+            }
         }
-        write!(cmd, "\" ; paste-buffer -drS -b {name} -t %{id} ; display -p done }} {{ send-keys -t %{id} -H").unwrap();
-        for b in bytes {
-            write!(cmd, " {b:02x}").unwrap();
-        }
-        cmd.push_str(" ; display -p done }");
-        self.send(&cmd, Req::Paste(name));
+        let name = format!("svreport-{}", &random_token()[..16]);
+        self.send(&format!("if -F -t %{id} '#{{pane_synchronized}}' \
+            'setb -b {name} -- \"{raw}\" ; pasteb -drS -b {name} -t %{id} ; display -p done' \
+            'send -lt %{id} \"{raw}\" ; display -p done'"), Req::Paste(name));
     }
 
     /// Up or Down by name: tmux encodes them for the pane (send-keys

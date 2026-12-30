@@ -42,7 +42,7 @@ impl Client {
                         p.regrid_copy();
                     } else {
                         // tmux and the terminal may rewrap differently.
-                        self.seed(id);
+                        self.seed_with(id, false, true);
                     }
                 }
                 None => {
@@ -105,7 +105,7 @@ impl Client {
     // Ask for a pane's screen (and the normal screen behind an alternate
     // one) with its cursor and modes, in one go: no output in between.
     pub(super) fn seed(&mut self, id: u32) {
-        self.seed_with(id, false);
+        self.seed_with(id, false, false);
     }
 
     // A seed, and with `history` all of tmux's history (for copy mode, as
@@ -114,18 +114,19 @@ impl Client {
     // terminal keeps no scrollback: it would go unused, and costs memory
     // and ~25% more parsing time in a flood. Capture history and screen
     // together: a line can wrap across the boundary between the two.
-    pub(super) fn seed_with(&mut self, id: u32, history: bool) {
+    pub(super) fn seed_with(&mut self, id: u32, history: bool, keep_pen: bool) {
         let Some(p) = self.panes.get_mut(&id) else { return };
         self.seed_serial += 1;
+        let keep_pen = keep_pen && (p.seeding.is_none() || p.seed.keep_pen);
         p.seeding = Some(self.seed_serial);
-        p.seed = Seed::default();
+        p.seed = Seed { keep_pen, ..Seed::default() };
         // -F marks wrapped rows and lets -N retain coloured empty cells.
         // Older tmux can join the lines itself (-J implies trimming).
         let flags = self.capture_flags;
         let opts = if flags { "-N -F" } else { "-J" };
         let start = if history { "-S - " } else { "" };
         let line = format!(
-            "capture-pane -p -e {opts} -a -q -t %{id} ; capture-pane -p -e {opts} {start}-t %{id} ; display-message -p -t %{id} '#{{alternate_on}} #{{cursor_x}} #{{cursor_y}} #{{cursor_flag}} #{{pane_width}} #{{pane_height}} #{{history_limit}} #{{pane_private_modes}} #{{cursor_shape}} #{{cursor_blinking}} #{{cursor-style}} #{{scroll_region_upper}} #{{scroll_region_lower}} #{{alternate_saved_x}} #{{alternate_saved_y}} #{{pane_tabs}}'"
+            "capture-pane -p -e {opts} -a -q -t %{id} ; capture-pane -p -e {opts} {start}-t %{id} ; display-message -p -t %{id} '#{{alternate_on}} #{{cursor_x}} #{{cursor_y}} #{{cursor_flag}} #{{pane_width}} #{{pane_height}} #{{history_limit}} #{{pane_private_modes}} #{{cursor_shape}} #{{cursor_blinking}} #{{cursor-style}} #{{scroll_region_upper}} #{{scroll_region_lower}} #{{alternate_saved_x}} #{{alternate_saved_y}} #{{pane_tabs}} #{{insert_flag}} #{{cursor_colour}} #{{pane_fg}} #{{pane_bg}}'"
         );
         self.send(&line, Req::Seed { id, serial: self.seed_serial, history, flags, part: SeedPart::Alternate });
     }
@@ -205,7 +206,7 @@ fn replay(v: &mut Vec<u8>, lines: &[u8], flags: bool, width: u16, pending: Optio
 
 // A seed's replies are in: reset the pane's terminal to the captured
 // screen (the normal one first if an alternate one is up), cursor and modes.
-pub(super) fn apply_seed(p: &mut Pane, state: &str, cell: (u32, u32), history: bool, flags: bool) {
+pub(super) fn apply_seed(p: &mut Pane, state: &str, cell: (u32, u32), history: bool, flags: bool, styles: &super::Styles) {
     let f: Vec<&str> = state.split(' ').collect();
     if f.len() < 7 {
         return;
@@ -218,11 +219,29 @@ pub(super) fn apply_seed(p: &mut Pane, state: &str, cell: (u32, u32), history: b
         p.term.resize(w, h, cell.0, cell.1);
     }
     let seed = std::mem::take(&mut p.seed);
+    // tmux exposes cell styles but not the current pen. Only carry it
+    // across a local resize or history load with no intervening output.
+    let pen = seed.keep_pen.then(|| p.term.pen_sgr());
     p.term.write(b"\x1bc");
     // tmux doesn't expose history behind an alternate screen.
     p.history = history && !alt;
     p.term.set_scrollback(if p.history { (num(6) as usize).max(1) } else { 0 });
     let mut v = Vec::with_capacity(seed.screen.len() + seed.alt.len() + 128);
+    // pane_fg/bg include window styles. Those are painted separately and
+    // can change on focus, so don't bake them into the terminal.
+    use super::style::{Color, color};
+    for (osc, index, active, inactive) in [
+        (12, 17, Color::Default, Color::Default),
+        (10, 18, styles.window_active.fg, styles.window.fg),
+        (11, 19, styles.window_active.bg, styles.window.bg),
+    ] {
+        if let Some(c) = f.get(index).and_then(|s| color(s))
+            && c != Color::Default && c != active && c != inactive
+        {
+            let rgb = super::resolve(c, &ghostty::xterm_palette(), 0);
+            v.extend_from_slice(format!("\x1b]{osc};#{rgb:06x}\x07").as_bytes());
+        }
+    }
     // capture-pane can contain literal tabs. Install custom stops first.
     if let Some(tabs) = f.get(15) {
         let stops = tabs.split(',').filter_map(|s| s.parse::<u16>().ok()).filter(|&x| x < w);
@@ -305,6 +324,12 @@ pub(super) fn apply_seed(p: &mut Pane, state: &str, cell: (u32, u32), history: b
         v.extend_from_slice(b"\x1b[0m");
     } else {
         v.extend_from_slice(format!("\x1b[{};{}H", row + 1, cx + 1).as_bytes());
+    }
+    if f.get(16) == Some(&"1") {
+        v.extend_from_slice(b"\x1b[4h");
+    }
+    if let Some(pen) = pen {
+        v.extend_from_slice(pen.as_bytes());
     }
     // Free the capture before the terminal allocates scrollback.
     drop(seed);
@@ -537,6 +562,50 @@ mod tests {
             let term = &c.panes[&1].term;
             assert_eq!(term.read_row(0, 10).text(0), crate::copymode::Text::Char(top));
             assert_eq!(term.cursor(), (2, row));
+        }
+    }
+
+    #[test]
+    fn resize_keeps_the_pen_only_until_output_is_missed() {
+        for interrupted in [false, true] {
+            let mut c = client();
+            c.feed(b"%output %1 \\033[1;3;4:3;38;2;12;23;34;48;5;99;58;5;2m\n");
+            let before = c.panes[&1].term.pen_sgr();
+            assert!(!before.is_empty());
+            c.seed_with(1, false, true);
+            if interrupted {
+                c.feed(b"%output %1 \\033[0m\n");
+            }
+            block(&mut c, "");
+            block(&mut c, "- ABD\n");
+            block(&mut c, "0 2 0 1 10 6 2000 7,25 block 0 default 0 5 0 0 8 1 none default default\n");
+            c.feed(b"%output %1 C\n");
+            let term = &c.panes[&1].term;
+            assert_eq!(term.read_row(0, 10).text(3), crate::copymode::Text::Char('D'));
+            assert_eq!(term.pen_sgr(), if interrupted { String::new() } else { before });
+        }
+    }
+
+    #[test]
+    fn cursor_color_after_attach_change_and_reset() {
+        let mut c = client();
+        c.seed(1);
+        block(&mut c, "");
+        block(&mut c, "- \n");
+        block(&mut c, "0 0 0 1 10 6 2000 7,25 bar 0 default 0 5 0 0 8 0 #fa8500 default default\n");
+        let p = c.panes.get_mut(&1).unwrap();
+        let mut fonts = crate::font::Fonts::new(144, None).unwrap();
+        let mut r = crate::render::Renderer::in_memory();
+        r.resize(10 * fonts.cell_w, 6 * fonts.cell_h);
+        for (bytes, color) in [
+            (b"".as_slice(), 0xfa8500),
+            (b"\x1b]12;#123456\x07", 0x123456),
+            (b"\x1b[2 q", 0x123456),
+            (b"\x1b]112\x07", 0xffffff),
+        ] {
+            p.term.write(bytes);
+            r.draw(&p.term, &mut p.rs, &mut fonts, None, false);
+            assert_eq!(r.read().unwrap()[0], color);
         }
     }
 
@@ -838,7 +907,7 @@ mod tests {
         r.resize(10 * w, 6 * h);
         // Attach to an editor already in insert mode. Then change only
         // the cursor, without moving it or touching the row's text.
-        apply_seed(p, "1 0 0 1 10 6 2000 7,25 bar 0 default", (w as u32, h as u32), false, true);
+        apply_seed(p, "1 0 0 1 10 6 2000 7,25 bar 0 default", (w as u32, h as u32), false, true, &Default::default());
         let mut draw = |r: &mut crate::render::Renderer, bytes: &[u8]| {
             p.term.write(bytes);
             r.draw(&p.term, &mut p.rs, &mut fonts, None, false);
@@ -893,7 +962,7 @@ mod tests {
         let mut c = client();
         let p = c.panes.get_mut(&1).unwrap();
         p.seed.screen = b"- \n- 123456789\\\n- next\nWX abcdefghi\\\n- jkl\n- \n".to_vec();
-        apply_seed(p, "0 0 5 1 10 6 2000 7,25", (8, 16), true, true);
+        apply_seed(p, "0 0 5 1 10 6 2000 7,25", (8, 16), true, true, &Default::default());
         c.enter_copy(1, "");
         let text = c.with_copy(1, |m, g| {
             m.start_drag(g, 0, 1);

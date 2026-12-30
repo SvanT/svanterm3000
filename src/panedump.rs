@@ -59,7 +59,14 @@ fn pane(id: u32, t: &crate::ghostty::Terminal) -> Value {
     let rows: Vec<Value> = (0..h).map(|y| Value::Array((0..w).map(|x| cell(t.raw(), x, y)).collect())).collect();
     let modes: Vec<_> = [1, 6, 7, 25, 1000, 1002, 1003, 1004, 1005, 1006, 1015, 1016, 2004]
         .into_iter().filter(|&m| t.mode(m)).collect();
-    json!({ "id": id, "w": w, "h": h, "cursor": [cx, cy], "alt": t.alt_screen(), "modes": modes, "rows": rows })
+    let colors = [GhosttyTerminalData_GHOSTTY_TERMINAL_DATA_COLOR_FOREGROUND,
+                  GhosttyTerminalData_GHOSTTY_TERMINAL_DATA_COLOR_BACKGROUND,
+                  GhosttyTerminalData_GHOSTTY_TERMINAL_DATA_COLOR_CURSOR].map(|key| {
+        let mut c = GhosttyColorRgb { r: 0, g: 0, b: 0 };
+        let result = unsafe { ghostty_terminal_get(t.raw(), key, &mut c as *mut _ as *mut c_void) };
+        (result == GhosttyResult_GHOSTTY_SUCCESS).then(|| format!("#{:02x}{:02x}{:02x}", c.r, c.g, c.b))
+    });
+    json!({ "id": id, "w": w, "h": h, "cursor": [cx, cy], "alt": t.alt_screen(), "modes": modes, "colors": colors, "rows": rows })
 }
 
 /// [text, style]: text "" for the right half of a wide character and for

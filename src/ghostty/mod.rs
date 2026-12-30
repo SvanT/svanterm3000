@@ -179,6 +179,39 @@ impl Terminal {
         q.value
     }
 
+    /// SGR for the next character, independent of the cell under the cursor.
+    pub fn pen_sgr(&self) -> String {
+        use std::fmt::Write;
+        let mut st: GhosttyStyle = unsafe { std::mem::zeroed() };
+        let mut out = String::new();
+        unsafe {
+            if ghostty_terminal_get(self.raw, GhosttyTerminalData_GHOSTTY_TERMINAL_DATA_CURSOR_SGR_STYLE, &mut st as *mut _ as *mut c_void) != GhosttyResult_GHOSTTY_SUCCESS
+                || ghostty_style_is_default(&st) {
+                return out;
+            }
+        }
+        out.push_str("\x1b[0");
+        for (bit, code) in [1, 3, 2, 5, 7, 8, 9, 53].into_iter().enumerate() {
+            if st.flags & (1 << bit) != 0 {
+                write!(out, ";{code}").unwrap();
+            }
+        }
+        let underline = (st.flags >> 8) & 7;
+        if underline != 0 {
+            write!(out, ";4:{underline}").unwrap();
+        }
+        for (code, c) in [(38, st.fg_color), (48, st.bg_color), (58, st.underline_color)] {
+            if c.tag as i32 == GhosttyStyleColorTag_GHOSTTY_STYLE_COLOR_PALETTE {
+                write!(out, ";{code};5;{}", unsafe { c.value.palette }).unwrap();
+            } else if c.tag as i32 == GhosttyStyleColorTag_GHOSTTY_STYLE_COLOR_RGB {
+                let rgb = unsafe { c.value.rgb };
+                write!(out, ";{code};2;{};{};{}", rgb.r, rgb.g, rgb.b).unwrap();
+            }
+        }
+        out.push('m');
+        out
+    }
+
     /// Columns and rows.
     pub fn size(&self) -> (u16, u16) {
         let (mut cols, mut rows) = (0u16, 0u16);

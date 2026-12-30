@@ -16,9 +16,10 @@ def tmux(*args):
 out = {}
 fmt = "#{pane_id} #{pane_width} #{pane_height} #{cursor_x} #{cursor_y} #{alternate_on} #{pane_in_mode}"
 fmt += " #{pane_active} #{pane_left} #{pane_top} #{window_zoomed_flag} #{pane_tabs} #{pane_private_modes}"
+fmt += " #{pane_fg} #{pane_bg} #{cursor_colour}"
 session = sys.argv[2] if len(sys.argv) > 2 else "cc"
 for line in tmux("list-panes", "-t", session, "-F", fmt).decode().splitlines():
-    pid, w, h, cx, cy, alt, mode, active, left, top, zoom, tabs, modes = line.split(" ")
+    pid, w, h, cx, cy, alt, mode, active, left, top, zoom, tabs, modes, *colors = line.split(" ")
     if zoom == "1" and active == "0":
         continue
     cap = tmux("capture-pane", "-p", "-e", "-N", "-t", pid)
@@ -32,6 +33,7 @@ for line in tmux("list-panes", "-t", session, "-F", fmt).decode().splitlines():
             cap = re.sub(rb"\t", lambda _: b" " * int(next(sizes)), cap)
     out[pid[1:]] = {
         "active": active == "1",
+        "colors": colors,
         "tabs": [int(x) for x in tabs.split(",") if x],
         "modes": [int(x) for x in modes.split(",") if x],
         "left": int(left),

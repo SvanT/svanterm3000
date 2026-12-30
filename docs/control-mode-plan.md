@@ -49,7 +49,8 @@ draws what tmux describes, with nothing of our own design yet.
 - **Panes** (`pane.rs`): a libghostty terminal per pane, replies off,
   seeded in one command line (both screens with `capture-pane -e -N -F`,
   then the cursor and `#{pane_private_modes}`: mouse, focus, bracketed
-  paste, cursor keys) on attach, on resize and after a `%pause`
+  paste, cursor keys), insert mode and pane and cursor colors on attach,
+  on resize and after a `%pause`
   (`pause-after=1`, continued at once).
 - **Drawing** (`render.rs` `draw_scene`; what's around the panes is laid
   out in `decor.rs`): the panes at their places with
@@ -75,8 +76,9 @@ draws what tmux describes, with nothing of our own design yet.
 - **Mouse** (per pane, as tmux's default mouse bindings do it): any button
   selects the pane under it. A pane whose program asked for the mouse (vim,
   Claude Code) gets its events, encoded for the pane's own cells and sent
-  with `send-keys -H` or, for synchronized panes, a targeted raw
-  `paste-buffer` to avoid broadcasting the report. Motion is sent once per
+  with `send-keys -l` or, for synchronized panes, a targeted raw
+  `paste-buffer` to avoid broadcasting the report. tmux checks synchronization
+  at delivery and parses only the chosen command. Motion is sent once per
   cell. Otherwise, as tmux's default mouse bindings, the wheel, a drag and
   a double or triple click go into copy mode, and a click opens a link
   (hovering underlines it); Shift keeps the mouse local: the app's own
@@ -295,7 +297,7 @@ flood stalls. Nothing new to learn: same keys, same look.
   (`C-f`) enter the app's scrollback view (6).
 - Mouse: a click selects the pane (`select-pane`); in a pane that asked for
   mouse events (vim, Claude Code) events are encoded relative to the pane
-  and sent raw (`send-keys -H`); otherwise the wheel scrolls (6) and a
+  and sent to that pane. Otherwise the wheel scrolls (6) and a
   drag selects (6).
 - Focus: the active pane gets focus in/out (Claude Code and `cc-unstick`
   use them); how to deliver them to a pane from a control client is the

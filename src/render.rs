@@ -121,6 +121,7 @@ struct Cursor {
     x: u16,
     y: u16,
     overlay: CursorOverlay,
+    color: Option<u32>,
 }
 
 impl Cursor {
@@ -132,7 +133,7 @@ impl Cursor {
             GhosttyCursorStyle_GHOSTTY_CURSOR_STYLE_BLOCK_HOLLOW => CursorOverlay::Hollow,
             _ => CursorOverlay::None,
         };
-        Self { x, y, overlay }
+        Self { x, y, overlay, color: None }
     }
 }
 
@@ -491,7 +492,9 @@ impl Renderer {
                         let x = cursor.viewport_x.saturating_sub(cursor.wide_tail as u16);
                         let y = cursor.viewport_y;
                         if x >= p.sx && y >= p.sy && x - p.sx < p.w && y - p.sy < p.h {
-                            cur = Some(Cursor::new(p.x + (x - p.sx), p.y + (y - p.sy), cursor.visual_style, self.focused));
+                            let mut c = Cursor::new(p.x + (x - p.sx), p.y + (y - p.sy), cursor.visual_style, self.focused);
+                            c.color = colors.cursor_has_value.then(|| rgb(colors.cursor).0);
+                            cur = Some(c);
                             if self.focused && cursor.blinking {
                                 blinking = cur;
                             }
@@ -519,6 +522,7 @@ impl Renderer {
                 (None, Some((_, c))) => (scene.panes[0].fg.map_or_else(|| rgb(c.foreground), Rgb), scene.panes[0].bg.map_or_else(|| rgb(c.background), Rgb)),
                 (None, None) => (Rgb(0xffffff), Rgb(0)),
             };
+            let overlay_color = cur.and_then(|c| c.color).map_or(def_fg, Rgb);
             let hover = scene.panes.iter().find_map(|p| p.hover.map(|(r, a, b)| (r, p.x + a.saturating_sub(p.sx), p.x + b.saturating_sub(p.sx))));
             // The window rows to read again.
             let mut need = vec![full; rows];
@@ -700,11 +704,15 @@ impl Renderer {
                 // Shades are pixel patterns in phase with the screen, so
                 // their pixels depend on the row's position.
                 rd.fp = fingerprint(rd, shade[yi].then_some(yi as i32 * ch & 1));
+                // Overlay color is a frame constant, absent from the cell data.
+                if cur.is_some_and(|c| c.y as usize == yi && c.overlay != CursorOverlay::None) {
+                    rd.fp ^= overlay_color.0 as u64;
+                }
                 rd.action = if self.on_screen[yi] == Some(rd.fp) { Action::Keep } else { Action::Render };
             }
             add!(self.cells, t_cells);
 
-            self.finish(frame, rows, fonts, full, def_fg, fill);
+            self.finish(frame, rows, fonts, full, overlay_color, fill);
             for p in scene.panes.iter() {
                 ghostty_render_state_clean(p.rs.raw);
             }
@@ -852,8 +860,8 @@ unsafe fn read_cells(cells: GhosttyRenderStateRowCells, rd: &mut RowData, ctx: &
             }
             let at = ctx.cur.filter(|c| (c.x, c.y) == (wx, y));
             let cursor = at.map_or(CursorOverlay::None, |c| c.overlay);
-            if at.is_some() && cursor == CursorOverlay::None {
-                (fg, bg) = (ctx.def_bg, ctx.def_fg);
+            if let Some(c) = at && cursor == CursorOverlay::None {
+                (fg, bg) = (ctx.def_bg, c.color.map_or(ctx.def_fg, Rgb));
             }
             if flags & (1 << 2) != 0 {
                 fg = Rgb(((fg.0 & 0xfefefe) >> 1) + ((bg.0 & 0xfefefe) >> 1)); // faint

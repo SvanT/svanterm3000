@@ -73,7 +73,7 @@ impl Client {
             p.copy = Some(Box::new(Copy { mode, cache, pending: Vec::new(), stale: false, hsize, deadline: None, drag_at: None, loading: load, queue: Vec::new() }));
         }
         if load {
-            self.seed_with(id, true);
+            self.seed_with(id, true, true);
         }
         for (f, cmd) in [('u', "page-up"), ('d', "page-down")] {
             if flags.contains(f) {
@@ -187,7 +187,7 @@ impl Client {
             let history = p.history;
             c.loading = true;
             c.stale = false;
-            self.seed_with(id, history);
+            self.seed_with(id, history, false);
             return;
         }
         let pending = std::mem::take(&mut c.pending);

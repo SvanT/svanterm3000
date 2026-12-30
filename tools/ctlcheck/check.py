@@ -563,6 +563,9 @@ def lifecycle(name, rdir, hwnd, app_dump, report, resize=False):
                     diffs.append(f"%{pid} still in copy mode")
                 if a["modes"] != b["modes"]:
                     diffs.append(f"%{pid} modes: tmux {a['modes']}, app {b['modes']}")
+                for key, want, got in zip(("foreground", "background", "cursor color"), a["colors"], b["colors"]):
+                    if want.startswith("#") and want != got:
+                        diffs.append(f"%{pid} {key}: tmux {want}, app {got}")
                 for key in ("active", "left", "top"):
                     if a[key] != b[key]:
                         diffs.append(f"%{pid} {key}: tmux {a[key]}, app {b[key]}")
@@ -630,6 +633,14 @@ def lifecycle(name, rdir, hwnd, app_dump, report, resize=False):
     check("scroll region", write(0, b"\x1bc\x1b[2;4r\x1b[?6h\x1b[3;3Hbottom"))
     check("reattach with scroll region", "detach-client -s cc", write(1, b"-offline"))
     check("scroll after attach", write(0, b"\r\nnext"))
+
+    check("insert mode and colors", write(0, b"\x1bcABCD\r\x1b[4h"),
+          write(1, b"\x1bc\x1b]10;#123456\a\x1b]11;#254109\a\x1b]12;#fa8500\aFG"),
+          write(2, b"\x1bc\x1b[1;3;4;38;2;123;45;67;48;5;99mstyled"))
+    check("resize with insert mode and colors", "resize-pane -t %0 -x 29")
+    check("write after resize", write(0, b"X"), write(2, b"+\x1b[m"))
+    check("reattach with insert mode and colors", "detach-client -s cc", write(1, b"-offline"))
+    check("write after reattach", write(0, b"Y\x1b[4l"), write(1, b"\x1b]110\a\x1b]111\a\x1b]112\a"))
 
     check("detach during split", "split-window -h -t %0 'exec sleep 120'", "detach-client -s cc",
           "resize-pane -t %0 -x 24", "select-pane -t %1", write(1, b"-split"))
@@ -761,6 +772,7 @@ qa!
 
 def input_checks(name, rdir, hwnd, app_dump, report, env):
     """Read what each raw PTY received, including escapes invisible in a screenshot."""
+    user32.SetThreadDpiAwarenessContext(ctypes.c_void_p(-4))
     t = f"tmux -L {name}"
     failed = 0
     send = user32.SendMessageW
@@ -916,6 +928,26 @@ def input_checks(name, rdir, hwnd, app_dump, report, env):
     send(hwnd, 0x202, 0, left)
     check("SGR mouse after reattach", b"\x1b[<0;1;1M\x1b[<0;1;1m")
 
+    # A burst of cell changes with no pause between reports, then a key.
+    cw, _ = panes["0"]["cell"]
+    for sync in ("on", "off"):
+        remote(f"{t} setw synchronize-panes {sync}")
+        send(hwnd, 0x201, 1, left)
+        for x in [1, 0] * 64:
+            send(hwnd, 0x200, 1, left + x * cw)
+        send(hwnd, 0x202, 0, left)
+        text("Z")
+        drag = b"\x1b[<0;1;1M" + b"\x1b[<32;2;1M\x1b[<32;1;1M" * 64 + b"\x1b[<0;1;1m"
+        check(f"rapid drag then type with sync {sync}", drag + b"Z", b"Z" if sync == "on" else b"")
+
+    # Legacy mouse coordinates can contain tmux quoting characters.
+    remote(f"{t} respawn-pane -k -t %0 'stty raw -echo; printf \"\\033[?1002h\\033[?1006l\"; exec cat >> {rdir}/keys0'")
+    time.sleep(.3)
+    for x in (1, 3, 6):
+        send(hwnd, 0x201, 1, left + x * cw)
+        send(hwnd, 0x202, 0, left + x * cw)
+    check("legacy mouse coordinates", b"".join(b"\x1b[M" + bytes([button, col, 33]) for col in b"\"$'" for button in (32, 35)))
+
     # No mouse tracking. Release beyond the last move, as happens when
     # Windows coalesces motion. Check the tmux buffer, leaving Windows alone.
     sample = "abc漢字e\u0301xyz"
@@ -969,6 +1001,10 @@ def input_checks(name, rdir, hwnd, app_dump, report, env):
     check("reattach in background ends unfocused", lost + gained + lost)
     send(hwnd, 7, 0, 0)
     check("focus after reattach", gained)
+    remote(f"{t} setw synchronize-panes on")
+    send(hwnd, 8, 0, 0)
+    send(hwnd, 7, 0, 0)
+    check("focus stays in the target pane with sync on", lost + gained)
     return failed
 
 

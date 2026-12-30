@@ -235,8 +235,15 @@ even without the renderer or control mode.
 `--lifecycle` checks the visible panes, their positions and focus as panes
 move, windows change during heavy output, and clients switch sessions.
 It detaches the test client during layout changes and continues writing
-after reattachment to check saved cursors, tab stops, pending wraps and
-scroll regions. It also resizes a busy pane, cycles zoom, then uses the
+after reattachment to check saved cursors, tab stops, pending wraps,
+scroll regions, insert mode and pane and cursor colors. It also checks
+that new output keeps its text attributes across a resize. tmux exposes
+the styles of cells already on screen but doesn't report the style for
+the next character. SvanTerm can retain that style across a resize or
+history load when it has seen all output. After a disconnect it waits
+for the application to set the style again.
+
+The test also resizes a busy pane, cycles zoom, then uses the
 mouse wheel to check that copy mode freezes output and catches up on exit.
 See `tools/ctlcheck/out/lifecycle/report.txt`.
 
@@ -294,8 +301,9 @@ windows, OSC 52 with each `set-clipboard` setting and a reconnect.
 to a hidden bench window using a fake clipboard. It checks the bytes received
 in two raw panes, including typing across a pane switch, application cursor
 keys, prefix bindings, Unicode, multi-chunk bracketed and plain paste, and
-input during reconnect. It also checks SGR mouse reports across a split,
-fractional wheel deltas, cancelled drags and the text copied to tmux when
+input during reconnect. It also checks rapid drags and focus reports with
+pane synchronization on and off, legacy mouse coordinates, SGR reports
+across a split, fractional wheel deltas, cancelled drags and the text copied to tmux when
 button-up lands beyond the last mouse move. See `tools/ctlcheck/out/input/report.txt`.
 
 `--replay` feeds each scenario's bytes straight into a tmux pane and into
