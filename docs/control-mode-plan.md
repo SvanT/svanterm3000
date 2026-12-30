@@ -257,6 +257,11 @@ flood stalls. Nothing new to learn: same keys, same look.
   one-pane layout with the `Z` flag.
 - On attach and reconnect, build it from `list-windows` / `list-panes`
   with formats; afterwards keep it current from notifications.
+- In one read, combine window additions and removals into one window
+  list request and one status request. Apply consecutive layout changes
+  together before the next output, reply or other notification, or at
+  the end of the read. A pane that shrank and grew back still needs a
+  snapshot because tmux may have rewrapped it.
 
 ### 3. One terminal per pane
 

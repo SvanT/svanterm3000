@@ -18,6 +18,8 @@ screen.
     python tools/ctlcheck/check.py --titles
     python tools/ctlcheck/check.py --pressure hidden
     python tools/ctlcheck/check.py --restore 100
+    python tools/ctlcheck/check.py --soak 40
+    python tools/ctlcheck/check.py --layouts 100
     python tools/ctlcheck/check.py --prompts
 
 Writes a report and each difference's details to tools/ctlcheck/out/ (not
@@ -533,6 +535,15 @@ def multi(name, rdir, small, large, app_dump, report):
     return failed
 
 
+def scroll_wheel(hwnd, notches):
+    point = wintypes.POINT(60, 60)
+    if not user32.ClientToScreen(wintypes.HWND(hwnd), ctypes.byref(point)):
+        raise ctypes.WinError()
+    if not user32.PostMessageW(hwnd, 0x020A, (120 * notches & 0xffff) << 16,
+                               (point.y & 0xffff) << 16 | (point.x & 0xffff)):
+        raise ctypes.WinError()
+
+
 def lifecycle(name, rdir, hwnd, app_dump, report, resize=False):
     """Compare live layouts, then keep writing after a fresh attach."""
     t = f"tmux -L {name}"
@@ -541,14 +552,6 @@ def lifecycle(name, rdir, hwnd, app_dump, report, resize=False):
     def write(pid, data):
         # A raw cat in each pane sends these exact bytes back to tmux.
         return f"send-keys -t %{pid} -H {data.hex(' ')}"
-
-    def wheel(notches):
-        point = wintypes.POINT(60, 60)
-        if not user32.ClientToScreen(wintypes.HWND(hwnd), ctypes.byref(point)):
-            raise ctypes.WinError()
-        if not user32.PostMessageW(hwnd, 0x020A, (120 * notches & 0xffff) << 16,
-                                   (point.y & 0xffff) << 16 | (point.x & 0xffff)):
-            raise ctypes.WinError()
 
     def check(label, *commands, session="cc", link=None):
         nonlocal failed
@@ -681,7 +684,7 @@ def lifecycle(name, rdir, hwnd, app_dump, report, resize=False):
     check("rapid zoom and unzoom", *[f"resize-pane -Z -t %{pid}"] * 8, write(pid, b"-zoom"))
 
     def scroll_back():
-        wheel(2)
+        scroll_wheel(hwnd, 2)
         deadline = time.monotonic() + 4
         while time.monotonic() < deadline:
             pane = app_dump()[pid]
@@ -694,12 +697,12 @@ def lifecycle(name, rdir, hwnd, app_dump, report, resize=False):
     time.sleep(0.2)
     if app_dump()[pid]["rows"] != frozen:
         raise RuntimeError("live output changed the frozen copy-mode screen")
-    wheel(-10)
+    scroll_wheel(hwnd, -10)
     check("output on leaving copy mode", write(pid, b"-live"))
     scroll_back()
     remote(f"{t} resize-pane -t %{pid} -x 40 && {t} {write(pid, b'-resized')}")
     time.sleep(0.2)
-    wheel(-10)
+    scroll_wheel(hwnd, -10)
     check("resize and output in copy mode", write(pid, b"-again"))
 
     # Keep one producer busy in the background while its window changes.
@@ -1323,6 +1326,108 @@ def status_row(p):
     return p["status"] if "status" in p else "".join(cell[0] for cell in p["rows"][-1])
 
 
+def soak_checks(t, cycles, app, hwnd, title, app_dump, report):
+    """Return to the same single-window state before sampling resources."""
+    def wait_for(ready, label):
+        deadline = time.monotonic() + 6
+        while time.monotonic() < deadline:
+            if ready():
+                return
+            time.sleep(.025)
+        raise RuntimeError(f"cycle {i}: timed out waiting for {label}")
+
+    def sample():
+        clients = remote(f"{t} list-clients -F '#{{session_name}}'").split()
+        if clients != ["cc"]:
+            raise RuntimeError(f"cycle {i}: remaining clients {clients}")
+        ps = r"""
+$p = Get-Process -Id PROCESSID
+$m = [System.Diagnostics.PerformanceCounterCategory]::new('GPU Process Memory').ReadCategory()['Total Committed']
+$gpu = ($m.Values | Where-Object { $_.InstanceName -like "pid_$($p.Id)_*" } | Measure-Object -Property RawValue -Sum).Sum
+Write-Output "$($p.PrivateMemorySize64) $($p.Threads.Count) $($p.HandleCount) $gpu"
+""".replace("PROCESSID", str(app.pid))
+        mem, threads, handles, gpu = map(int, subprocess.check_output(
+            ["pwsh", "-NoProfile", "-NonInteractive", "-Command", ps], timeout=15).split())
+        gdi, user = (user32.GetGuiResources(wintypes.HANDLE(app._handle), k) for k in (0, 1))
+        report.append(f"cycle {i}: private {mem/2**20:.1f} MiB, GPU committed {gpu/2**20:.1f} MiB, "
+                      f"{threads} threads, {handles} handles, {gdi} GDI, {user} USER")
+        print(report[-1], flush=True)
+
+    i = 0
+    sample()
+    for i in range(1, cycles + 1):
+        pid = remote(f"{t} new-window -Pn work -F '#{{pane_id}}' 'seq 1 8000; printf READY; exec sleep 120' && "
+                     f"{t} split-window -hd -t cc:work 'exec sleep 120'").strip()[1:]
+        wait_for(lambda: any(show(row).startswith("READY") for row in app_dump().get(pid, {}).get("rows", [])), "history")
+        scroll_wheel(hwnd, 2)
+        wait_for(lambda: app_dump().get(pid, {}).get("scrolled", 0) >= 5, "scrollback")
+        other = second_window(hwnd, title)
+        try:
+            wait_for(lambda: len(app_dump(other)) == 2, "second window")
+        finally:
+            user32.PostMessageW(other, WM_CLOSE, 0, 0)
+        wait_for(lambda: not user32.IsWindow(wintypes.HWND(other)), "window close")
+        remote(f"{t} kill-window -t cc:work && {t} switch-client -t other")
+        wait_for(lambda: "1" in app_dump(), "session switch")
+        detach = f"{t} detach-client -s cc && " if i % 5 == 0 else ""
+        marker = f"cycle{i}"
+        data = b"\x1bc" + marker.encode()
+        remote(f"{t} switch-client -t cc && {detach}{t} send-keys -t %0 -H {data.hex(' ')}")
+        wait_for(lambda: "0" in (d := app_dump()) and show(d["0"]["rows"][0]).strip() == marker, "return")
+        user32.PostMessageW(hwnd, 0x102, ord(","), 0)
+        wait_for(lambda: show(app_dump()["0"]["rows"][0]).startswith(marker + ","), "echo")
+        if i % 5 == 0 or i == cycles:
+            time.sleep(.5)
+            sample()
+    report.append(f"same {cycles} soak cycles")
+    return 0
+
+
+def layout_checks(name, rdir, count, app_dump, report, out):
+    """Burst window and layout notifications, checking the last state in each burst."""
+    t = f"tmux -L {name}"
+
+    def burst(label, commands, panes, width=None):
+        with open(os.path.join(out, "present.log")) as log:
+            log.seek(0, 2)
+            commands.append(f"rename-window -t cc:0 {label}")
+            remote(t + " " + r" \; ".join(commands))
+            deadline = time.perf_counter() + 5
+            while time.perf_counter() < deadline:
+                d = app_dump()
+                p = d.get("0", {})
+                if (len(d) == panes and p.get("active") and (width is None or p["w"] == width)
+                        and status_row(p).strip() == f"{count}/{label}"):
+                    break
+                time.sleep(.02)
+            else:
+                raise RuntimeError(f"{label}: panes {list(d)}, width {p.get('w')}, status {p.get('status')}")
+            time.sleep(.3)
+            events = log.read()
+        tm = json.loads(remote(f"python3 {rdir}/cap.py {name} cc"))
+        d = app_dump()
+        if tm.keys() != d.keys():
+            raise RuntimeError(f"{label}: expected {list(tm)}, got {list(d)}")
+        for pid in tm:
+            diffs = compare(tm[pid], d[pid])
+            if diffs:
+                raise RuntimeError(f"{label} %{pid}: {diffs[:3]}")
+        counts = " ".join(f"{key}={events.count('M tmux-' + key + ' ')}" for key in ("windows", "status", "seed", "titles"))
+        report.append(f"same {label} {counts}")
+        print(report[-1], flush=True)
+
+    burst("tabs", [f"new-window -dt cc:{i} 'exec sleep 300'" for i in range(200, 220)] +
+          [f"kill-window -t cc:{i}" for i in range(200, 220)], 1)
+    hidden = count // 2
+    burst("hidden", [f"split-window -hd -t cc:{hidden} 'exec sleep 300'",
+                     f"kill-pane -t cc:{hidden}.1"] * 15, 1)
+    split = "split-window -hd -t %0 'exec sleep 300'"
+    burst("splits", [split, "kill-pane -t cc:0.1"] * 15 + [split], 2)
+    burst("resize", [f"resize-pane -t %0 -x {width}" for width in [24, 35, 29, 42] * 30], 2, 42)
+    burst("restore", ["kill-pane -t cc:0.1"], 1)
+    return 0
+
+
 def restore_checks(t, count, app, hwnd, app_dump, report, out):
     """Press a key at the first frame with the active pane, including on reattach."""
     with open(os.path.join(out, "present.log")) as log:
@@ -1723,6 +1828,8 @@ def main():
     ap.add_argument("--titles", action="store_true", help="check and measure pane title updates across 20 windows")
     ap.add_argument("--pressure", choices=PRODUCERS, help="measure echo latency under output load")
     ap.add_argument("--restore", type=int, choices=[20, 50, 100], help="measure attach and reattach with N windows")
+    ap.add_argument("--soak", type=int, metavar="N", help="repeat window, history and session changes N times")
+    ap.add_argument("--layouts", type=int, choices=[20, 50, 100], help="measure layout bursts with N windows")
     ap.add_argument("--prompts", action="store_true", help="compare command prompts and confirmations")
     ap.add_argument("--recheck", action="store_true", help="compare the saved differences in out/ again (after changing this script)")
     ap.add_argument("--replay", action="store_true", help="the scenarios straight into tmux and libghostty-vt, no window: do they mean the same?")
@@ -1730,6 +1837,8 @@ def main():
     ap.add_argument("--size", default="40x6", help="the pane for --probe, COLSxROWS")
     ap.add_argument("--bisect", metavar="'SCENARIO SEED COLS ROWS'", help="find the byte where a difference starts (a DIFF line gives these)")
     args = ap.parse_args()
+    if args.soak is not None and args.soak < 1:
+        ap.error("--soak needs a positive cycle count")
     sys.stdout.reconfigure(encoding="utf-8", errors="backslashreplace")
     if args.recheck:
         import glob
@@ -1774,6 +1883,11 @@ def main():
         mode = "pressure-" + args.pressure
     if args.restore:
         mode = f"restore-{args.restore}"
+    if args.soak:
+        mode = "soak"
+    if args.layouts:
+        mode = f"layouts-{args.layouts}"
+    traced = args.pressure or args.restore or args.layouts or args.soak
     out = os.path.join(HERE, "out", mode)
     os.makedirs(out, exist_ok=True)
     for f in os.listdir(out):
@@ -1787,11 +1901,18 @@ def main():
     remote(f"mkdir -p {rdir}")
     scp(os.path.join(HERE, "gen.py"), os.path.join(HERE, "cap.py"), f"{HOST}:{rdir}/")
     t = f"tmux -L {name}"
-    if args.restore:
+    if args.soak:
+        remote(f"{t} -f /dev/null new-session -ds cc 'stty raw -echo; exec cat' && "
+               f"{t} set -g history-limit 10000 && {t} new-session -ds other 'exec sleep infinity'")
+    elif args.restore or args.layouts:
+        count = args.restore or args.layouts
         # A screen of coloured text, with space to echo input at the bottom.
         job = r'stty raw -echo; for i in $(seq 1 28); do printf "\033[3%dm%0100d\033[0m\r\n" $((i%8)) $i; done; printf READY; exec cat'
         remote(f"{t} -f /dev/null new-session -ds cc -x 120 -y 32 '{job}' && {t} set -g assume-paste-time 0 && "
-               f"for i in $(seq 1 {args.restore-1}); do {t} new-window -d '{job}' || exit 1; done")
+               f"for i in $(seq 1 {count-1}); do {t} new-window -d '{job}' || exit 1; done")
+        if args.layouts:
+            remote(f"{t} set -g 'status-format[0]' '#{{session_windows}}/#{{window_name}}' && "
+                   f"{t} set -g pane-border-status top")
     elif args.pressure:
         commands = [f"{t} -f /dev/null new-session -ds cc 'stty raw -echo; exec cat'",
                     f"{t} set -g assume-paste-time 0"]
@@ -1864,9 +1985,9 @@ def main():
             f.write(PASTE.encode())
     if mode:
         env["SVSIZE"] = "960x640"
-        if args.multi or args.status:
+        if args.multi or args.status or args.soak:
             env.update(SVWHOLE="1", SVHIDDEN="1")
-        if args.resize or args.multi or args.drag or args.status:
+        if args.resize or args.multi or args.drag or args.status or args.soak:
             user32.SetThreadDpiAwarenessContext(ctypes.c_void_p(-4))
             env["SVPRESENTLOG"] = os.path.join(out, "present.log")
         else:
@@ -1879,7 +2000,7 @@ def main():
         json.dump({"sshHost": host}, f)
     if args.prompts or args.sync:
         env["SVCLIPTEXTFILE"] = os.path.join(out, "paste.txt")
-    if args.pressure or args.restore:
+    if traced:
         env.update(SVHIDDEN="1", SVTRACE=out, SVPRESENTLOG=os.path.join(out, "present.log"))
     if args.restore:
         env["SVSIZE"] = "1600x940"
@@ -1903,7 +2024,7 @@ def main():
         def app_dump(window=hwnd):
             if os.path.exists(dump):
                 os.remove(dump)
-            if args.pressure or args.restore:
+            if traced:
                 # Read only after Windows has finished replacing the file.
                 user32.SendMessageW(wintypes.HWND(window), WM_APP_DUMP_PANES, 0, 0)
             else:
@@ -1915,7 +2036,11 @@ def main():
                 time.sleep(0.05)
             raise RuntimeError("no dump from the app")
 
-        if args.restore:
+        if args.soak:
+            failed = soak_checks(t, args.soak, app, hwnd, title, app_dump, report)
+        elif args.layouts:
+            failed = layout_checks(name, rdir, args.layouts, app_dump, report, out)
+        elif args.restore:
             failed = restore_checks(t, args.restore, app, hwnd, app_dump, report, out)
         elif args.pressure:
             failed = pressure_checks(t, rdir, args.pressure, app, hwnd, app_dump, report, out)
@@ -2021,7 +2146,7 @@ def main():
             except subprocess.TimeoutExpired:
                 app.kill()
             remote(f"tmux -L {name} kill-server; rm -rf {rdir}", check=False)
-    if (args.pressure or args.restore) and not args.keep:
+    if traced and not args.keep:
         path = os.path.join(out, f"{os.path.basename(os.path.dirname(os.path.abspath(args.exe)))}-{app.pid}.txt")
         with open(path) as f:
             lines = f.readlines()
@@ -2029,7 +2154,12 @@ def main():
         print(next(l for l in lines if l.startswith("# output:")).strip())
         if args.restore:
             print("launch / reattach key to echo ms:", echoes)
-        else:
+        elif args.soak:
+            if len(echoes) != args.soak:
+                raise RuntimeError(f"expected {args.soak} timed echoes, got {len(echoes)}")
+            for label, samples in [("first", echoes[:10]), ("last", echoes[-10:])]:
+                print(f"{label} {len(samples)} echoes: p50 {sorted(samples)[len(samples)//2]} ms")
+        elif args.pressure:
             echoes.sort()
             print(f"key to echo ms: p50 {echoes[len(echoes)//2]}, p90 {echoes[int(len(echoes)*.9)]}, max {echoes[-1]}")
     print(f"{failed} comparison(s) differ" if failed else "all panes the same")

@@ -15,7 +15,7 @@ impl Pane {
 
 impl Client {
     // Make, resize or drop pane terminals to match the windows' layouts.
-    pub(super) fn sync_panes(&mut self) {
+    pub(super) fn sync_panes(&mut self, updates: Option<&super::Updates>) {
         let mut alive = HashSet::new();
         let mut todo = Vec::new();
         for (&w, win) in &self.windows {
@@ -31,7 +31,7 @@ impl Client {
         for (hidden, id, r) in todo {
             let size = (r.w.max(1), r.h.max(1));
             match self.panes.get_mut(&id) {
-                Some(p) if p.size == size => {}
+                Some(p) if p.size == size && !updates.is_some_and(|u| u.resized.contains(&id)) => {}
                 Some(p) => {
                     p.size = size;
                     p.term.resize(size.0, size.1, self.cell.0, self.cell.1);
@@ -57,6 +57,7 @@ impl Client {
             }
         }
         self.resume_visible();
+        if updates.is_some_and(|u| !u.visible) { return; }
         // The titles now, not at the subscription's next check (up to a
         // second): a new pane has none, a pane moved between windows is
         // made anew (tmux sends a subscription only when its value
@@ -408,6 +409,46 @@ mod tests {
         c.resize(70, 20, (8, 16));
         c.started();
         assert!(c.take_out().starts_with(b"refresh-client -C 70x19\n"));
+    }
+
+    #[test]
+    fn window_burst_refreshes_once_per_read() {
+        let mut c = client();
+        c.feed(b"%window-add @1\n%window-add @2\n%window-close @1\n%window-renamed @2 final\n");
+        let sent = String::from_utf8(c.take_out()).unwrap();
+        assert_eq!(sent.lines().count(), 2);
+        assert!(sent.starts_with("list-windows ") && sent.contains("status-format"));
+        // A later read can postdate the query even with its reply in flight.
+        c.feed(b"%window-close @2\n");
+        assert_eq!(c.take_out(), sent.as_bytes());
+    }
+
+    #[test]
+    fn layout_burst_recaptures_once_even_at_original_size() {
+        let mut c = client();
+        c.reply(Req::Windows, false, b"@0 1 %1 abcd,10x6,0,0,1\n".to_vec());
+        let narrow = "%layout-change @0 a,8x6,0,0,1 a,8x6,0,0,1 *\n";
+        let original = "%layout-change @0 abcd,10x6,0,0,1 abcd,10x6,0,0,1 *\n";
+        c.feed(format!("{narrow}{narrow}{original}").as_bytes());
+        assert_eq!(c.panes[&1].size, (10, 6));
+        let sent = String::from_utf8(c.take_out()).unwrap();
+        assert_eq!(sent.lines().count(), 1);
+        assert!(sent.starts_with("capture-pane"));
+        c.feed(original.as_bytes());
+        assert!(c.take_out().is_empty());
+    }
+
+    #[test]
+    fn layout_burst_stops_at_output_and_ignores_reply_text() {
+        let mut c = client();
+        c.reply(Req::Windows, false, b"@0 1 %1 abcd,10x6,0,0,1\n".to_vec());
+        c.feed(b"%layout-change @0 a,8x6,0,0,1 a,8x6,0,0,1 *\n%output %1 new\n\
+                 %layout-change @0 b,9x6,0,0,1 b,9x6,0,0,1 *\n");
+        assert_eq!(String::from_utf8(c.take_out()).unwrap().lines().count(), 2);
+        assert!(!c.panes[&1].seed.keep_pen);
+        block(&mut c, "%layout-change @0 c,5x6,0,0,1 c,5x6,0,0,1 *\n");
+        assert_eq!(c.panes[&1].size, (9, 6));
+        assert!(c.take_out().is_empty());
     }
 
     #[test]

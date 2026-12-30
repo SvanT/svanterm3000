@@ -228,6 +228,8 @@ python -I tools\ctlcheck\check.py --status             # window list layout and 
 python -I tools\ctlcheck\check.py --titles             # pane titles and traffic across 20 windows
 python -I tools\ctlcheck\check.py --pressure hidden    # type while another window floods
 python -I tools\ctlcheck\check.py --restore 100        # launch and reattach with 100 windows
+python -I tools\ctlcheck\check.py --soak 100           # repeat scrollback, window and session changes
+python -I tools\ctlcheck\check.py --layouts 100        # burst layout changes with 100 windows
 python -I tools\ctlcheck\check.py --scenarios fuzz --seeds 3
 python -I tools\ctlcheck\check.py --replay             # no window: tmux and libghostty-vt only
 python -I tools\ctlcheck\check.py --replay --scenarios unicode
@@ -250,6 +252,22 @@ and changing the screen offline. Reattach time includes the retry delay.
 The test then switches between adjacent tabs and visits a background
 writer and an untouched window. Switch timings include the screen dump.
 Use `--exe` to compare bench builds with the same test.
+
+`--soak N` runs N cycles in one process. Each cycle creates a split
+window with 8,000 lines of output, scrolls back, opens and closes a
+second SvanTerm window, removes the split window, switches sessions and
+checks a typed echo. Every fifth cycle forces a reconnect. At each
+checkpoint the test checks that one tmux client remains and samples
+private memory, committed GPU memory, threads, handles and GDI and USER
+objects. It uses PowerShell 7 and Windows GPU Process Memory counters.
+Compare the later samples in `tools/ctlcheck/out/soak/report.txt` after
+the first few cycles have warmed up the renderer.
+
+`--layouts` runs with 20, 50 or 100 windows. It creates and closes 20
+tabs, splits hidden and visible windows and resizes a split 120 times.
+After each burst it checks the status line and compares every visible
+pane with tmux. The report counts window lists, status requests, pane
+snapshots and title requests. Counts can vary with SSH read boundaries.
 
 The optional `unicode` replay puts 22 strings in the last and penultimate
 columns. With one column left, tmux 3.8a and libghostty-vt disagree on

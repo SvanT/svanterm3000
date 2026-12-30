@@ -31,7 +31,7 @@ use crate::ghostty::{self, RenderState, Terminal};
 use crate::panes::{ChromeCursor, ChromeMouse, CopyMouse, Hover, Panes, Place};
 use crate::render::{DecorCell, PaneView, Scene};
 use std::cell::{Cell as StdCell, RefCell};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 use windows::Win32::UI::Input::KeyboardAndMouse::{VK_BACK, VK_RETURN, VK_TAB};
@@ -138,6 +138,17 @@ struct Window {
     raw: String,
     layout: Option<Layout>,
     active: Option<u32>,
+}
+
+// Work shared by notifications in one read. Apply layouts before any
+// intervening output or reply, and never wait for the next read.
+#[derive(Default)]
+struct Updates {
+    windows: bool,
+    status: bool,
+    layouts: bool,
+    visible: bool,
+    resized: HashSet<u32>,
 }
 
 enum SeedPart {
@@ -499,7 +510,7 @@ impl Client {
         self.send(&format!(" ; run -C{target} '{recipients}delete-buffer -b {name} ; display -p done'"), Req::SetPaste(name));
     }
 
-    fn line(&mut self, l: &[u8]) {
+    fn line(&mut self, l: &[u8], updates: &mut Updates) {
         log(b"< ", l);
         if let Some((number, ours, body)) = self.block.as_mut() {
             match proto::parse(l) {
@@ -523,7 +534,11 @@ impl Client {
             }
             return;
         }
-        match proto::parse(l) {
+        let line = proto::parse(l);
+        if updates.layouts && !matches!(line, Line::Notice { name: "layout-change", .. }) {
+            self.apply_layouts(updates);
+        }
+        match line {
             Line::Begin { number, ours } => self.block = Some((number, ours, Vec::new())),
             Line::Output { pane, age, data } => {
                 self.output(pane, &data);
@@ -532,10 +547,7 @@ impl Client {
                     self.lagging(pane, age);
                 }
             }
-            Line::Notice { name, args } => {
-                let (name, args) = (name.to_string(), args.to_string());
-                self.notice(&name, &args);
-            }
+            Line::Notice { name, args } => self.notice(name, args, updates),
             Line::End { .. } | Line::Text(_) => {}
         }
     }
@@ -687,7 +699,22 @@ impl Client {
         self.cancel_prompt();
     }
 
-    fn notice(&mut self, name: &str, args: &str) {
+    fn apply_layouts(&mut self, updates: &mut Updates) {
+        let previous = self.input_target();
+        self.sync_panes(Some(updates));
+        if updates.visible {
+            self.moved = true;
+            self.rebuild_decor();
+        }
+        if previous != self.input_target() {
+            self.invalidate_input();
+        }
+        updates.layouts = false;
+        updates.visible = false;
+        updates.resized.clear();
+    }
+
+    fn notice(&mut self, name: &str, args: &str, updates: &mut Updates) {
         // The initial resize can announce every layout before capture flags
         // are known. The following list-windows includes them and tells us
         // which window to restore first.
@@ -701,18 +728,23 @@ impl Client {
         match name {
             "layout-change" => {
                 let (Some(w), _, Some(visible)) = (words.next().and_then(proto::window_id), words.next(), words.next()) else { return };
-                self.windows.entry(w).or_default().raw = visible.to_string();
-                self.reparse(w);
-                self.sync_panes();
-                if self.current == Some(w) {
-                    self.moved = true;
-                    self.rebuild_decor();
+                let win = self.windows.entry(w).or_default();
+                if win.raw == visible { return; }
+                visible.clone_into(&mut win.raw);
+                win.layout = layout::parse(visible, self.titles);
+                updates.layouts = true;
+                updates.visible |= self.current == Some(w);
+                // Shrinking and growing back can still rewrap the screen.
+                for &(id, r) in win.layout.iter().flat_map(|l| &l.panes) {
+                    if self.panes.get(&id).is_some_and(|p| p.size != (r.w, r.h)) {
+                        updates.resized.insert(id);
+                    }
                 }
             }
             "window-add" | "window-close" => {
                 // Closing one link need not remove the window from this session.
-                self.refresh_windows();
-                self.refresh_status();
+                updates.windows = true;
+                updates.status = true;
             }
             "window-pane-changed" => {
                 if let (Some(w), Some(p)) = (words.next().and_then(proto::window_id), words.next().and_then(proto::pane_id)) {
@@ -735,7 +767,7 @@ impl Client {
                     self.drop_hidden_history();
                     self.request_titles(None);
                     self.moved = true;
-                    self.refresh_status();
+                    updates.status = true;
                     self.rebuild_decor();
                 }
             }
@@ -760,7 +792,7 @@ impl Client {
             "window-renamed" | "session-renamed" | "session-window-renamed" => {
                 // A burst of automatic renames on attach needs one status line.
                 if !self.reqs.iter().any(|r| matches!(r, Req::Status)) {
-                    self.refresh_status();
+                    updates.status = true;
                 }
             }
             "subscription-changed" => {
@@ -935,7 +967,7 @@ impl Client {
                         self.current = Some(id);
                     }
                 }
-                self.sync_panes();
+                self.sync_panes(None);
                 // list-windows is in tab order. Keep next and previous fast
                 // without queuing the whole session ahead of the first key.
                 if let Some(i) = order.iter().position(|&w| Some(w) == self.current) {
@@ -1093,7 +1125,7 @@ impl Client {
                 for w in ids {
                     self.reparse(w);
                 }
-                self.sync_panes();
+                self.sync_panes(None);
             }
             // One status line (status 2-5 show only the first).
             let (on, top) = (f[8] != "off", f[9] == "top");
@@ -1168,8 +1200,12 @@ impl Panes for Client {
 
     fn feed(&mut self, data: &[u8]) {
         let mut lines = std::mem::take(&mut self.lines);
-        lines.feed(data, |l| self.line(l));
+        let mut updates = Updates::default();
+        lines.feed(data, |l| self.line(l, &mut updates));
         self.lines = lines;
+        if updates.layouts { self.apply_layouts(&mut updates); }
+        if updates.windows { self.refresh_windows(); }
+        if updates.status { self.refresh_status(); }
     }
 
     /// A control client started (the connection is new or back): start over.
