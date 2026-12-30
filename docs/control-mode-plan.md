@@ -262,10 +262,11 @@ flood stalls. Nothing new to learn: same keys, same look.
 
 - A libghostty-vt terminal per pane, sized to the pane. Output goes to its
   pane's terminal only.
-- **Seeding:** `capture-pane -p -e -S -<n>` fills history and screen on
-  attach, reconnect and for new panes, plus the cursor position and modes
-  (`alternate_on`, cursor and mouse flags, bracketed paste) from pane
-  formats, so vim and Claude Code look right straight after attaching.
+- On attach and reconnect, capture the active window first, then its
+  neighbours in tab order. Keep only the layout for other quiet panes
+  until they produce output or become visible. Restore cursor position
+  and modes from pane formats alongside the screen. Load history on
+  demand when entering copy mode.
 - **Queries:** tmux is each pane's terminal and answers programs' queries
   itself; the per-pane terminals must not answer too (their reply hook is
   switched off in control mode).
@@ -327,7 +328,7 @@ Parity with today, not the new design:
   `pane_output_generation` once a second and continue when two samples
   match or the pane comes into view. Capture the screen again because
   tmux skips output while paused. A frozen copy view waits until exit.
-- Reconnect: rebuild the model and all panes from scratch on reattach.
+- Rebuild the window list on reattach and restore panes as above.
 - tmux detaches a control client that falls too far behind; that's
   handled as a reconnect.
 

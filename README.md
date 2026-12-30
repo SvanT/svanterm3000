@@ -148,6 +148,12 @@ mode is on. Menus, popups and choose-tree aren't shown yet; see
 `docs/control-mode-plan.md`. Keypress latency, CPU and memory are
 measured with `tools\latency` (see its README).
 
+On attach and reconnect, control mode restores the current window first,
+then the previous and next tabs in tmux's window list. Other panes load
+when they produce output or come into view. The first visit to a quiet,
+unloaded tab takes one extra round trip to capture its screen. Once
+loaded, its terminal stays live across switches.
+
 Plain HTTP and HTTPS links work across soft wraps, including rows in
 loaded scrollback. Hover underlines the part on the current row. A real
 line break ends the URL. Scanning stops at 16,384 cells per logical line
@@ -221,6 +227,7 @@ python -I tools\ctlcheck\check.py --prompts            # editing, paste, rename 
 python -I tools\ctlcheck\check.py --status             # window list layout and clicks
 python -I tools\ctlcheck\check.py --titles             # pane titles and traffic across 20 windows
 python -I tools\ctlcheck\check.py --pressure hidden    # type while another window floods
+python -I tools\ctlcheck\check.py --restore 100        # launch and reattach with 100 windows
 python -I tools\ctlcheck\check.py --scenarios fuzz --seeds 3
 python -I tools\ctlcheck\check.py --replay             # no window: tmux and libghostty-vt only
 python -I tools\ctlcheck\check.py --replay --scenarios unicode
@@ -235,6 +242,14 @@ screen and fresh output after the flood. Use `idle` as a baseline,
 return while it's running. For visible splits, `single` runs one job,
 `multi` runs three together and `staggered` ends them two seconds apart.
 See [the latency tools](tools/latency/README.md) to simulate a slower link.
+
+`--restore` creates 20, 50 or 100 windows with one screen of coloured
+text each. It posts a key after the first frame with the active pane,
+checks the echo and samples private memory. It repeats after detaching
+and changing the screen offline. Reattach time includes the retry delay.
+The test then switches between adjacent tabs and visits a background
+writer and an untouched window. Switch timings include the screen dump.
+Use `--exe` to compare bench builds with the same test.
 
 The optional `unicode` replay puts 22 strings in the last and penultimate
 columns. With one column left, tmux 3.8a and libghostty-vt disagree on
@@ -257,8 +272,10 @@ Both `--lifecycle` and `--resize` interrupt a color sequence, an OSC 8
 hyperlink and a four-byte UTF-8 character in separate panes. They check
 the completed text, styling, cursor positions and link destination.
 
-The test also resizes a busy pane, cycles zoom, then uses the
+`--lifecycle` also resizes a busy pane, cycles zoom, then uses the
 mouse wheel to check that copy mode freezes output and catches up on exit.
+It moves a flooding pane between windows, switches while zoomed and
+checks fresh output after breaking out and rejoining a pane during detach.
 See `tools/ctlcheck/out/lifecycle/report.txt`.
 
 `--resize` grows the Windows client, shrinks and enlarges it in 80 steps
@@ -315,6 +332,8 @@ keys, paste, mouse clicks, zoom, copy mode and per-pane exclusions.
 on the test host with its tmux clipboard provider. It checks yanks and
 pastes, named and unnamed buffers, prompt commands, copies from two
 windows, OSC 52 with each `set-clipboard` setting and a reconnect.
+It splits a clipboard write across a background pane's first capture
+and across a resize, checking that only the complete text is copied.
 
 `--input` sends character messages and virtual keys with explicit modifiers
 to a hidden bench window using a fake clipboard. It checks the bytes received

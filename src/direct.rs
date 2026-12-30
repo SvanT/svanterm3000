@@ -50,7 +50,7 @@ impl Panes for Direct {
         // A new PTY starts from terminal defaults. On a broken connection
         // the previous program never got a chance to undo its modes.
         self.gesture.reset(&self.term);
-        self.term.write(b"\x1bc");
+        self.term.reset();
         self.hover = None;
         self.changed = true;
     }

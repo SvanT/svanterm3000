@@ -27,7 +27,8 @@ impl Client {
         self.panes.retain(|id, _| alive.contains(id));
         // tmux replies in order. Put every visible split ahead of hidden panes.
         todo.sort_by_key(|&(hidden, _, _)| hidden);
-        for (_, id, r) in todo {
+        self.deferred.clear();
+        for (hidden, id, r) in todo {
             let size = (r.w.max(1), r.h.max(1));
             match self.panes.get_mut(&id) {
                 Some(p) if p.size == size => {}
@@ -45,6 +46,9 @@ impl Client {
                         self.seed_with(id, false, true);
                     }
                 }
+                None if hidden => {
+                    self.deferred.insert(id, size);
+                }
                 None => {
                     let pane = self.new_pane(size);
                     self.panes.insert(id, pane);
@@ -59,6 +63,24 @@ impl Client {
         // changes), and pane numbers in them change with the layout.
         self.request_titles(None);
         self.changed = true;
+    }
+
+    pub(super) fn restore_deferred(&mut self, id: u32) {
+        if let Some(size) = self.deferred.remove(&id) {
+            self.panes.insert(id, self.new_pane(size));
+            self.seed(id);
+            self.panes.get_mut(&id).unwrap().seed.live = true;
+        }
+    }
+
+    pub(super) fn restore_window(&mut self, window: u32) {
+        if self.deferred.is_empty() { return; }
+        if let Some(layout) = self.windows.get(&window).and_then(|w| w.layout.as_ref()) {
+            let ids: Vec<_> = layout.panes.iter().map(|&(id, _)| id).collect();
+            for id in ids {
+                self.restore_deferred(id);
+            }
+        }
     }
 
     pub(super) fn new_pane(&self, size: (u16, u16)) -> Pane {
@@ -224,7 +246,7 @@ pub(super) fn apply_seed(p: &mut Pane, state: &str, cell: (u32, u32), history: b
     // tmux exposes cell styles but not the current pen. Only carry it
     // across a local resize or history load with no intervening output.
     let pen = seed.keep_pen.then(|| p.term.pen_sgr());
-    p.term.write(b"\x1bc");
+    p.term.reset();
     // tmux doesn't expose history behind an alternate screen.
     p.history = history && !alt;
     p.term.set_scrollback(if p.history { (num(6) as usize).max(1) } else { 0 });
@@ -410,6 +432,30 @@ mod tests {
         assert!(seeds[0].starts_with("capture-pane -p -e -N -F -a -q -t %2 "));
         assert!(seeds[1].starts_with("capture-pane -p -e -N -F -a -q -t %1 "));
         assert!(!(initial + &out).contains("pane-border-format")); // titles disabled
+    }
+
+    #[test]
+    fn attach_defers_distant_panes_until_output_or_selection() {
+        let mut c = client();
+        c.feed(b"%session-changed $0 cc\n");
+        // Sparse indices in tab order, with the current window at the end.
+        c.reply(Req::Windows, false, b"@9 0 %1 abcd,10x6,0,0,1\n@2 0 %2 abcd,10x6,0,0,2\n\
+            @8 0 %3 abcd,10x6,0,0,3\n@5 0 %4 abcd,10x6,0,0,4\n@0 1 %5 abcd,10x6,0,0,5\n".to_vec());
+        assert_eq!(c.panes.len(), 3);
+        assert!(c.panes.contains_key(&1) && c.panes.contains_key(&4) && c.panes.contains_key(&5));
+        c.take_out();
+        c.feed(b"%layout-change @2 abcd,11x6,0,0,2 abcd,11x6,0,0,2 *\n");
+        assert!(c.take_out().is_empty());
+        c.feed(b"%extended-output %3 0 : background\n%extended-output %3 0 : more\n");
+        let out = String::from_utf8(c.take_out()).unwrap();
+        assert_eq!(out.lines().count(), 1);
+        assert!(out.contains("-t %3"));
+        c.feed(b"%session-window-changed $0 @2\n");
+        assert_eq!(c.panes[&2].size, (11, 6));
+        assert!(c.take_out().starts_with(b"capture-pane"));
+        assert!(c.deferred.is_empty());
+        c.feed(b"%session-window-changed $0 @8\n");
+        assert!(!String::from_utf8(c.take_out()).unwrap().contains("capture-pane"));
     }
 
     #[test]

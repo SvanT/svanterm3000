@@ -17,6 +17,7 @@ screen.
     python tools/ctlcheck/check.py --status
     python tools/ctlcheck/check.py --titles
     python tools/ctlcheck/check.py --pressure hidden
+    python tools/ctlcheck/check.py --restore 100
     python tools/ctlcheck/check.py --prompts
 
 Writes a report and each difference's details to tools/ctlcheck/out/ (not
@@ -700,6 +701,23 @@ def lifecycle(name, rdir, hwnd, app_dump, report, resize=False):
     time.sleep(0.2)
     wheel(-10)
     check("resize and output in copy mode", write(pid, b"-again"))
+
+    # Keep one producer busy in the background while its window changes.
+    # Use a gate so the comparison sees deterministic output after each move.
+    job = (f'for i in $(seq 1 300); do seq 1 6000; test -f {rdir}/stop && break; sleep .03; done; '
+           'printf "\\033cFINISHED"; stty raw -echo; exec cat')
+    worker = remote(f"{t} new-window -dP -F '#{{pane_id}}' -n worker '{job}'").strip()[1:]
+    check("hidden flood during zoom", f"resize-pane -Z -t %{pid}", write(pid, b"-solo"))
+    check("change active pane while zoomed", "select-pane -Z -R")
+    check("rapid switches while zoomed", *["select-window -t cc:worker", "select-window -t cc:busy"] * 4)
+    remote(f"{t} resize-pane -Z -t cc:busy && {t} join-pane -dh -s %{worker} -t %{pid} && "
+           f"{t} swap-pane -s %{worker} -t %0 && {t} select-window -t cc:0 && touch {rdir}/stop")
+    check("move flooding pane between windows", f"select-pane -t %{worker}")
+    check("new output after move", write(worker, b"-moved"))
+    check("detach during break and join", f"break-pane -s %{worker} -n detached", "detach-client -s cc",
+          f"join-pane -s %{worker} -t %{pid}", f"resize-pane -Z -t %{worker}", write(worker, b"-offline"))
+    check("unzoom after reconnect", f"resize-pane -Z -t %{worker}", write(worker, b"-live"))
+    check("return to swapped pane", "select-window -t cc:0", write(1, b"-returned"))
     return failed
 
 
@@ -772,6 +790,22 @@ qa!
         data = base64.b64encode(mode.encode()).decode()
         check(f"OSC 52 with set-clipboard {mode}", [mode] if mode == "on" else [],
               lambda: run_in_pane(f"printf '\\033]52;c;{data}\\007'"))
+        if mode == "on":
+            # The middle window has never been displayed. A split copy can
+            # arrive before, during or after its first screen capture.
+            remote(f"for i in 1 2 3; do {t} new-window -d 'stty raw -echo; exec cat'; done")
+            time.sleep(.25)
+
+            def split_copy(text, between):
+                data = base64.b64encode(text.encode())
+                first = b"\x1b]52;c;" + data[:4]
+                rest = data[4:] + b"\x07"
+                remote(f"{t} send-keys -t cc:2 -H {first.hex(' ')} && {between} && "
+                       f"{t} send-keys -t cc:2 -H {rest.hex(' ')}")
+
+            check("split OSC 52 from untouched window", ["hidden"], lambda: split_copy("hidden", "sleep .01"))
+            check("split OSC 52 across resize", ["resize"], lambda: split_copy(
+                "resize", f"sleep .1 && {t} split-window -dh -t cc:2 'exec sleep 300' && sleep .2"))
 
     other = second_window(hwnd, title)
     try:
@@ -1289,6 +1323,76 @@ def status_row(p):
     return p["status"] if "status" in p else "".join(cell[0] for cell in p["rows"][-1])
 
 
+def restore_checks(t, count, app, hwnd, app_dump, report, out):
+    """Press a key at the first frame with the active pane, including on reattach."""
+    with open(os.path.join(out, "present.log")) as log:
+        freq = int(log.readline().split()[1])
+
+        def wait(prefix, pane=None):
+            deadline = time.perf_counter() + 8
+            line = ""
+            while time.perf_counter() < deadline:
+                line += log.readline()
+                if not line.endswith("\n"):
+                    time.sleep(.001)
+                    continue
+                if line.startswith(prefix) and (pane is None or line.rstrip().endswith(f" {pane}")):
+                    return int(line.split()[1 if prefix == "F " else 2])
+                line = ""
+            raise RuntimeError(f"timeout waiting for {prefix} {pane}")
+
+        def verify(pid, text):
+            deadline = time.perf_counter() + 3
+            while time.perf_counter() < deadline:
+                pane = app_dump().get(str(pid))
+                if pane and any(show(row).startswith(text) for row in pane["rows"]):
+                    return
+                time.sleep(.005)
+            raise RuntimeError(f"missing {text!r} in pane {pid}")
+
+        for label, expected in [("launch", "READY,"), ("reattach", "READY,R,")]:
+            if label == "reattach":
+                remote(f"{t} detach-client -s cc && {t} send-keys -t %0 -l R")
+            start = wait("M ssh-start " if label == "launch" else "M shell-ended ")
+            shell = wait("M shell-started ")
+            wait("M pane-ready ", 0)
+            frame = wait("F ")
+            if not user32.PostMessageW(hwnd, 0x102, ord(","), 0):
+                raise ctypes.WinError()
+            echo = wait("M arrived ")
+            wait("F ")
+            verify(0, expected)
+            # PROCESS_MEMORY_COUNTERS_EX ends in PrivateUsage after two
+            # DWORDs and eight SIZE_T counters.
+            mem = (ctypes.c_size_t * 10)()
+            if not ctypes.windll.psapi.GetProcessMemoryInfo(wintypes.HANDLE(app._handle), mem, ctypes.sizeof(mem)):
+                raise ctypes.WinError()
+            report.append(f"same {count} windows {label}, first frame {(frame-start)*1000/freq:.1f} ms "
+                          f"({(frame-shell)*1000/freq:.1f} ms from shell), echo after frame {(echo-frame)*1000/freq:.1f} ms, "
+                          f"private {mem[-1]/2**20:.1f} MiB")
+            print(report[-1], flush=True)
+
+        def switch(pid, key, expected):
+            start = time.perf_counter()
+            for ch in ("\x02", key):
+                if not user32.PostMessageW(hwnd, 0x102, ord(ch), 0):
+                    raise ctypes.WinError()
+            verify(pid, expected)
+            print(f"switch to %{pid} including dump: {(time.perf_counter()-start)*1000:.1f} ms", flush=True)
+
+        switch(1, "n", "READY")
+        switch(0, "p", "READY,R,")
+        mid = count // 2
+        remote(f"{t} send-keys -t %{mid} -l background && {t} select-window -t cc:{mid}")
+        verify(mid, "READYbackground")
+        report.append("same hidden output on first switch")
+        switch(mid + 1, "n", "READY")
+        report.append("same untouched window on first switch")
+        log.seek(0)
+        print("snapshots including switches:", sum(line.startswith("M tmux-seed ") for line in log))
+    return 0
+
+
 PRODUCERS = {"idle": 0, "hidden": 1, "switch": 1, "single": 1, "multi": 3, "staggered": 3}
 
 
@@ -1618,6 +1722,7 @@ def main():
     ap.add_argument("--status", action="store_true", help="compare window list overflow and tab targets")
     ap.add_argument("--titles", action="store_true", help="check and measure pane title updates across 20 windows")
     ap.add_argument("--pressure", choices=PRODUCERS, help="measure echo latency under output load")
+    ap.add_argument("--restore", type=int, choices=[20, 50, 100], help="measure attach and reattach with N windows")
     ap.add_argument("--prompts", action="store_true", help="compare command prompts and confirmations")
     ap.add_argument("--recheck", action="store_true", help="compare the saved differences in out/ again (after changing this script)")
     ap.add_argument("--replay", action="store_true", help="the scenarios straight into tmux and libghostty-vt, no window: do they mean the same?")
@@ -1667,6 +1772,8 @@ def main():
     mode = next((k for k in ("multi", "input", "sync", "clipboard", "resize", "lifecycle", "drag", "bindings", "status", "titles", "prompts") if getattr(args, k)), "")
     if args.pressure:
         mode = "pressure-" + args.pressure
+    if args.restore:
+        mode = f"restore-{args.restore}"
     out = os.path.join(HERE, "out", mode)
     os.makedirs(out, exist_ok=True)
     for f in os.listdir(out):
@@ -1680,7 +1787,12 @@ def main():
     remote(f"mkdir -p {rdir}")
     scp(os.path.join(HERE, "gen.py"), os.path.join(HERE, "cap.py"), f"{HOST}:{rdir}/")
     t = f"tmux -L {name}"
-    if args.pressure:
+    if args.restore:
+        # A screen of coloured text, with space to echo input at the bottom.
+        job = r'stty raw -echo; for i in $(seq 1 28); do printf "\033[3%dm%0100d\033[0m\r\n" $((i%8)) $i; done; printf READY; exec cat'
+        remote(f"{t} -f /dev/null new-session -ds cc -x 120 -y 32 '{job}' && {t} set -g assume-paste-time 0 && "
+               f"for i in $(seq 1 {args.restore-1}); do {t} new-window -d '{job}' || exit 1; done")
+    elif args.pressure:
         commands = [f"{t} -f /dev/null new-session -ds cc 'stty raw -echo; exec cat'",
                     f"{t} set -g assume-paste-time 0"]
         for i in range(1, 1 + PRODUCERS[args.pressure]):
@@ -1767,8 +1879,10 @@ def main():
         json.dump({"sshHost": host}, f)
     if args.prompts or args.sync:
         env["SVCLIPTEXTFILE"] = os.path.join(out, "paste.txt")
-    if args.pressure:
+    if args.pressure or args.restore:
         env.update(SVHIDDEN="1", SVTRACE=out, SVPRESENTLOG=os.path.join(out, "present.log"))
+    if args.restore:
+        env["SVSIZE"] = "1600x940"
     if args.drag or args.bindings or args.status or args.prompts or args.clipboard or args.sync or args.titles:
         env.update(SVHIDDEN="1", SVTMUXLOG=os.path.join(out, "tmux.log"))
     app = subprocess.Popen([os.path.abspath(args.exe), "--exec", f"{t} -C attach -t cc", "--exec-other", f"{t} attach -t cc", "--control", "--title", title], env=env, cwd=out, startupinfo=si)
@@ -1783,12 +1897,13 @@ def main():
             time.sleep(0.1)
         if not hwnd:
             raise RuntimeError("no window")
-        time.sleep(3)  # attach, resize, seed
+        if not args.restore:
+            time.sleep(3)  # attach, resize, seed
 
         def app_dump(window=hwnd):
             if os.path.exists(dump):
                 os.remove(dump)
-            if args.pressure:
+            if args.pressure or args.restore:
                 # Read only after Windows has finished replacing the file.
                 user32.SendMessageW(wintypes.HWND(window), WM_APP_DUMP_PANES, 0, 0)
             else:
@@ -1800,7 +1915,9 @@ def main():
                 time.sleep(0.05)
             raise RuntimeError("no dump from the app")
 
-        if args.pressure:
+        if args.restore:
+            failed = restore_checks(t, args.restore, app, hwnd, app_dump, report, out)
+        elif args.pressure:
             failed = pressure_checks(t, rdir, args.pressure, app, hwnd, app_dump, report, out)
         elif args.multi:
             # Close during SSH channel setup, then exercise a fully attached
@@ -1904,13 +2021,17 @@ def main():
             except subprocess.TimeoutExpired:
                 app.kill()
             remote(f"tmux -L {name} kill-server; rm -rf {rdir}", check=False)
-    if args.pressure and not args.keep:
+    if (args.pressure or args.restore) and not args.keep:
         path = os.path.join(out, f"{os.path.basename(os.path.dirname(os.path.abspath(args.exe)))}-{app.pid}.txt")
         with open(path) as f:
             lines = f.readlines()
-        echoes = sorted(float(l.split()[0]) for l in lines if l[0].isdigit())
+        echoes = [float(l.split()[0]) for l in lines if l[0].isdigit()]
         print(next(l for l in lines if l.startswith("# output:")).strip())
-        print(f"key to echo ms: p50 {echoes[len(echoes)//2]}, p90 {echoes[int(len(echoes)*.9)]}, max {echoes[-1]}")
+        if args.restore:
+            print("launch / reattach key to echo ms:", echoes)
+        else:
+            echoes.sort()
+            print(f"key to echo ms: p50 {echoes[len(echoes)//2]}, p90 {echoes[int(len(echoes)*.9)]}, max {echoes[-1]}")
     print(f"{failed} comparison(s) differ" if failed else "all panes the same")
     sys.exit(1 if failed else 0)
 

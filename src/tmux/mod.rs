@@ -117,6 +117,8 @@ struct Seed {
     screen: Vec<u8>,
     pending: Vec<u8>,
     keep_pen: bool,
+    // A background pane's first output can include a split OSC 52 copy.
+    live: bool,
 }
 
 // Keep each reply in one buffer. A history capture can have 100,000
@@ -237,6 +239,8 @@ pub struct Client {
     seed_serial: u64,
     out: Vec<u8>,
     panes: HashMap<u32, Pane>,
+    // Hidden panes with no output since attach need only their layout size.
+    deferred: HashMap<u32, (u16, u16)>,
     // Paused background panes and their last sampled output generation.
     paused: HashMap<u32, Option<u64>>,
     windows: HashMap<u32, Window>,
@@ -341,6 +345,7 @@ impl Client {
             seed_serial: 0,
             out: Vec::new(),
             panes: HashMap::new(),
+            deferred: HashMap::new(),
             paused: HashMap::new(),
             windows: HashMap::new(),
             current: None,
@@ -588,9 +593,17 @@ impl Client {
                 p.recent = p.recent.checked_shr(periods).unwrap_or(0);
             }
         }
+        if !self.deferred.is_empty() {
+            self.restore_deferred(pane);
+        }
         if let Some(p) = self.panes.get_mut(&pane) {
             p.recent += data.len() as u64;
             if p.seeding.is_some() {
+                if p.seed.live {
+                    // The snapshot includes the text, but not clipboard events.
+                    p.term.write(data);
+                    self.title_set.set(false);
+                }
                 // The capture includes these bytes, but our local pen doesn't.
                 p.seed.keep_pen = false;
                 return;
@@ -717,6 +730,7 @@ impl Client {
                 }
                 if let Some(w) = words.next().and_then(proto::window_id) {
                     self.current = Some(w);
+                    self.restore_window(w);
                     self.resume_visible();
                     self.drop_hidden_history();
                     self.request_titles(None);
@@ -734,6 +748,7 @@ impl Client {
                     // unrelated window. Never finish the old drag here.
                     self.drag = None;
                     self.panes.clear();
+                    self.deferred.clear();
                     self.windows.clear();
                     self.current = None;
                     self.invalidate_input();
@@ -906,10 +921,12 @@ impl Client {
                 let previous = self.input_target();
                 self.windows.clear();
                 self.current = None;
+                let mut order = Vec::new();
                 for l in reply_lines(&body) {
                     let l = String::from_utf8_lossy(l);
                     let mut w = l.split(' ');
                     let (Some(id), Some(active), Some(pane), Some(layout)) = (w.next().and_then(proto::window_id), w.next(), w.next().and_then(proto::pane_id), w.next()) else { continue };
+                    order.push(id);
                     let win = self.windows.entry(id).or_default();
                     win.raw = layout.to_string();
                     win.active = Some(pane);
@@ -919,6 +936,12 @@ impl Client {
                     }
                 }
                 self.sync_panes();
+                // list-windows is in tab order. Keep next and previous fast
+                // without queuing the whole session ahead of the first key.
+                if let Some(i) = order.iter().position(|&w| Some(w) == self.current) {
+                    self.restore_window(order[(i + 1) % order.len()]);
+                    self.restore_window(order[(i + order.len() - 1) % order.len()]);
+                }
                 if previous != self.input_target() {
                     self.invalidate_input();
                 }
@@ -1156,6 +1179,7 @@ impl Panes for Client {
         self.reqs.clear();
         self.out.clear();
         self.paused.clear();
+        self.deferred.clear();
         self.panes.clear();
         self.windows.clear();
         self.current = None;

@@ -411,6 +411,12 @@ impl Terminal {
         unsafe { ghostty_terminal_vt_write(self.raw, data.as_ptr(), data.len()) }
     }
 
+    pub fn reset(&mut self) {
+        // CAN cancels any unfinished escape. The ESC of RIS alone would
+        // finish a partial OSC (including a clipboard write) before reset.
+        self.write(b"\x18\x1bc");
+    }
+
     /// True if this write can change the visible screen.
     pub fn write_output(&mut self, data: &[u8], rs: &mut RenderState) -> bool {
         let before = self.callbacks.hold_until;
@@ -866,6 +872,9 @@ mod tests {
             render_hold: Box::new(|_| {}),
             title_changed: Box::new(|| {}),
         });
+        t.write(b"\x1b]52;c;aMOp");
+        t.reset();
+        assert!(copied.borrow().is_empty());
         for byte in b"\x1b]52;c;aMOpbGxv\x1b\\\x1b]52;c;?\x07" {
             t.write(std::slice::from_ref(byte));
         }
