@@ -219,6 +219,7 @@ python -I tools\ctlcheck\check.py --drag               # borders, pane titles an
 python -I tools\ctlcheck\check.py --bindings           # compare key sequences with normal tmux
 python -I tools\ctlcheck\check.py --prompts            # editing, paste, rename and confirmation
 python -I tools\ctlcheck\check.py --status             # window list layout and clicks
+python -I tools\ctlcheck\check.py --titles             # pane titles and traffic across 20 windows
 python -I tools\ctlcheck\check.py --scenarios fuzz --seeds 3
 python -I tools\ctlcheck\check.py --replay             # no window: tmux and libghostty-vt only
 python -I tools\ctlcheck\check.py --replay --scenarios unicode
@@ -242,6 +243,10 @@ the styles of cells already on screen but doesn't report the style for
 the next character. SvanTerm can retain that style across a resize or
 history load when it has seen all output. After a disconnect it waits
 for the application to set the style again.
+
+Both `--lifecycle` and `--resize` interrupt a color sequence, an OSC 8
+hyperlink and a four-byte UTF-8 character in separate panes. They check
+the completed text, styling, cursor positions and link destination.
 
 The test also resizes a busy pane, cycles zoom, then uses the
 mouse wheel to check that copy mode freezes output and catches up on exit.
@@ -282,6 +287,11 @@ normal tmux, including edits sent before the initial window name arrives.
 It also switches windows, panes and sessions from a second client and
 checks that stale prompts cannot rename another window, run a confirmation
 or keep capturing keys after the search pane closes.
+
+`--titles` sends bursts of 40 title changes with 40 panes in 20 windows.
+It counts title requests and reply bytes for visible and hidden windows
+and with titles disabled. It checks window switches, external changes,
+turning titles back on and reattaching.
 
 `--status` compares the displayed row with normal tmux at several widths
 and alignments, including long and wide-character names. It clicks a clipped

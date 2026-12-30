@@ -12,6 +12,8 @@ pub fn write(panes: &dyn Panes, path: &str, grid: (u16, u16), cell: (i32, i32)) 
     let out = panes.shown().into_iter().filter_map(|id| {
         let place = panes.pane_rect(id)?;
         let mut p = pane(id, panes.term(id)?);
+        p["title"] = json!(panes.pane_title(id));
+        p["first_link"] = json!(panes.term(id)?.link_at(0, 0, place.w));
         p["active"] = json!(panes.active_pane() == Some(id));
         if panes.active_pane() == Some(id) && let Some(status) = panes.status_line() {
             p["status"] = json!(status);

@@ -56,7 +56,7 @@ impl Client {
         // second): a new pane has none, a pane moved between windows is
         // made anew (tmux sends a subscription only when its value
         // changes), and pane numbers in them change with the layout.
-        self.request_titles();
+        self.request_titles(None);
         self.changed = true;
     }
 
@@ -91,6 +91,7 @@ impl Client {
             rs: RenderState::new(),
             size,
             seeding: None,
+            after_capture: false,
             recent: 0,
             pausing: false,
             seed: Seed::default(),
@@ -126,7 +127,7 @@ impl Client {
         let opts = if flags { "-N -F" } else { "-J" };
         let start = if history { "-S - " } else { "" };
         let line = format!(
-            "capture-pane -p -e {opts} -a -q -t %{id} ; capture-pane -p -e {opts} {start}-t %{id} ; display-message -p -t %{id} '#{{alternate_on}} #{{cursor_x}} #{{cursor_y}} #{{cursor_flag}} #{{pane_width}} #{{pane_height}} #{{history_limit}} #{{pane_private_modes}} #{{cursor_shape}} #{{cursor_blinking}} #{{cursor-style}} #{{scroll_region_upper}} #{{scroll_region_lower}} #{{alternate_saved_x}} #{{alternate_saved_y}} #{{pane_tabs}} #{{insert_flag}} #{{cursor_colour}} #{{pane_fg}} #{{pane_bg}}'"
+            "capture-pane -p -e {opts} -a -q -t %{id} ; capture-pane -p -e {opts} {start}-t %{id} ; capture-pane -pPC -t %{id} ; display-message -p -t %{id} '#{{alternate_on}} #{{cursor_x}} #{{cursor_y}} #{{cursor_flag}} #{{pane_width}} #{{pane_height}} #{{history_limit}} #{{pane_private_modes}} #{{cursor_shape}} #{{cursor_blinking}} #{{cursor-style}} #{{scroll_region_upper}} #{{scroll_region_lower}} #{{alternate_saved_x}} #{{alternate_saved_y}} #{{pane_tabs}} #{{insert_flag}} #{{cursor_colour}} #{{pane_fg}} #{{pane_bg}}'"
         );
         self.send(&line, Req::Seed { id, serial: self.seed_serial, history, flags, part: SeedPart::Alternate });
     }
@@ -331,6 +332,11 @@ pub(super) fn apply_seed(p: &mut Pane, state: &str, cell: (u32, u32), history: b
     if let Some(pen) = pen {
         v.extend_from_slice(pen.as_bytes());
     }
+    // Restore the unfinished escape last, so the next live bytes finish it.
+    // -C keeps embedded newlines out of the control protocol's framing.
+    let pending = seed.pending.strip_suffix(b"\n").unwrap_or(&seed.pending);
+    p.after_capture = pending.is_empty();
+    v.extend_from_slice(&super::proto::unescape(pending));
     // Free the capture before the terminal allocates scrollback.
     drop(seed);
     p.term.write(&v);
@@ -353,6 +359,11 @@ mod tests {
 
     fn block(c: &mut Client, body: &str) {
         c.feed(format!("%begin 1 1 1\n{body}%end 1 1 1\n").as_bytes());
+    }
+
+    fn finish_seed(c: &mut Client, state: &str) {
+        block(c, "\n"); // No incomplete escape.
+        block(c, state);
     }
 
     #[test]
@@ -397,7 +408,7 @@ mod tests {
         assert_eq!(seeds.len(), 2);
         assert!(seeds[0].starts_with("capture-pane -p -e -N -F -a -q -t %2 "));
         assert!(seeds[1].starts_with("capture-pane -p -e -N -F -a -q -t %1 "));
-        assert_eq!((initial + &out).matches("list-panes -s").count(), 1);
+        assert!(!(initial + &out).contains("pane-border-format")); // titles disabled
     }
 
     #[test]
@@ -407,14 +418,65 @@ mod tests {
         drop(c.scene());
         block(&mut c, "");
         block(&mut c, "- ready\n");
-        block(&mut c, "0 5 0 1 10 6 1000\n");
+        finish_seed(&mut c, "0 5 0 1 10 6 1000\n");
         assert_eq!(c.panes[&1].term.cursor(), (5, 0));
         assert!(!c.changed());
     }
 
     #[test]
+    fn interrupted_escape_resumes_after_the_capture() {
+        let mut c = client();
+        c.seed(1);
+        assert!(String::from_utf8(c.take_out()).unwrap().contains("capture-pane -pPC -t %1"));
+        block(&mut c, "");
+        block(&mut c, "- \n");
+        block(&mut c, "\\033]8;;https://example.com/\n");
+        block(&mut c, "0 0 0 1 10 6 2000 7,25\n");
+        c.feed(b"%output %1 a\\033\\134link\\033]8;;\\007\n");
+        let t = &c.panes[&1].term;
+        assert_eq!(t.link_at(0, 0, 10).as_deref(), Some("https://example.com/a"));
+        assert_eq!(t.cursor(), (4, 0));
+    }
+
+    #[test]
+    fn only_a_split_at_the_capture_boundary_needs_another_snapshot() {
+        let mut c = client();
+        c.seed(1);
+        c.take_out();
+        block(&mut c, "");
+        block(&mut c, "- \n");
+        finish_seed(&mut c, "0 0 0 1 10 6 2000 7,25\n");
+        c.feed(b"%output %1 \x8c\x8d\n");
+        assert!(c.take_out().starts_with(b"capture-pane"));
+        block(&mut c, "");
+        block(&mut c, "X 🌍\n");
+        finish_seed(&mut c, "0 2 0 1 10 6 2000 7,25\n");
+        c.feed(b"%output %1 \xf0\x9f\n%output %1 \x8c\x8d\n");
+        assert!(c.take_out().is_empty());
+        assert_eq!(c.panes[&1].term.cursor(), (4, 0));
+    }
+
+    #[test]
+    fn title_changes_during_a_request_refresh_once_more() {
+        let mut c = client();
+        c.reply(Req::Windows, false, b"@0 1 %1 abcd,10x6,0,0,1\n".to_vec());
+        c.feed(b"%output %1 \\033]2;off\\007\n");
+        assert!(c.take_out().is_empty());
+        c.titles = super::super::Titles::Top;
+        c.feed(b"%output %1 \\033]2;first\\007\n");
+        assert!(c.take_out().starts_with(b"display-message -p -t %1 "));
+        c.feed(b"%output %1 \\033]2;second\\007\n%output %1 \\033]2;third\\007\n");
+        assert!(c.take_out().is_empty());
+        block(&mut c, "%1 first\n");
+        assert!(c.take_out().starts_with(b"list-panes -F "));
+        block(&mut c, "%1 third\n");
+        assert_eq!(c.panes[&1].title, "third");
+        assert!(c.reqs.is_empty());
+    }
+
+    #[test]
     fn failed_capture_leaves_next_reply_aligned() {
-        for stage in 0..3 {
+        for stage in 0..4 {
             for gone in [false, true] {
                 let mut c = client();
                 c.seed(1);
@@ -449,12 +511,12 @@ mod tests {
         for _ in 0..2 {
             block(&mut c, "");
             block(&mut c, "- old\n");
-            block(&mut c, "0 3 0 1 10 6 2000 7,25\n");
+            finish_seed(&mut c, "0 3 0 1 10 6 2000 7,25\n");
         }
         assert!(c.panes[&1].copy.as_ref().unwrap().loading);
         block(&mut c, "");
         block(&mut c, &"- history\n".repeat(26));
-        block(&mut c, "0 0 5 1 10 6 2000 7,25\n");
+        finish_seed(&mut c, "0 0 5 1 10 6 2000 7,25\n");
         assert_eq!(c.panes[&1].term.scrolled(), (5, 20));
         assert!(c.reqs.is_empty());
     }
@@ -464,7 +526,6 @@ mod tests {
         for leave in [false, true] {
             let mut c = client();
             c.feed(b"%session-changed $0 cc\n%layout-change @1 abcd,10x6,0,0,1 abcd,10x6,0,0,1 *\n%session-window-changed $0 @1\n");
-            block(&mut c, "titles\n");
             block(&mut c, "status\n");
             assert!(c.pane_shown(1));
             c.enter_copy(1, "");
@@ -474,7 +535,7 @@ mod tests {
             c.feed(b"%session-window-changed $0 @2\n");
             block(&mut c, "");
             block(&mut c, &"- history\n".repeat(106));
-            block(&mut c, "0 0 5 1 10 6 2000 7,25\n");
+            finish_seed(&mut c, "0 0 5 1 10 6 2000 7,25\n");
             let p = &c.panes[&1];
             assert_eq!(p.history, !leave);
             assert_eq!(p.term.scrolled().1, if leave { 0 } else { 100 });
@@ -494,7 +555,7 @@ mod tests {
             }
             block(&mut c, "");
             block(&mut c, &"- history\n".repeat(106));
-            block(&mut c, "0 0 5 1 10 6 2000 7,25\n");
+            finish_seed(&mut c, "0 0 5 1 10 6 2000 7,25\n");
             c.copy_scroll(1, "scroll-up", 40);
             if !resize_early {
                 c.feed(resize);
@@ -532,7 +593,7 @@ mod tests {
             c.seed(1);
             block(&mut c, "- normal\n");
             block(&mut c, "- editor\n");
-            block(&mut c, "1 0 0 1 10 6 2000 7,25 bar 0 default\n");
+            finish_seed(&mut c, "1 0 0 1 10 6 2000 7,25 bar 0 default\n");
             assert!(!c.can_scroll(1));
             c.feed(format!("%output %1 \\033[?{mode}l\n").as_bytes());
             assert!(c.can_scroll(1), "exit mode {mode}");
@@ -545,7 +606,7 @@ mod tests {
         c.seed(1);
         block(&mut c, "- normal\n- \n- \n- \n- \n- \n");
         block(&mut c, "- editor\n- \n- \n- \n- \n- \n");
-        block(&mut c, "1 6 0 1 10 6 2000 7,25 block 0 default 0 5 5 2 8\n");
+        finish_seed(&mut c, "1 6 0 1 10 6 2000 7,25 block 0 default 0 5 5 2 8\n");
         c.feed(b"%output %1 \\033[?1049l!\n");
         assert_eq!(c.panes[&1].term.cursor(), (6, 2));
     }
@@ -557,7 +618,7 @@ mod tests {
             c.seed(1);
             block(&mut c, "- 0\n- 1\n- 2\n- 3\n- 4\n- 5\n- 6\n- 7\n- 8\n- 9\n");
             block(&mut c, "- editor\n- \n- \n- \n");
-            block(&mut c, &format!("1 6 0 1 10 4 2000 7,25 block 0 default 0 3 1 {saved} 8\n"));
+            finish_seed(&mut c, &format!("1 6 0 1 10 4 2000 7,25 block 0 default 0 3 1 {saved} 8\n"));
             c.feed(b"%output %1 \\033[?1049l!\n");
             let term = &c.panes[&1].term;
             assert_eq!(term.read_row(0, 10).text(0), crate::copymode::Text::Char(top));
@@ -578,7 +639,7 @@ mod tests {
             }
             block(&mut c, "");
             block(&mut c, "- ABD\n");
-            block(&mut c, "0 2 0 1 10 6 2000 7,25 block 0 default 0 5 0 0 8 1 none default default\n");
+            finish_seed(&mut c, "0 2 0 1 10 6 2000 7,25 block 0 default 0 5 0 0 8 1 none default default\n");
             c.feed(b"%output %1 C\n");
             let term = &c.panes[&1].term;
             assert_eq!(term.read_row(0, 10).text(3), crate::copymode::Text::Char('D'));
@@ -592,7 +653,7 @@ mod tests {
         c.seed(1);
         block(&mut c, "");
         block(&mut c, "- \n");
-        block(&mut c, "0 0 0 1 10 6 2000 7,25 bar 0 default 0 5 0 0 8 0 #fa8500 default default\n");
+        finish_seed(&mut c, "0 0 0 1 10 6 2000 7,25 bar 0 default 0 5 0 0 8 0 #fa8500 default default\n");
         let p = c.panes.get_mut(&1).unwrap();
         let mut fonts = crate::font::Fonts::new(144, None).unwrap();
         let mut r = crate::render::Renderer::in_memory();
@@ -616,7 +677,7 @@ mod tests {
             c.seed(1);
             block(&mut c, "");
             block(&mut c, "- \n");
-            block(&mut c, &format!("0 0 0 1 10 6 2000 7,25 block 0 default 0 5 0 0 {tabs}\n"));
+            finish_seed(&mut c, &format!("0 0 0 1 10 6 2000 7,25 block 0 default 0 5 0 0 {tabs}\n"));
             c.feed(b"%output %1 \\011\n");
             assert_eq!(c.panes[&1].term.cursor(), (x, 0));
         }
@@ -628,7 +689,7 @@ mod tests {
         c.seed(1);
         block(&mut c, "");
         block(&mut c, "W https://ex\nW ample.org/\n- path\n- /next\n- \n- \n");
-        block(&mut c, "0 5 3 1 10 6 2000 7,25 block 0 default 0 5 0 0 8\n");
+        finish_seed(&mut c, "0 5 3 1 10 6 2000 7,25 block 0 default 0 5 0 0 8\n");
         let t = &c.panes[&1].term;
         for row in 0..3 {
             assert_eq!(t.link_at(1, row, 10).as_deref(), Some("https://example.org/path"));
@@ -642,7 +703,7 @@ mod tests {
         c.seed(1);
         block(&mut c, "");
         block(&mut c, "WX \tabcdef\n- ghi\n- \n- \n- \n- \n");
-        block(&mut c, "0 3 1 1 10 6 2000 7,25 block 0 default 0 5 0 0 8\n");
+        finish_seed(&mut c, "0 3 1 1 10 6 2000 7,25 block 0 default 0 5 0 0 8\n");
         let t = &c.panes[&1].term;
         assert_eq!(t.read_row(0, 10).text(4), crate::copymode::Text::Char('a'));
         assert_eq!(t.read_row(1, 10).text(0), crate::copymode::Text::Char('g'));
@@ -656,7 +717,7 @@ mod tests {
         c.seed(1);
         block(&mut c, "");
         block(&mut c, "- 1234567890\n- \n- \n- \n- \n- \n");
-        block(&mut c, "0 10 0 1 10 6 2000 7,25 block 0 default 0 5 0 0 8\n");
+        finish_seed(&mut c, "0 10 0 1 10 6 2000 7,25 block 0 default 0 5 0 0 8\n");
         c.feed(b"%output %1 X\n");
         assert_eq!(c.panes[&1].term.cursor(), (1, 1));
     }
@@ -669,7 +730,7 @@ mod tests {
             assert!(String::from_utf8(c.take_out()).unwrap().contains("#{scroll_region_upper} #{scroll_region_lower}"));
             block(&mut c, "");
             block(&mut c, "- a\n- b\n- c\n- d\n- e\n- f\n");
-            block(&mut c, &format!("0 2 3 1 10 6 2000 {modes} block 0 default 1 3\n"));
+            finish_seed(&mut c, &format!("0 2 3 1 10 6 2000 {modes} block 0 default 1 3\n"));
             assert_eq!(c.panes[&1].term.cursor(), (2, 3));
             c.feed(b"%output %1 \\012\n");
             assert_eq!(c.panes[&1].term.cursor(), (2, 3));
@@ -803,7 +864,7 @@ mod tests {
         let data: String = (0..10040).map(|i| format!("- {i:060}\n")).collect();
         block(&mut c, "");
         block(&mut c, &data);
-        block(&mut c, "0 5 0 1 195 40 10000 7,25\n");
+        finish_seed(&mut c, "0 5 0 1 195 40 10000 7,25\n");
         assert_eq!(c.panes[&1].copy.as_ref().unwrap().hsize, 10000);
         c.resize(195, 41, (13, 27));
         c.feed(b"%session-changed $0 cc\n%layout-change @0 abcd,195x40,0,0,1 abcd,195x40,0,0,1 *\n%session-window-changed $0 @0\n");
@@ -878,7 +939,7 @@ mod tests {
         }).collect();
         block(&mut c, "");
         block(&mut c, &data);
-        block(&mut c, "0 5 0 1 195 40 100000 7,25\n");
+        finish_seed(&mut c, "0 5 0 1 195 40 100000 7,25\n");
         assert_eq!(c.panes[&1].copy.as_ref().unwrap().hsize, 100000);
         for needle in ["n", "ne", "nee", "need", "needl", "needle", "needle-absent"] {
             let start = Instant::now();
@@ -944,7 +1005,7 @@ mod tests {
         c.mouse_in_copy(1, CopyMouse::DragStart, 0, 1);
         let request = String::from_utf8(c.take_out()).unwrap();
         assert!(request.contains("capture-pane -p -e -N -F -S - -t %1"));
-        c.feed(b"%begin 1 1 1\n\n%end 1 1 1\n%begin 1 2 1\nW 0123456789\n- top\nW 6a9036727b\nW bb9010c596\n- d9d0 \n- 0123456789\n- last \n%end 1 2 1\n%begin 1 3 1\n0 4 5 1 10 6 2000 7,25\n%end 1 3 1\n");
+        c.feed(b"%begin 1 1 1\n\n%end 1 1 1\n%begin 1 2 1\nW 0123456789\n- top\nW 6a9036727b\nW bb9010c596\n- d9d0 \n- 0123456789\n- last \n%end 1 2 1\n%begin 1 3 1\n\n%end 1 3 1\n%begin 1 4 1\n0 4 5 1 10 6 2000 7,25\n%end 1 4 1\n");
         c.mouse_in_copy(1, CopyMouse::Drag, 3, 3);
         let text = c.with_copy(1, |m, g| {
             m.drag_release();

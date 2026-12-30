@@ -58,6 +58,7 @@ pub struct Pane {
     // Drop output until the latest capture (which includes it) comes back.
     seeding: Option<u64>,
     seed: Seed,
+    after_capture: bool,
     // Its pane-border-format, expanded.
     title: String,
     pub gesture: ghostty::SelectionGesture,
@@ -114,6 +115,7 @@ impl Drop for Pane {
 struct Seed {
     alt: Vec<u8>,
     screen: Vec<u8>,
+    pending: Vec<u8>,
     keep_pen: bool,
 }
 
@@ -139,6 +141,7 @@ struct Window {
 enum SeedPart {
     Alternate,
     Screen,
+    Pending,
     State,
 }
 
@@ -153,7 +156,7 @@ enum Req {
     TabCommands(usize),
     Size(u16, u16),
     Status,
-    Titles,
+    Titles { again: bool },
     CaptureOptions,
     Seed { id: u32, serial: u64, history: bool, flags: bool, part: SeedPart },
     PromptLabel,
@@ -387,7 +390,7 @@ impl Client {
         #[cfg(feature = "bench")]
         match req {
             Req::Status => crate::presentlog::mark("tmux-status"),
-            Req::Titles => crate::presentlog::mark("tmux-titles"),
+            Req::Titles { .. } => crate::presentlog::mark("tmux-titles"),
             Req::Seed { id, .. } => crate::presentlog::mark_n("tmux-seed", id.into()),
             Req::Size(..) => crate::presentlog::mark("tmux-size"),
             _ => {}
@@ -412,9 +415,7 @@ impl Client {
         self.refresh_windows();
         self.send("list-keys", Req::Keys);
         self.send(&format!("refresh-client -B 'svstatus::{}|#{{T:status-format[0]}}'", drag::TAB_IDS), Req::Ignore);
-        self.send("refresh-client -B 'svtitle:%*:#{T:pane-border-format}'", Req::Ignore);
         self.refresh_status();
-        self.request_titles();
         self.send(&format!("set -go @svanterm-clip {}", random_token()), Req::Ignore);
         self.send("display-message -p '#{@svanterm-clip}'", Req::ClipToken);
         for hook in CLIP_HOOKS {
@@ -573,6 +574,16 @@ impl Client {
                 p.seed.keep_pen = false;
                 return;
             }
+            // capture-pane -P omits incomplete UTF-8. If the first output
+            // starts mid-character, ask tmux for the screen with it completed.
+            if !data.is_empty() && std::mem::take(&mut p.after_capture) && data[0] & 0xc0 == 0x80 {
+                if let Some(copy) = p.copy.as_mut() {
+                    copy.stale = true;
+                } else {
+                    self.seed(pane);
+                }
+                return;
+            }
             if let Some(c) = p.copy.as_mut() {
                 // Copy mode shows the pane as it was: the output waits.
                 if !c.stale {
@@ -595,8 +606,8 @@ impl Client {
         // tmux has taken the title in by now (it parses output before
         // passing it on): its pane-border-format shows it, as tmux redraws
         // a normal client's borders when a title is set.
-        if self.title_set.replace(false) {
-            self.request_titles();
+        if self.title_set.replace(false) && self.pane_shown(pane) {
+            self.request_titles(Some(pane));
         }
     }
 
@@ -604,10 +615,32 @@ impl Client {
         self.current_layout().is_some_and(|(l, _)| l.panes.iter().any(|(id, _)| *id == pane))
     }
 
-    fn request_titles(&mut self) {
-        if !self.reqs.iter().any(|r| matches!(r, Req::Titles)) {
-            self.send("list-panes -s -F '#{pane_id} #{T:pane-border-format}'", Req::Titles);
+    fn request_titles(&mut self, pane: Option<u32>) {
+        if self.titles == Titles::Off || self.current.is_none() {
+            return;
         }
+        // Coalesce changes during a round trip, including window switches.
+        // The outstanding reply can predate the final change in a burst.
+        if let Some(Req::Titles { again }) = self.reqs.iter_mut().find(|r| matches!(r, Req::Titles { .. })) {
+            *again = true;
+            return;
+        }
+        const FORMAT: &str = "#{pane_id} #{T:pane-border-format}";
+        let cmd = match pane {
+            Some(id) => format!("display-message -p -t %{id} '{FORMAT}'"),
+            None => format!("list-panes -F '{FORMAT}'"),
+        };
+        self.send(&cmd, Req::Titles { again: false });
+    }
+
+    fn update_title(&mut self, id: u32, title: &str) -> bool {
+        if self.titles != Titles::Off && self.pane_shown(id)
+            && let Some(p) = self.panes.get_mut(&id) && p.title != title
+        {
+            title.clone_into(&mut p.title);
+            return true;
+        }
+        false
     }
 
     fn input_target(&self) -> (Option<u32>, Option<u32>) {
@@ -664,6 +697,7 @@ impl Client {
                 if let Some(w) = words.next().and_then(proto::window_id) {
                     self.current = Some(w);
                     self.drop_hidden_history();
+                    self.request_titles(None);
                     self.moved = true;
                     self.refresh_status();
                     self.rebuild_decor();
@@ -707,12 +741,8 @@ impl Client {
                     }
                     Some("svclip") => self.osc_copy.set(value == "on"),
                     Some("svtitle") => {
-                        let pane = h.nth(3).and_then(proto::pane_id);
-                        if let Some(p) = pane.and_then(|p| self.panes.get_mut(&p)) {
-                            if p.title != value {
-                                p.title = value.to_string();
-                                self.rebuild_decor();
-                            }
+                        if let Some(id) = h.nth(3).and_then(proto::pane_id) && self.update_title(id, value) {
+                            self.rebuild_decor();
                         }
                     }
                     _ => {}
@@ -860,16 +890,16 @@ impl Client {
                 }
             }
             Req::Status => self.apply_status(&text()),
-            Req::Titles => {
+            Req::Titles { again } => {
+                let mut changed = false;
                 for l in reply_lines(&body) {
                     let l = String::from_utf8_lossy(l);
-                    if let Some((id, title)) = l.split_once(' ') {
-                        if let Some(p) = proto::pane_id(id).and_then(|id| self.panes.get_mut(&id)) {
-                            p.title = title.to_string();
-                        }
+                    if let Some((id, title)) = l.split_once(' ') && let Some(id) = proto::pane_id(id) {
+                        changed |= self.update_title(id, title);
                     }
                 }
-                self.rebuild_decor();
+                if changed { self.rebuild_decor(); }
+                if again { self.request_titles(None); }
             }
             Req::CaptureOptions => {
                 self.capture_flags = !error && text().split_whitespace().any(|s| s.starts_with("[-") && s.contains('F'));
@@ -891,6 +921,13 @@ impl Client {
                         SeedPart::Screen => {
                             if let Some(p) = pane {
                                 p.seed.screen = body;
+                            }
+                            self.reqs.push_front(Req::Seed { id, serial, history, flags, part: SeedPart::Pending });
+                            return;
+                        }
+                        SeedPart::Pending => {
+                            if let Some(p) = pane {
+                                p.seed.pending = body;
                             }
                             self.reqs.push_front(Req::Seed { id, serial, history, flags, part: SeedPart::State });
                             return;
@@ -981,6 +1018,11 @@ impl Client {
                 _ => Titles::Off,
             };
             if titles != self.titles {
+                if titles == Titles::Off {
+                    self.send("refresh-client -B svtitle", Req::Ignore);
+                } else if self.titles == Titles::Off {
+                    self.send("refresh-client -B 'svtitle:%*:#{?window_active,#{T:pane-border-format},}'", Req::Ignore);
+                }
                 self.titles = titles;
                 let ids: Vec<u32> = self.windows.keys().copied().collect();
                 for w in ids {
@@ -1047,6 +1089,11 @@ impl Client {
 
 impl Panes for Client {
     #[cfg(feature = "bench")]
+    fn pane_title(&self, id: u32) -> Option<&str> {
+        self.panes.get(&id).map(|p| p.title.as_str())
+    }
+
+    #[cfg(feature = "bench")]
     fn status_line(&self) -> Option<String> {
         let start = self.status_row() * self.cols as usize;
         Some(self.decor.get(start..start + self.cols as usize)?.iter()
@@ -1074,6 +1121,7 @@ impl Panes for Client {
         self.prompt = None;
         self.message = None;
         self.styles_raw.clear();
+        self.titles = Titles::Off;
         self.clip_token = None;
         self.last_buffer = None;
         self.osc_copy.set(false);

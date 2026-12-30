@@ -15,6 +15,7 @@ screen.
     python tools/ctlcheck/check.py --drag
     python tools/ctlcheck/check.py --bindings
     python tools/ctlcheck/check.py --status
+    python tools/ctlcheck/check.py --titles
     python tools/ctlcheck/check.py --prompts
 
 Writes a report and each difference's details to tools/ctlcheck/out/ (not
@@ -547,7 +548,7 @@ def lifecycle(name, rdir, hwnd, app_dump, report, resize=False):
                                    (point.y & 0xffff) << 16 | (point.x & 0xffff)):
             raise ctypes.WinError()
 
-    def check(label, *commands, session="cc"):
+    def check(label, *commands, session="cc", link=None):
         nonlocal failed
         cmd = " && ".join(f"{t} {c}" for c in commands)
         tm = json.loads(remote(f"{cmd} && sleep 0.15 && python3 {rdir}/cap.py {name} {session}"))
@@ -557,6 +558,8 @@ def lifecycle(name, rdir, hwnd, app_dump, report, resize=False):
             diffs = []
             if tm.keys() != app.keys():
                 diffs.append(f"visible panes: tmux {sorted(tm)}, app {sorted(app)}")
+            if link and "1" in app and app["1"]["first_link"] != link:
+                diffs.append(f"wrong OSC 8 link: {app['1']['first_link']!r}")
             for pid in sorted(tm.keys() & app.keys()):
                 a, b = tm[pid], app[pid]
                 if b["copy"]:
@@ -577,6 +580,21 @@ def lifecycle(name, rdir, hwnd, app_dump, report, resize=False):
         report.append(("DIFF " if diffs else "same ") + label + "".join("\n  " + d for d in diffs))
         print(report[-1], flush=True)
         return tm
+
+    def interrupted(event):
+        # Stop inside an SGR, a hyperlink and a four-byte character.
+        commands = [write(0, b"\x1bcSTART\x1b[1;38;2;123;"),
+                    write(1, b"\x1bc\x1b]8;;https://example.com/"),
+                    write(2, b"\x1bcicon:\xf0\x9f")]
+        if event == "reattach":
+            commands.insert(0, "detach-client -s cc")
+        check(f"partial output before {event}", *commands)
+        if event == "resize":
+            size(1320, 800)
+            time.sleep(.4)
+        check(f"complete split output after {event}", write(0, b"45;67mCOLOR\x1b[m"),
+              write(1, b"path\x1b\\LINK\x1b]8;;\x1b\\"), write(2, b"\x8c\x8d!"),
+              link="https://example.com/path")
 
     if resize:
         # Resize the actual hidden Windows client, not just the remote panes.
@@ -606,6 +624,7 @@ def lifecycle(name, rdir, hwnd, app_dump, report, resize=False):
             raise RuntimeError(f"unexpected grid sizes {original}, {large}, {small}, {larger}, {restored}")
         check("shrink editor pane", "resize-pane -t %1 -y 4")
         check("continue after resizing", write(0, b"-end"), write(1, b"\x1b[?1049l!"), write(2, b"-end"))
+        interrupted("resize")
         return failed
 
     check("initial panes", write(0, b"LEFT"), write(1, b"TOP"), write(2, b"BOTTOM"))
@@ -642,6 +661,7 @@ def lifecycle(name, rdir, hwnd, app_dump, report, resize=False):
     check("reattach with insert mode and colors", "detach-client -s cc", write(1, b"-offline"))
     check("write after reattach", write(0, b"Y\x1b[4l"), write(1, b"\x1b]110\a\x1b]111\a\x1b]112\a"))
 
+    interrupted("reattach")
     check("detach during split", "split-window -h -t %0 'exec sleep 120'", "detach-client -s cc",
           "resize-pane -t %0 -x 24", "select-pane -t %1", write(1, b"-split"))
     check("detach during removal", "kill-pane -t %2", "detach-client -s cc",
@@ -1268,6 +1288,65 @@ def status_row(p):
     return p["status"] if "status" in p else "".join(cell[0] for cell in p["rows"][-1])
 
 
+def title_checks(t, app_dump, report, log):
+    """Measure title refreshes with two panes per window and 20 windows."""
+    failed = 0
+
+    def check(label, pid, title):
+        nonlocal failed
+        deadline = time.monotonic() + 2
+        while True:
+            got = app_dump().get(str(pid), {}).get("title")
+            if got == "T:" + title or time.monotonic() >= deadline:
+                break
+        failed += got != "T:" + title
+        report.append(("same " if got == "T:" + title else f"DIFF got {got!r} ") + label)
+        print(report[-1], flush=True)
+
+    def burst(label, pid):
+        nonlocal failed
+        start = os.path.getsize(log)
+        # Send OSC 2 through the same raw cat as the lifecycle tests.
+        commands = []
+        for i in range(40):
+            data = f"\x1b]2;{label}-{i}\x07".encode()
+            commands.append(f"{t} send-keys -t %{pid} -H {data.hex(' ')} && sleep .02")
+        remote(" && ".join(commands))
+        time.sleep(.2)
+        with open(log, "rb") as f:
+            f.seek(start)
+            lines = f.read().splitlines()
+        requests = sum(b"#{T:pane-border-format}" in line for line in lines)
+        # Count direct replies only. A subscription may independently push
+        # the latest title on tmux's one-second timer.
+        rows = [line.split(b" < ", 1)[1] for line in lines
+                if b" < %" in line and b" T:" in line and b"%subscription-changed" not in line]
+        # A coalesced update can return both panes of the visible window.
+        ok = 0 < len(rows) <= 2 * requests if label == "visible" else not requests and not rows
+        failed += not ok
+        report.append(("same " if ok else "DIFF ") +
+                      f"{label} title traffic: {requests} requests, {len(rows)} rows, {sum(map(len, rows))} payload bytes")
+        print(report[-1], flush=True)
+
+    burst("visible", 0)
+    check("visible title after burst", 0, "visible-39")
+    burst("hidden", 2)
+    remote(f"{t} select-window -t cc:1")
+    check("updated title on window switch", 2, "hidden-39")
+    remote(f"{t} setw -g pane-border-status off")
+    time.sleep(1.2)
+    burst("disabled", 2)
+    remote(f"{t} setw -g pane-border-status bottom")
+    check("title after enabling borders", 2, "disabled-39")
+    remote(f"{t} select-pane -t %3 -T external")
+    check("external title change", 3, "external")
+    remote(f"{t} detach-client -s cc && {t} select-pane -t %2 -T offline")
+    check("title on reattach", 2, "offline")
+    remote(f"{t} select-pane -t %2 -T attached")
+    check("title subscription after reattach", 2, "attached")
+    return failed
+
+
 def status_checks(t, hwnd, app_dump, report):
     cw, ch = app_dump()["0"]["cell"]
 
@@ -1466,6 +1545,7 @@ def main():
     ap.add_argument("--drag", action="store_true", help="drag borders, pane titles and tabs")
     ap.add_argument("--bindings", action="store_true", help="compare control-mode bindings with a normal tmux client")
     ap.add_argument("--status", action="store_true", help="compare window list overflow and tab targets")
+    ap.add_argument("--titles", action="store_true", help="check and measure pane title updates across 20 windows")
     ap.add_argument("--prompts", action="store_true", help="compare command prompts and confirmations")
     ap.add_argument("--recheck", action="store_true", help="compare the saved differences in out/ again (after changing this script)")
     ap.add_argument("--replay", action="store_true", help="the scenarios straight into tmux and libghostty-vt, no window: do they mean the same?")
@@ -1512,7 +1592,7 @@ def main():
                 print(f"{state} {scen} {seed} {cols}x{rows}" + ("".join("\n  " + d for d in detail) if state == "DIFF" else ""), flush=True)
         return
     name = f"svbench-ctl{uuid.uuid4().hex[:12]}"
-    mode = next((k for k in ("multi", "input", "sync", "clipboard", "resize", "lifecycle", "drag", "bindings", "status", "prompts") if getattr(args, k)), "")
+    mode = next((k for k in ("multi", "input", "sync", "clipboard", "resize", "lifecycle", "drag", "bindings", "status", "titles", "prompts") if getattr(args, k)), "")
     out = os.path.join(HERE, "out", mode)
     os.makedirs(out, exist_ok=True)
     for f in os.listdir(out):
@@ -1528,6 +1608,12 @@ def main():
     t = f"tmux -L {name}"
     if args.clipboard:
         remote(f"{t} -f /dev/null new-session -d -s cc 'exec sleep 300' && {t} set -g assume-paste-time 0")
+    elif args.titles:
+        cat = "'stty raw -echo; exec cat'"
+        remote(f"{t} -f /dev/null new-session -d -s cc {cat} && "
+               f"{t} setw -g pane-border-status top && {t} setw -g pane-border-format 'T:#{{pane_title}}' && "
+               f"{t} split-window -hd -t cc:0 {cat} && " +
+               " && ".join(f"{t} new-window -dt cc:{i} {cat} && {t} split-window -hd -t cc:{i} {cat}" for i in range(1, 20)))
     elif args.status:
         remote(f"{t} -f /dev/null new-session -d -s cc -n alpha 'exec sleep 300' && "
                f"{t} set -g status-left 'L:' && {t} set -g status-right ':END' && "
@@ -1596,7 +1682,7 @@ def main():
         json.dump({"sshHost": host}, f)
     if args.prompts or args.sync:
         env["SVCLIPTEXTFILE"] = os.path.join(out, "paste.txt")
-    if args.drag or args.bindings or args.status or args.prompts or args.clipboard or args.sync:
+    if args.drag or args.bindings or args.status or args.prompts or args.clipboard or args.sync or args.titles:
         env.update(SVHIDDEN="1", SVTMUXLOG=os.path.join(out, "tmux.log"))
     app = subprocess.Popen([os.path.abspath(args.exe), "--exec", f"{t} -C attach -t cc", "--exec-other", f"{t} attach -t cc", "--control", "--title", title], env=env, cwd=out, startupinfo=si)
     report = []
@@ -1657,6 +1743,8 @@ def main():
             failed = sync_checks(t, rdir, hwnd, app_dump, report, env["SVCLIPTEXTFILE"])
         elif args.status:
             failed = status_checks(t, hwnd, app_dump, report)
+        elif args.titles:
+            failed = title_checks(t, app_dump, report, env["SVTMUXLOG"])
         elif args.prompts:
             failed = prompt_checks(t, rdir, hwnd, app_dump, report, env["SVCLIPTEXTFILE"])
         elif args.clipboard:

@@ -50,8 +50,11 @@ draws what tmux describes, with nothing of our own design yet.
   seeded in one command line (both screens with `capture-pane -e -N -F`,
   then the cursor and `#{pane_private_modes}`: mouse, focus, bracketed
   paste, cursor keys), insert mode and pane and cursor colors on attach,
-  on resize and after a `%pause`
-  (`pause-after=1`, continued at once).
+  on resize and after a `%pause` (`pause-after=1`, continued at once).
+  The same command line captures any unfinished escape with
+  `capture-pane -pPC`. The app replays it last. tmux omits partial UTF-8
+  characters, so a continuation byte at the start of fresh output
+  triggers another capture of that pane.
 - **Drawing** (`render.rs` `draw_scene`; what's around the panes is laid
   out in `decor.rs`): the panes at their places with
   `window-style`/`window-active-style` backgrounds; borders with tmux 3.8's
@@ -60,7 +63,10 @@ draws what tmux describes, with nothing of our own design yet.
   status line from `#{T:status-format[0]}` (top, bottom or off, from
   `status`/`status-position`) with the style markup laid out like tmux's
   `format_draw`. Options are subscribed (`refresh-client -B`), so a
-  `source-file` or `set` shows within tmux's one-second check.
+  `source-file` or `set` shows within tmux's one-second check. A title
+  change from an application refreshes its own pane immediately when
+  titles are enabled and its window is visible. Window switches and
+  layout changes refresh the current window's titles.
 - **Keys** (`keys.rs`, prompts in `prompt.rs`, copy mode's glue in
   `copy.rs`): by tmux name with `send-keys -K`, so every binding runs as
   if typed; checked live: `C-hjkl` (the `if-shell` vim check),

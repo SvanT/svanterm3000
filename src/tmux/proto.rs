@@ -88,8 +88,8 @@ fn id(s: &str, sigil: char) -> Option<u32> {
     s.strip_prefix(sigil)?.parse().ok()
 }
 
-/// %output data: characters below space and backslash come as \ooo.
-fn unescape(s: &[u8]) -> Cow<'_, [u8]> {
+/// %output and capture-pane -C escape control bytes and backslashes as \ooo.
+pub(super) fn unescape(s: &[u8]) -> Cow<'_, [u8]> {
     let Some(mut i) = memchr(b'\\', s) else { return Cow::Borrowed(s) };
     let mut out = Vec::with_capacity(s.len());
     // Most output is literal, with a pair of escapes at each line break.
