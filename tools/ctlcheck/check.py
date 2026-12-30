@@ -16,6 +16,7 @@ screen.
     python tools/ctlcheck/check.py --bindings
     python tools/ctlcheck/check.py --status
     python tools/ctlcheck/check.py --titles
+    python tools/ctlcheck/check.py --pressure hidden
     python tools/ctlcheck/check.py --prompts
 
 Writes a report and each difference's details to tools/ctlcheck/out/ (not
@@ -1288,6 +1289,76 @@ def status_row(p):
     return p["status"] if "status" in p else "".join(cell[0] for cell in p["rows"][-1])
 
 
+PRODUCERS = {"idle": 0, "hidden": 1, "switch": 1, "single": 1, "multi": 3, "staggered": 3}
+
+
+def pressure_checks(t, rdir, mode, app, hwnd, app_dump, report, out):
+    """Time isolated echoes and check every producer's final screen."""
+    def cpu():
+        times = [ctypes.c_ulonglong() for _ in range(4)]
+        if not ctypes.windll.kernel32.GetProcessTimes(wintypes.HANDLE(app._handle), *map(ctypes.byref, times)):
+            raise ctypes.WinError()
+        return (times[2].value + times[3].value) / 1e7
+
+    def send(ch):
+        if not user32.PostMessageW(hwnd, 0x102, ord(ch), 0):
+            raise ctypes.WinError()
+
+    # One outstanding comma at most. The flood alphabet contains no comma.
+    remote(f"touch {rdir}/go")
+    start = time.perf_counter()
+    time.sleep(.6)
+    before = cpu()
+    probe = time.perf_counter()
+    count = 0
+    with open(os.path.join(out, "present.log"), "rb") as log:
+        log.seek(0, 2)
+        while time.perf_counter() - probe < 4.5:
+            pressed = time.perf_counter()
+            send(",")
+            count += 1
+            events = log.read()
+            while b"M arrived " not in events:
+                if time.perf_counter() - pressed > 3:
+                    raise RuntimeError("no echo for three seconds")
+                time.sleep(.002)
+                events += log.read()
+            time.sleep(max(0, .125 - (time.perf_counter() - pressed)))
+    usage = (cpu() - before) / (time.perf_counter() - probe)
+    print(f"{mode}: {100*usage:.1f}% of one core, {count} echoes", flush=True)
+
+    def wait_for(pid, text):
+        deadline = time.perf_counter() + 4
+        while time.perf_counter() < deadline:
+            pane = app_dump().get(str(pid))
+            if pane and show(pane["rows"][0]).startswith(text):
+                return
+            time.sleep(.005)
+        raise RuntimeError(f"pane %{pid} did not reach {text!r}")
+
+    wait_for(0, "," * count)
+    if mode in ("hidden", "switch"):
+        if mode == "hidden":
+            # Give tmux's one-second subscription two ticks to notice quiet.
+            time.sleep(max(0, 8.3 - (time.perf_counter() - start)))
+        with open(os.path.join(out, "present.log")) as log:
+            snapshots = sum(line.startswith("M pane-ready ") and line.rstrip().endswith(" 1") for line in log)
+        print(f"background snapshots before switch (including attach): {snapshots}", flush=True)
+        switch = time.perf_counter()
+        send("\x02")
+        send("n")
+        if mode == "hidden":
+            wait_for(1, "DONE1")
+            print(f"switch to completed window: {(time.perf_counter()-switch)*1000:.1f} ms including dump", flush=True)
+    time.sleep(max(0, 6.3 - (time.perf_counter() - start)))
+    for pid in range(1, 1 + PRODUCERS[mode]):
+        wait_for(pid, f"DONE{pid}")
+        remote(f"{t} send-keys -t %{pid} -l alive")
+        wait_for(pid, f"DONE{pid}alive")
+    report.append(f"same {mode} echoes and producer recovery")
+    return 0
+
+
 def title_checks(t, app_dump, report, log):
     """Measure title refreshes with two panes per window and 20 windows."""
     failed = 0
@@ -1546,6 +1617,7 @@ def main():
     ap.add_argument("--bindings", action="store_true", help="compare control-mode bindings with a normal tmux client")
     ap.add_argument("--status", action="store_true", help="compare window list overflow and tab targets")
     ap.add_argument("--titles", action="store_true", help="check and measure pane title updates across 20 windows")
+    ap.add_argument("--pressure", choices=PRODUCERS, help="measure echo latency under output load")
     ap.add_argument("--prompts", action="store_true", help="compare command prompts and confirmations")
     ap.add_argument("--recheck", action="store_true", help="compare the saved differences in out/ again (after changing this script)")
     ap.add_argument("--replay", action="store_true", help="the scenarios straight into tmux and libghostty-vt, no window: do they mean the same?")
@@ -1593,6 +1665,8 @@ def main():
         return
     name = f"svbench-ctl{uuid.uuid4().hex[:12]}"
     mode = next((k for k in ("multi", "input", "sync", "clipboard", "resize", "lifecycle", "drag", "bindings", "status", "titles", "prompts") if getattr(args, k)), "")
+    if args.pressure:
+        mode = "pressure-" + args.pressure
     out = os.path.join(HERE, "out", mode)
     os.makedirs(out, exist_ok=True)
     for f in os.listdir(out):
@@ -1606,7 +1680,18 @@ def main():
     remote(f"mkdir -p {rdir}")
     scp(os.path.join(HERE, "gen.py"), os.path.join(HERE, "cap.py"), f"{HOST}:{rdir}/")
     t = f"tmux -L {name}"
-    if args.clipboard:
+    if args.pressure:
+        commands = [f"{t} -f /dev/null new-session -ds cc 'stty raw -echo; exec cat'",
+                    f"{t} set -g assume-paste-time 0"]
+        for i in range(1, 1 + PRODUCERS[args.pressure]):
+            create = "new-window -d" if args.pressure in ("hidden", "switch") else "split-window -dv -t %0"
+            seconds = i * 2 if args.pressure == "staggered" else 6
+            commands.append(f"{t} {create} 'while ! test -f {rdir}/go; do sleep .02; done; "
+                            f"timeout {seconds} base64 /dev/urandom; printf \"\\033cDONE{i}\"; stty raw -echo; exec cat'")
+            if PRODUCERS[args.pressure] > 1:
+                commands.append(f"{t} select-layout even-vertical")
+        remote(" && ".join(commands))
+    elif args.clipboard:
         remote(f"{t} -f /dev/null new-session -d -s cc 'exec sleep 300' && {t} set -g assume-paste-time 0")
     elif args.titles:
         cat = "'stty raw -echo; exec cat'"
@@ -1682,6 +1767,8 @@ def main():
         json.dump({"sshHost": host}, f)
     if args.prompts or args.sync:
         env["SVCLIPTEXTFILE"] = os.path.join(out, "paste.txt")
+    if args.pressure:
+        env.update(SVHIDDEN="1", SVTRACE=out, SVPRESENTLOG=os.path.join(out, "present.log"))
     if args.drag or args.bindings or args.status or args.prompts or args.clipboard or args.sync or args.titles:
         env.update(SVHIDDEN="1", SVTMUXLOG=os.path.join(out, "tmux.log"))
     app = subprocess.Popen([os.path.abspath(args.exe), "--exec", f"{t} -C attach -t cc", "--exec-other", f"{t} attach -t cc", "--control", "--title", title], env=env, cwd=out, startupinfo=si)
@@ -1701,7 +1788,11 @@ def main():
         def app_dump(window=hwnd):
             if os.path.exists(dump):
                 os.remove(dump)
-            user32.PostMessageW(window, WM_APP_DUMP_PANES, 0, 0)
+            if args.pressure:
+                # Read only after Windows has finished replacing the file.
+                user32.SendMessageW(wintypes.HWND(window), WM_APP_DUMP_PANES, 0, 0)
+            else:
+                user32.PostMessageW(window, WM_APP_DUMP_PANES, 0, 0)
             for _ in range(100):
                 if os.path.exists(dump):
                     with open(dump, encoding="utf-8") as f:
@@ -1709,7 +1800,9 @@ def main():
                 time.sleep(0.05)
             raise RuntimeError("no dump from the app")
 
-        if args.multi:
+        if args.pressure:
+            failed = pressure_checks(t, rdir, args.pressure, app, hwnd, app_dump, report, out)
+        elif args.multi:
             # Close during SSH channel setup, then exercise a fully attached
             # window on the same connection. Neither should leave a client.
             for _ in range(3):
@@ -1811,6 +1904,13 @@ def main():
             except subprocess.TimeoutExpired:
                 app.kill()
             remote(f"tmux -L {name} kill-server; rm -rf {rdir}", check=False)
+    if args.pressure and not args.keep:
+        path = os.path.join(out, f"{os.path.basename(os.path.dirname(os.path.abspath(args.exe)))}-{app.pid}.txt")
+        with open(path) as f:
+            lines = f.readlines()
+        echoes = sorted(float(l.split()[0]) for l in lines if l[0].isdigit())
+        print(next(l for l in lines if l.startswith("# output:")).strip())
+        print(f"key to echo ms: p50 {echoes[len(echoes)//2]}, p90 {echoes[int(len(echoes)*.9)]}, max {echoes[-1]}")
     print(f"{failed} comparison(s) differ" if failed else "all panes the same")
     sys.exit(1 if failed else 0)
 

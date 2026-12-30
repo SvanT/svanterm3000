@@ -40,7 +40,7 @@ impl Client {
                         copy.stale = true;
                         copy.pending.clear();
                         p.regrid_copy();
-                    } else {
+                    } else if !self.paused.contains_key(&id) {
                         // tmux and the terminal may rewrap differently.
                         self.seed_with(id, false, true);
                     }
@@ -52,6 +52,7 @@ impl Client {
                 }
             }
         }
+        self.resume_visible();
         // The titles now, not at the subscription's next check (up to a
         // second): a new pane has none, a pane moved between windows is
         // made anew (tmux sends a subscription only when its value
@@ -541,6 +542,76 @@ mod tests {
             assert_eq!(p.term.scrolled().1, if leave { 0 } else { 100 });
             assert_eq!(p.term.read_row(p.term.scrolled().1 as u32, 10).text(0), crate::copymode::Text::Char('h'));
         }
+    }
+
+    #[test]
+    fn hidden_flood_waits_for_visibility_and_resumes_once() {
+        let mut c = client();
+        c.feed(b"%session-changed $0 cc\n");
+        c.panes.insert(2, c.new_pane((10, 6)));
+        c.reply(Req::Windows, false, b"@0 1 %1 abcd,10x6,0,0,1\n@1 0 %2 abcd,10x6,0,0,2\n".to_vec());
+        c.feed(b"%extended-output %2 0 : quiet\n");
+        assert!(c.take_out().is_empty());
+        c.panes.get_mut(&2).unwrap().recent = super::super::HIDDEN_FLOOD_BYTES;
+        c.lagging(2, 0);
+        c.lagging(2, 100);
+        assert_eq!(c.take_out(), b"refresh-client -A '%2:pause'\n");
+        block(&mut c, "");
+        c.feed(b"%pause %2\n");
+        assert!(c.take_out().starts_with(b"refresh-client -B 'svpaused2:"));
+        block(&mut c, "");
+        c.feed(b"%layout-change @1 abcd,11x6,0,0,2 abcd,11x6,0,0,2 *\n");
+        assert!(c.take_out().is_empty());
+        c.feed(b"%session-window-changed $0 @1\n");
+        let sent = String::from_utf8(c.take_out()).unwrap();
+        assert!(sent.starts_with("refresh-client -B svpaused2\nrefresh-client -A '%2:continue'\ncapture-pane"));
+        assert!(c.paused.is_empty());
+        block(&mut c, "");
+        block(&mut c, "");
+        block(&mut c, "");
+        block(&mut c, "- ready\n");
+        finish_seed(&mut c, "0 5 0 1 11 6 2000 7,25\n");
+        c.feed(b"%extended-output %2 90 : !\n");
+        assert_eq!(c.panes[&2].term.cursor(), (6, 0));
+        assert!(c.take_out().is_empty());
+    }
+
+    #[test]
+    fn hidden_flood_resumes_after_a_quiet_interval() {
+        let mut c = client();
+        c.feed(b"%session-changed $0 cc\n%session-window-changed $0 @0\n");
+        c.take_out();
+        c.feed(b"%pause %1\n");
+        assert!(c.take_out().starts_with(b"refresh-client -B 'svpaused1:"));
+        c.feed(b"%subscription-changed svpaused1 $0 @1 1 %1 : 90 1000\n");
+        c.feed(b"%subscription-changed svpaused1 $0 @1 1 %1 : 91 1001\n");
+        assert!(c.take_out().is_empty());
+        c.feed(b"%subscription-changed svpaused1 $0 @1 1 %1 : 91 1002\n");
+        assert!(c.take_out().starts_with(b"refresh-client -B svpaused1\nrefresh-client -A '%1:continue'\ncapture-pane"));
+        assert!(c.paused.is_empty());
+        c.feed(b"%subscription-changed svpaused1 $0 @1 1 %1 : 91 1003\n");
+        assert!(c.take_out().is_empty());
+    }
+
+    #[test]
+    fn old_burst_does_not_pause_the_first_echo_after_idle() {
+        let mut c = client();
+        c.panes.get_mut(&1).unwrap().recent = 1 << 20;
+        c.decayed -= std::time::Duration::from_secs(10);
+        c.feed(b"%extended-output %1 90 : x\n");
+        assert!(c.take_out().is_empty());
+    }
+
+    #[test]
+    fn delayed_output_only_pauses_its_own_busy_pane() {
+        let mut c = client();
+        c.panes.insert(2, c.new_pane((10, 6)));
+        c.panes.get_mut(&1).unwrap().recent = 1 << 20;
+        c.lagging(2, 100);
+        assert!(c.take_out().is_empty());
+        c.panes.get_mut(&2).unwrap().recent = 1 << 17;
+        c.lagging(2, 100);
+        assert_eq!(c.take_out(), b"refresh-client -A '%2:pause'\n");
     }
 
     #[test]

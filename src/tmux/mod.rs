@@ -99,10 +99,10 @@ struct Copy {
 }
 
 const PENDING_MAX: usize = 8 << 20;
-// Output this late (ms, as tmux counts it) pauses the pane writing the
-// most, if it wrote at least LAG_MIN_BYTES lately (see Client::lagging).
+// Pause a busy pane if its output is this late (ms, as tmux counts it).
 const LAG_MS: u32 = 50;
 const LAG_MIN_BYTES: u64 = 64 * 1024;
+const HIDDEN_FLOOD_BYTES: u64 = 256 * 1024;
 const LAG_DECAY: Duration = Duration::from_millis(250);
 
 impl Drop for Pane {
@@ -237,6 +237,8 @@ pub struct Client {
     seed_serial: u64,
     out: Vec<u8>,
     panes: HashMap<u32, Pane>,
+    // Paused background panes and their last sampled output generation.
+    paused: HashMap<u32, Option<u64>>,
     windows: HashMap<u32, Window>,
     current: Option<u32>,
     input_generation: u64,
@@ -339,6 +341,7 @@ impl Client {
             seed_serial: 0,
             out: Vec::new(),
             panes: HashMap::new(),
+            paused: HashMap::new(),
             windows: HashMap::new(),
             current: None,
             input_generation: 0,
@@ -521,7 +524,7 @@ impl Client {
                 self.output(pane, &data);
                 if let Some(age) = age {
                     crate::ssh::OUTPUT_AGE.fetch_max(age, std::sync::atomic::Ordering::Relaxed);
-                    self.lagging(age);
+                    self.lagging(pane, age);
                 }
             }
             Line::Notice { name, args } => {
@@ -537,21 +540,36 @@ impl Client {
     // echo) waits, up to pause-after's second before tmux pauses it.
     // Measured through a 12 MB/s, +40 ms relay: echoes p50 400-850 ms while
     // pings (the network's own queue) took 44-53 ms. So output older than
-    // LAG_MS pauses the pane writing the most, as pause-after would later
-    // (its screen is captured again when it continues): its output is
-    // skipped, as a normal tmux client's is when it falls behind.
-    fn lagging(&mut self, age: u32) {
-        if age < LAG_MS {
+    // LAG_MS pauses the busy pane whose bytes actually arrived late.
+    // A hidden flood can be skipped even on a fast link.
+    fn lagging(&mut self, id: u32, age: u32) {
+        let Some(p) = self.panes.get(&id) else { return };
+        if p.pausing || p.recent < LAG_MIN_BYTES {
             return;
         }
-        let top = self.panes.iter().filter(|(_, p)| !p.pausing).max_by_key(|(_, p)| p.recent).map(|(&id, p)| (id, p.recent));
-        if let Some((id, recent)) = top {
-            if recent >= LAG_MIN_BYTES {
-                self.send(&format!("refresh-client -A '%{id}:pause'"), Req::Ignore);
-                if let Some(p) = self.panes.get_mut(&id) {
-                    p.pausing = true;
-                }
-            }
+        if age >= LAG_MS || (p.recent >= HIDDEN_FLOOD_BYTES && !self.pane_shown(id)) {
+            self.panes.get_mut(&id).unwrap().pausing = true;
+            self.send(&format!("refresh-client -A '%{id}:pause'"), Req::Ignore);
+        }
+    }
+
+    fn resume_pane(&mut self, id: u32) {
+        if self.paused.remove(&id).is_some() {
+            self.send(&format!("refresh-client -B svpaused{id}"), Req::Ignore);
+        }
+        self.send(&format!("refresh-client -A '%{id}:continue'"), Req::Ignore);
+        if self.panes.get(&id).is_some_and(|p| p.copy.is_none()) {
+            self.seed(id);
+        }
+    }
+
+    // A window switch, join or swap can make a paused pane visible.
+    // Release dropped panes too: a zoom or unlink may only be temporary.
+    fn resume_visible(&mut self) {
+        let ready: Vec<_> = self.paused.keys().copied()
+            .filter(|id| self.pane_shown(*id) || !self.panes.contains_key(id)).collect();
+        for id in ready {
+            self.resume_pane(id);
         }
     }
 
@@ -561,10 +579,13 @@ impl Client {
         #[cfg(feature = "bench")]
         crate::trace::tick(data);
         let now = Instant::now();
-        if now.duration_since(self.decayed) >= LAG_DECAY {
+        let elapsed = now.duration_since(self.decayed);
+        if elapsed >= LAG_DECAY {
+            // No output means no calls here. Age past bursts across idle gaps too.
+            let periods = (elapsed.as_millis() / LAG_DECAY.as_millis()).min(64) as u32;
             self.decayed = now;
             for p in self.panes.values_mut() {
-                p.recent /= 2;
+                p.recent = p.recent.checked_shr(periods).unwrap_or(0);
             }
         }
         if let Some(p) = self.panes.get_mut(&pane) {
@@ -696,6 +717,7 @@ impl Client {
                 }
                 if let Some(w) = words.next().and_then(proto::window_id) {
                     self.current = Some(w);
+                    self.resume_visible();
                     self.drop_hidden_history();
                     self.request_titles(None);
                     self.moved = true;
@@ -745,6 +767,18 @@ impl Client {
                             self.rebuild_decor();
                         }
                     }
+                    Some(name) if name.starts_with("svpaused") => {
+                        if let Some(id) = h.nth(3).and_then(proto::pane_id)
+                            && let Some(last) = self.paused.get_mut(&id)
+                        {
+                            let generation = value.split_once(' ').and_then(|(n, _)| n.parse().ok());
+                            if *last == generation {
+                                self.resume_pane(id);
+                            } else {
+                                *last = generation;
+                            }
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -752,13 +786,21 @@ impl Client {
                 if let Some(p) = words.next().and_then(proto::pane_id) {
                     if let Some(pane) = self.panes.get_mut(&p) {
                         pane.pausing = false;
+                        pane.recent = 0;
+                        if let Some(copy) = pane.copy.as_mut() {
+                            copy.stale = true;
+                            copy.pending.clear();
+                        }
                     }
-                    self.send(&format!("refresh-client -A '%{p}:continue'"), Req::Ignore);
-                    if let Some(copy) = self.panes.get_mut(&p).and_then(|p| p.copy.as_mut()) {
-                        copy.stale = true;
-                        copy.pending.clear();
+                    if self.current.is_some() && self.panes.contains_key(&p) && !self.pane_shown(p) {
+                        // tmux checks subscriptions once a second. Include the
+                        // time so a quiet interval also produces a notification.
+                        // Resume then, or immediately if the pane comes into view.
+                        self.paused.insert(p, None);
+                        const SAMPLE: &str = "#{pane_output_generation} #{T:#{l:%s}}";
+                        self.send(&format!("refresh-client -B 'svpaused{p}:%{p}:{SAMPLE}'"), Req::Ignore);
                     } else {
-                        self.seed(p);
+                        self.resume_pane(p);
                     }
                 }
             }
@@ -1113,6 +1155,7 @@ impl Panes for Client {
         self.block = None;
         self.reqs.clear();
         self.out.clear();
+        self.paused.clear();
         self.panes.clear();
         self.windows.clear();
         self.current = None;

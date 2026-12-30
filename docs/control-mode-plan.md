@@ -50,7 +50,7 @@ draws what tmux describes, with nothing of our own design yet.
   seeded in one command line (both screens with `capture-pane -e -N -F`,
   then the cursor and `#{pane_private_modes}`: mouse, focus, bracketed
   paste, cursor keys), insert mode and pane and cursor colors on attach,
-  on resize and after a `%pause` (`pause-after=1`, continued at once).
+  on resize and when continuing after a `%pause`.
   The same command line captures any unfinished escape with
   `capture-pane -pPC`. The app replays it last. tmux omits partial UTF-8
   characters, so a continuation byte at the start of fresh output
@@ -320,9 +320,13 @@ Parity with today, not the new design:
 
 ### 7. Floods and connection loss
 
-- `refresh-client -f pause-after=1`; on `%pause` the app continues the
-  pane (`refresh-client -A '%N:continue'`) and re-seeds its screen from
-  `capture-pane`, since output produced while paused isn't sent.
+- Keep `pause-after=1` as a fallback. Ask tmux to pause a busy pane
+  early if its own output is late, or if a hidden pane is flooding.
+  The program keeps running and tmux keeps its history.
+- Continue visible panes immediately. For hidden panes, subscribe to
+  `pane_output_generation` once a second and continue when two samples
+  match or the pane comes into view. Capture the screen again because
+  tmux skips output while paused. A frozen copy view waits until exit.
 - Reconnect: rebuild the model and all panes from scratch on reattach.
 - tmux detaches a control client that falls too far behind; that's
   handled as a reconnect.

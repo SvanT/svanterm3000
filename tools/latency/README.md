@@ -7,6 +7,26 @@ the server in `config.json`. They copy their test scripts (`remote\`) to
 always run one of those scripts (`--exec`), never a login shell, under a
 unique `SVTEST-*` title, and are closed by their own process.
 
+## Control mode under load
+
+From the repository root, run a bench build through a local relay with
+40 ms added round-trip time and a 12 MB/s cap. The test posts keys to
+a hidden window and measures time to the echo arriving in SvanTerm.
+Use `multi` or `staggered` in place of `hidden` to exercise three splits.
+
+```powershell
+cargo build --release --locked --features bench
+. .\tools\latency\shaper.ps1
+$server = (Get-Content config.json -Raw | ConvertFrom-Json).sshHost.Split('@')[-1]
+$env:SVCONNECT = "127.0.0.1:$([Shaper]::Start($server, 22, 40, 12))"
+try {
+    python -I tools\ctlcheck\check.py --pressure hidden
+} finally {
+    [Shaper]::Stop()
+    Remove-Item Env:SVCONNECT
+}
+```
+
 ## Latency and CPU: `ab.ps1`
 
 ```

@@ -220,12 +220,21 @@ python -I tools\ctlcheck\check.py --bindings           # compare key sequences w
 python -I tools\ctlcheck\check.py --prompts            # editing, paste, rename and confirmation
 python -I tools\ctlcheck\check.py --status             # window list layout and clicks
 python -I tools\ctlcheck\check.py --titles             # pane titles and traffic across 20 windows
+python -I tools\ctlcheck\check.py --pressure hidden    # type while another window floods
 python -I tools\ctlcheck\check.py --scenarios fuzz --seeds 3
 python -I tools\ctlcheck\check.py --replay             # no window: tmux and libghostty-vt only
 python -I tools\ctlcheck\check.py --replay --scenarios unicode
 python -I tools\ctlcheck\check.py --bisect "fuzz 0 97 53"
 python -I tools\ctlcheck\check.py --probe "ab\r\x1b[3bX" --size 12x3
 ```
+
+`--pressure` measures key-to-echo time, process CPU as a share of one core
+and incoming tmux bytes. It checks every echo, each producer's final
+screen and fresh output after the flood. Use `idle` as a baseline,
+`hidden` to return after a background job finishes, or `switch` to
+return while it's running. For visible splits, `single` runs one job,
+`multi` runs three together and `staggered` ends them two seconds apart.
+See [the latency tools](tools/latency/README.md) to simulate a slower link.
 
 The optional `unicode` replay puts 22 strings in the last and penultimate
 columns. With one column left, tmux 3.8a and libghostty-vt disagree on
