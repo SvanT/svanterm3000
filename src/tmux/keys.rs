@@ -18,13 +18,34 @@ pub(super) fn changes_bindings(command: &str) -> bool {
 }
 
 impl Client {
+    pub(super) fn switch_pending(&self) -> bool {
+        self.reqs.iter().rev().any(|r| matches!(r, Req::MaySwitch | Req::Repeat | Req::User | Req::TabCommands(_)))
+    }
+
     /// A key typed, by its tmux name ("a", "C-a", "M-Enter", "F1").
     pub(super) fn key_name(&mut self, name: &str) {
+        if !self.after_switch.is_empty() {
+            self.after_switch.push(super::prompt::Input::Key(name.into()));
+            return;
+        }
         if self.message.take().is_some() {
             self.rebuild_decor();
         }
         if self.prompt.is_some() {
             self.prompt_key(name);
+            return;
+        }
+        // tmux acknowledges send-keys before announcing the new pane. A
+        // subsequent reply puts local actions after that announcement even
+        // when the two arrive in different reads. Ordinary keys go straight
+        // to tmux, which already processes them in order.
+        let binding = self.bindings.get(&(self.table.clone(), name.to_string())).cloned();
+        let local = binding.as_ref().is_some_and(|b|
+            matches!(b.command.split_whitespace().next(), Some("copy-mode" | "command-prompt" | "confirm-before")));
+        // Even a plain 'q' is local if we just switched into copy mode.
+        if self.switch_pending() && (local || self.panes.values().any(|p| p.copy.is_some())) {
+            self.send("display-message -p '#{pane_id}'", Req::ResumeKeys);
+            self.after_switch.push(super::prompt::Input::Key(name.into()));
             return;
         }
         let copy = self.active_pane().filter(|id| self.panes.get(id).is_some_and(|p| p.copy.is_some()));
@@ -48,16 +69,17 @@ impl Client {
             }
             return;
         }
-        let binding = self.bindings.get(&(table.clone(), name.to_string())).cloned();
         let is_prefix = name == self.styles.prefix || name == self.styles.prefix2;
         if table == "root" && binding.is_none() && is_prefix {
             self.table = "prefix".into();
+            self.send(&format!("send-keys -K {}", quote(name)), Req::Ignore);
+            return;
         }
         // tmux 3.8 drops a special key (an arrow, PageUp, F5) sent with
         // send-keys -K: it looks the key up for the pane with -K's flag
         // still on it (fixed after 3.8). With no binding tmux would only
         // pass it to the pane, so it goes there without -K.
-        let unbound = table == "root" && binding.is_none() && !is_prefix && !self.bindings.contains_key(&("root".to_string(), "Any".to_string()));
+        let unbound = table == "root" && binding.is_none() && !self.bindings.contains_key(&("root".to_string(), "Any".to_string()));
         let was_repeating = repeating.is_some();
         self.repeating = repeating.filter(|t| self.bindings.get(&(t.clone(), name.to_string())).is_some_and(|b| b.repeat));
         if unbound && is_special_key(name) {

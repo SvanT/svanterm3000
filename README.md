@@ -123,6 +123,7 @@ $via = [Shaper]::Start($target[0], $port, 20, 2)
 try {
     python -I tools\ctlcheck\sshcheck.py --pressure --via $via
     python -I tools\ctlcheck\sshcheck.py --tmux-latency --via $via
+    python -I tools\ctlcheck\sshcheck.py --ordering --via $via
 } finally { [Shaper]::Stop() }
 ```
 
@@ -131,7 +132,14 @@ printing progress. It checks ordered delivery, typing in another window
 and recovery when the relay stops forwarding without closing the socket.
 `--tmux-latency` times pane and window changes, resize, history and typing
 beside a busy split. Times end when SvanTerm handles the reply or applies
-the snapshot. Omit `--via` to run either test on the normal link.
+the snapshot. `--ordering` compares rapid switches followed by copy mode,
+rename and confirmation commands with a normal tmux client. Omit `--via`
+to run these tests on the normal link.
+
+Run `cargo test --release --locked text_paste_cost -- --ignored --nocapture`
+to measure the UI work for a 4 MiB text paste. It decodes synthetic Windows
+clipboard data and prepares output for direct and control mode without
+touching the clipboard or sending anything over SSH.
 
 ## Pasting files and screenshots
 

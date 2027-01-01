@@ -178,6 +178,7 @@ enum Req {
     // A buffer for the Windows clipboard (load-buffer -w).
     ClipCopy,
     MaySwitch,
+    ResumeKeys,
     Repeat,
     SetPaste(String),
     Paste(String),
@@ -257,6 +258,7 @@ pub struct Client {
     windows: HashMap<u32, Window>,
     current: Option<u32>,
     input_generation: u64,
+    after_switch: Vec<prompt::Input>,
     styles: Styles,
     styles_raw: String,
     // pane-border-status; the status line (status, status-position).
@@ -362,6 +364,7 @@ impl Client {
             windows: HashMap::new(),
             current: None,
             input_generation: 0,
+            after_switch: Vec::new(),
             styles: Styles::default(),
             styles_raw: String::new(),
             titles: Titles::Off,
@@ -478,20 +481,20 @@ impl Client {
             return;
         }
         self.out.extend_from_slice(if append { b"set-buffer -a -- " } else { b"set-buffer -- " });
-        quote_text(&mut self.out, text);
+        quote_text(&mut self.out, text, false);
         self.out.push(b'\n');
         self.reqs.push_back(Req::Ignore);
     }
 
-    fn paste_buffer(&mut self, text: &str, pane: Option<u32>, synchronize: bool) {
+    fn paste_buffer(&mut self, text: &str, pane: Option<u32>, from_clipboard: bool) {
         // A control line executes only once complete. Interrupting the write
         // cannot leave a partial buffer, and tmux sends no per-chunk replies
         // that could fill SSH's receive queue while we're still writing.
         let name = format!("svpaste-{}", random_token());
         let target = pane.map(|id| format!(" -t %{id}")).unwrap_or_default();
         self.out.extend_from_slice(format!("set-buffer -b {name} -- ").as_bytes());
-        quote_text(&mut self.out, text);
-        if !synchronize {
+        quote_text(&mut self.out, text, from_clipboard);
+        if !from_clipboard {
             // An upload belongs only to its original pane.
             self.send(&format!(" ; paste-buffer -p -d -b {name}{target} ; display -p done"), Req::SetPaste(name));
             return;
@@ -784,6 +787,7 @@ impl Client {
                     // A tab index in the new session can refer to an
                     // unrelated window. Never finish the old drag here.
                     self.drag = None;
+                    self.after_switch.clear();
                     self.panes.clear();
                     self.resize_seeds.clear();
                     self.deferred.clear();
@@ -878,6 +882,9 @@ impl Client {
         let text = || String::from_utf8_lossy(reply_lines(&body).next().unwrap_or_default()).into_owned();
         match req {
             Req::Ignore | Req::MaySwitch => {}
+            Req::ResumeKeys => {
+                if error { self.after_switch.clear(); }
+            }
             Req::TabCommands(remaining) => {
                 // if -F replies first, then either each command (until an
                 // error) or a single "stale" reply from the other branch.
@@ -1223,6 +1230,14 @@ impl Panes for Client {
         self.flush_resize_seeds();
         if updates.windows { self.refresh_windows(); }
         if updates.status { self.refresh_status(); }
+        // A newly created window is selected before its layout is known.
+        // Let the window list requested by %window-add catch up as well.
+        if !self.after_switch.is_empty() && !self.reqs.iter().any(|r| matches!(r, Req::ResumeKeys | Req::Windows)) {
+            let keys = std::mem::take(&mut self.after_switch);
+            if self.active_pane().is_some() {
+                self.replay_input(keys);
+            }
+        }
     }
 
     /// A control client started (the connection is new or back): start over.
@@ -1230,6 +1245,7 @@ impl Panes for Client {
         self.lines.clear();
         self.block = None;
         self.reqs.clear();
+        self.after_switch.clear();
         self.resize_seeds.clear();
         self.out.clear();
         self.paused.clear();
@@ -1574,6 +1590,10 @@ impl Panes for Client {
         if text.is_empty() {
             return;
         }
+        if !self.after_switch.is_empty() {
+            self.after_switch.push(prompt::Input::Paste(text.into()));
+            return;
+        }
         if self.prompt.is_some() {
             self.prompt_paste(text);
             return;
@@ -1581,16 +1601,12 @@ impl Panes for Client {
         self.scroll_to_bottom();
         // Pin the destination before a slow transfer. If a preceding binding
         // can still switch panes, let tmux resolve it in command order.
-        let pane = if self.reqs.iter().any(|r| matches!(r, Req::MaySwitch | Req::Repeat | Req::User | Req::TabCommands(_))) {
+        let pane = if self.switch_pending() {
             None
         } else {
             self.active_pane()
         };
-        if text.contains("\r\n") {
-            self.paste_buffer(&text.replace("\r\n", "\n"), pane, true);
-        } else {
-            self.paste_buffer(text, pane, true);
-        }
+        self.paste_buffer(text, pane, true);
     }
 
     fn paste_uploaded(&mut self, pane: u32, paths: &str) {

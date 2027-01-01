@@ -185,10 +185,18 @@ impl Panes for Direct {
     }
 
     fn paste(&mut self, text: &str) {
-        // xterm.js sends newlines as carriage returns.
-        let text = text.replace("\r\n", "\r").replace('\n', "\r");
-        let bytes = self.term.encode_paste(&text);
-        self.out.extend_from_slice(&bytes);
+        // Normalize CRLF and LF to CR in the scratch space the encoder needs.
+        let mut data = text.as_bytes().to_vec();
+        if data.contains(&b'\n') {
+            let mut cr = false;
+            data.retain_mut(|ch| {
+                let skip = cr && *ch == b'\n';
+                cr = *ch == b'\r';
+                if *ch == b'\n' { *ch = b'\r'; }
+                !skip
+            });
+        }
+        self.term.encode_paste(&mut data, &mut self.out);
     }
 
     fn paste_uploaded(&mut self, _pane: u32, paths: &str) {

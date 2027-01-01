@@ -395,19 +395,17 @@ impl Terminal {
 
     /// Clipboard text as the terminal wants it pasted: bracketed when the
     /// program enabled mode 2004.
-    pub fn encode_paste(&self, text: &str) -> Vec<u8> {
-        let mut data = text.as_bytes().to_vec();
+    pub fn encode_paste(&self, data: &mut [u8], out: &mut Vec<u8>) {
         let bracketed = self.mode(2004);
+        // Control-byte replacement never expands the input. Leave room for
+        // both brackets so libghostty only has to scan the paste once.
+        let start = out.len();
+        let size = data.len() + if bracketed { b"\x1b[200~\x1b[201~".len() } else { 0 };
+        out.resize(start + size, 0);
         unsafe {
             let mut n = 0usize;
-            ghostty_paste_encode(data.as_mut_ptr() as *mut _, data.len(), bracketed, std::ptr::null_mut(), 0, &mut n);
-            let mut buf = vec![0u8; n];
-            if ghostty_paste_encode(data.as_mut_ptr() as *mut _, data.len(), bracketed, buf.as_mut_ptr(), n, &mut n) == GhosttyResult_GHOSTTY_SUCCESS {
-                buf.truncate(n);
-                buf
-            } else {
-                Vec::new()
-            }
+            let result = ghostty_paste_encode(data.as_mut_ptr() as *mut _, data.len(), bracketed, out[start..].as_mut_ptr(), size, &mut n);
+            out.truncate(if result == GhosttyResult_GHOSTTY_SUCCESS { start + n } else { start });
         }
     }
 
@@ -913,6 +911,16 @@ mod tests {
     }
 
     #[test]
+    fn direct_paste_normalizes_newlines_and_keeps_brackets_and_prior_keys() {
+        use crate::panes::Panes;
+        let mut d = crate::direct::Direct::new(term(40, 8), 40, 8, (8, 16));
+        d.paste("one\r\ntwo\n\r\r\n");
+        d.feed(b"\x1b[?2004h");
+        d.paste("漢\r\n🌍\n\n\x1b[201~");
+        assert_eq!(d.take_out(), "one\rtwo\r\r\r\x1b[200~漢\r🌍\r\r [201~\x1b[201~".as_bytes());
+    }
+
+    #[test]
     fn new_direct_shell_starts_with_default_modes() {
         use crate::panes::Panes;
         use windows::Win32::UI::Input::KeyboardAndMouse::VK_UP;
@@ -1056,6 +1064,39 @@ mod tests {
         let r = t.read_row(2, 10);
         assert_eq!((r.text(0), r.text(1), r.text(2)), (Text::Char('\u{4e2d}'), Text::Pad, Text::Char('x')));
         assert_eq!(t.read_row(4, 10).cellsize(), 3);
+    }
+
+    // Measure the synchronous part of a paste without using the real clipboard or SSH.
+    #[test]
+    #[ignore]
+    fn text_paste_cost() {
+        use crate::panes::Panes;
+        for (case, line) in [("plain", "x"), ("lines", "echo \"$HOME\" && pwd\r\n"), ("unicode", "漢字 🌍 åäö\r\n")] {
+            let input = line.repeat((4 << 20) / line.len());
+            let wide: Vec<_> = input.encode_utf16().chain([0]).collect();
+            for control in [false, true] {
+                let mut times = Vec::new();
+                for _ in 0..9 {
+                    let mut panes: Box<dyn Panes> = if control {
+                        Box::new(crate::tmux::Client::new(0, 80, 24, (8, 16), std::rc::Rc::new(|_| {})))
+                    } else {
+                        Box::new(crate::direct::Direct::new(term(80, 24), 80, 24, (8, 16)))
+                    };
+                    let start = Instant::now();
+                    let text = crate::clipboard::decode_text(&wide);
+                    let decoded = start.elapsed();
+                    panes.paste(&text);
+                    let out = panes.take_out();
+                    let total = start.elapsed();
+                    assert_eq!(text, input);
+                    assert!(!out.is_empty());
+                    times.push((total, decoded, total - decoded, out.len(), out.capacity()));
+                }
+                times.sort_unstable();
+                let (total, decode, encode, len, cap) = times[times.len()/2];
+                println!("{case} control={control} median {total:.2?} (decode {decode:.2?}, encode {encode:.2?}), output {len}/{cap} bytes");
+            }
+        }
     }
 
     // What copy mode costs on 10,000 lines of history: reading every row

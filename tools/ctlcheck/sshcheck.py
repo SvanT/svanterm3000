@@ -408,6 +408,66 @@ while c := os.read(0, 1):
         check(progress < 1500, "shell output arrives before the remote program resumes reading")
 
 
+def ordering(app):
+    """Run the same bursts on a normal client and a control client."""
+    tm = app.tm
+
+    def keys(text):
+        for ch in text:
+            post(app.hwnd, CHAR, ord(ch))
+
+    def run(native):
+        def copies():
+            if native:
+                copy = app.remote(tm + " list-panes -a -F '#{pane_id} #{pane_in_mode}'")
+                return [line.split()[0] for line in copy.splitlines() if line.endswith(" 1")]
+            return ["%" + str(p["id"]) for p in app.dump(app.hwnd) if p["copy"]]
+
+        app.remote(f"{tm} select-window -t e:0 && {tm} select-pane -t %0 && "
+                   f"{tm} rename-window -t e:0 first && {tm} rename-window -t e:1 second")
+        results = {}
+        with app.launch(direct=tm + " attach -t e" if native else None):
+            app.ready(1 if native else 2)
+            time.sleep(.3)
+            for label, switch in [("pane", "o"), ("window", "n")]:
+                keys("\x02" + switch + "\x02[")
+                time.sleep(.45)
+                results[label + " then copy"] = copies()
+                if label == "pane":
+                    keys("\x02o")
+                    time.sleep(.25)
+                    keys("\x02oq")
+                    time.sleep(.3)
+                    results["return then quit copy"] = copies()
+                else:
+                    keys("q")
+                    time.sleep(.2)
+            keys("\x02p\x02,\x15renamed")
+            time.sleep(.45)
+            keys("\r")
+            time.sleep(.3)
+            results["switch then rename"] = app.remote(tm + " display -p '#{window_name}'")
+            keys("\x02n\x02y")
+            time.sleep(.45)
+            keys("y")
+            time.sleep(.3)
+            results["switch then confirm"] = app.remote(tm + " display -p '#{window_name}'")
+            keys("\x02j\x02,\x15fresh\r")
+            time.sleep(.6)
+            results["create then rename"] = app.remote(tm + " display -p '#{window_name}'")
+        return results
+
+    app.remote(f"{tm} set -g assume-paste-time 0 && {tm} set -g status-keys emacs && "
+               f"{tm} bind y confirm-before -p apply 'rename-window confirmed' && "
+               f"{tm} bind j new-window -n extra 'exec sleep 20' && "
+               f"{tm} new-window -dt e:1 'stty raw -echo; printf READY; exec cat'")
+    native = run(True)
+    app.remote(tm + " kill-window -t e:2")
+    control = run(False)
+    print("native", native, "\ncontrol", control, flush=True)
+    check(native == control, "switch immediately followed by copy, rename or confirmation")
+
+
 def tmux_latency(app):
     """Time the client handling the server's reply, independent of dump polling."""
     tm = app.tm
@@ -520,6 +580,7 @@ def main():
     parser.add_argument("--profile", type=int, metavar="RUNS", help="time launch, a forced drop and network recovery instead")
     parser.add_argument("--pressure", action="store_true", help="test a blocked paste, another window and a stalled link")
     parser.add_argument("--tmux-latency", action="store_true", help="time pane and window switches, resize, history and typing")
+    parser.add_argument("--ordering", action="store_true", help="compare rapid switch and command sequences with native tmux")
     parser.add_argument("--via", type=int, help="forward the test SSH connection through a localhost shaper port")
     args = parser.parse_args()
     if args.profile is not None and args.profile < 1:
@@ -539,7 +600,9 @@ def main():
         cat = "'stty raw -echo; printf READY; exec cat'"
         try:
             app.remote(f"{app.tm} -f /dev/null new-session -d -s e {cat} && {app.tm} split-window -hd -t %0 {cat}")
-            if args.tmux_latency:
+            if args.ordering:
+                ordering(app)
+            elif args.tmux_latency:
                 tmux_latency(app)
             elif args.profile:
                 profile(app, args.profile)

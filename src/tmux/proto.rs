@@ -136,16 +136,25 @@ pub fn quote(s: &str) -> String {
 
 /// Any text (newlines, control characters, quotes) as one double-quoted
 /// tmux word.
-pub fn quote_text(q: &mut Vec<u8>, s: &str) {
-    q.reserve(s.len() + 2);
+pub fn quote_text(q: &mut Vec<u8>, s: &str, normalize_crlf: bool) {
+    // Leave room for escapes and the paste command after the text.
+    // Otherwise even a plain paste doubles its allocation at the last byte.
+    let plain = s.bytes().all(|c| !matches!(c, 0..=31 | 127 | b'"' | b'\\' | b'$'));
+    q.reserve(s.len() + 512 + if plain { 0 } else { s.len() / 4 });
     q.push(b'"');
-    for c in s.bytes() {
+    if plain {
+        q.extend_from_slice(s.as_bytes());
+        q.push(b'"');
+        return;
+    }
+    for (i, c) in s.bytes().enumerate() {
         match c {
             b'"' | b'\\' | b'$' => {
                 q.push(b'\\');
                 q.push(c);
             }
             b'\n' => q.extend_from_slice(b"\\n"),
+            b'\r' if normalize_crlf && s.as_bytes().get(i + 1) == Some(&b'\n') => {}
             b'\r' => q.extend_from_slice(b"\\r"),
             b'\t' => q.extend_from_slice(b"\\t"),
             0..=31 | 127 => q.extend_from_slice(&[b'\\', b'0' + (c >> 6), b'0' + ((c >> 3) & 7), b'0' + (c & 7)]),
@@ -279,8 +288,11 @@ mod tests {
         assert_eq!(quote("'"), "\"'\"");
         assert_eq!(quote("M-'"), "\"M-'\"");
         let mut out = Vec::new();
-        quote_text(&mut out, "a\"b$c\\d\ne\x01");
+        quote_text(&mut out, "a\"b$c\\d\ne\x01", false);
         assert_eq!(out, b"\"a\\\"b\\$c\\\\d\\ne\\001\"");
+        out.clear();
+        quote_text(&mut out, "a\r\nb\r\r\n\n", true);
+        assert_eq!(out, b"\"a\\nb\\r\\n\\n\"");
     }
 
     #[test]

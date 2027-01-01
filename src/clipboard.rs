@@ -128,6 +128,15 @@ pub fn get_text(hwnd: HWND) -> Option<String> {
     read_text()
 }
 
+pub(crate) fn decode_text(buf: &[u16]) -> String {
+    let len = buf.iter().position(|&ch| ch == 0).unwrap_or(buf.len());
+    let text = &buf[..len];
+    if text.iter().all(|&c| c < 128) {
+        return String::from_utf8(text.iter().map(|&c| c as u8).collect()).unwrap();
+    }
+    String::from_utf16_lossy(text)
+}
+
 fn read_text() -> Option<String> {
     if fake() {
         if let Some(path) = std::env::var_os("SVCLIPTEXTFILE") {
@@ -142,8 +151,7 @@ fn read_text() -> Option<String> {
                 return None;
             }
             let buf = std::slice::from_raw_parts(p, GlobalSize(HGLOBAL(h.0)) / 2);
-            let len = buf.iter().position(|&ch| ch == 0).unwrap_or(buf.len());
-            let s = String::from_utf16_lossy(&buf[..len]);
+            let s = decode_text(buf);
             let _ = GlobalUnlock(HGLOBAL(h.0));
             Some(s)
         })
@@ -284,6 +292,12 @@ pub fn dib_to_png(dib: &[u8]) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::dib_to_png;
+
+    #[test]
+    fn clipboard_text_stops_at_nul_and_replaces_unpaired_surrogates() {
+        assert_eq!(super::decode_text(&[65, 66, 0, 67]), "AB");
+        assert_eq!(super::decode_text(&[0xD800, 65, 0xD83C, 0xDF0D]), "�A🌍");
+    }
 
     #[test]
     #[ignore = "timing a synthetic 4K clipboard bitmap"]

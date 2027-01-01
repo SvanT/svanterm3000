@@ -175,6 +175,10 @@ impl Client {
         p.cursor = input.len();
         p.input = input;
         self.rebuild_decor();
+        self.replay_input(events);
+    }
+
+    pub(super) fn replay_input(&mut self, events: Vec<Input>) {
         for event in events {
             match event {
                 Input::Key(k) => self.key_name(&k),
@@ -307,6 +311,31 @@ mod tests {
 
     fn client() -> Client {
         Client::new(0, 80, 24, (8, 16), std::rc::Rc::new(|_| {}))
+    }
+
+    #[test]
+    fn local_prompt_waits_for_the_pane_change_and_keeps_following_input() {
+        let mut c = client();
+        c.reply(Req::Windows, false, b"@0 1 %1 abcd,21x6,0,0{10x6,0,0,1,10x6,11,0,2}\n".to_vec());
+        c.reqs.clear();
+        c.take_out();
+        c.reply(Req::Keys, false, b"bind-key -T root r command-prompt\n".to_vec());
+        c.select(2);
+        c.key_name("r");
+        c.text("pre", false);
+        c.paste("fix");
+        c.key_name("!");
+        c.feed(b"%begin 1 1 1\n%end 1 1 1\n");
+        assert!(c.prompt.is_none());
+        c.feed(b"%window-pane-changed @0 %2\n%begin 1 2 1\n%2\n%end 1 2 1\n");
+        assert_eq!(c.active_pane(), Some(2));
+        assert_eq!(c.prompt.as_ref().unwrap().input, "prefix!");
+        c.cancel_prompt();
+        c.select(1);
+        c.key_name("r");
+        c.paste("stale");
+        c.started();
+        assert!(c.after_switch.is_empty());
     }
 
     #[test]
