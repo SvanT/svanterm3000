@@ -220,6 +220,8 @@ python -I tools\ctlcheck\check.py --resize             # resize a hidden window 
 python -I tools\ctlcheck\check.py --multi              # two client sizes on one tmux session
 python -I tools\ctlcheck\check.py --tui                # Neovim, less, fzf and htop
 python -I tools\ctlcheck\check.py --editor             # profile drawing in Neovim
+python -I tools\ctlcheck\check.py --keyboard           # Windows layout and held keys in both tmux modes
+python -I tools\ctlcheck\check.py --latency idle       # visible Neovim typing probe
 python -I tools\ctlcheck\check.py --input              # keys, pastes, mouse reports and selection
 python -I tools\ctlcheck\check.py --sync               # synchronized panes vs normal tmux
 python -I tools\ctlcheck\check.py --clipboard          # tmux buffers, Neovim and OSC 52
@@ -250,6 +252,25 @@ phase checks the final pane against tmux and reports process CPU time,
 submitted frames, rows redrawn, glyph misses and local draw times in
 `tools/ctlcheck/out/editor/report.txt`. A key can trigger multiple frames.
 Draw times exclude the SSH round trip and the wait for display refresh.
+The last two phases compare paging with and without Neovim's `showcmd`.
+With it enabled, Neovim can draw `^F` before updating the page.
+
+`--keyboard` uses Windows `TranslateMessage` on the test window's thread.
+It compares raw input in normal tmux and control mode and also checks
+expected bytes for keys where both modes share the same translation.
+With a Swedish keyboard layout it includes AltGr, accents and dead keys.
+
+`--latency` opens a visible, topmost test window on DISPLAY1 without
+taking focus. Leave the top left of its client area unobscured. It
+posts 30 virtual keys to the test process and watches the echo pixels.
+Use `ssh` for a plain PTY, `normal` for Neovim under regular tmux, and
+`idle`, `hidden` or `split` for control mode with no load, a flooding
+background window or a flooding visible split. The report in
+`tools/ctlcheck/out/latency-<mode>/` gives median and p95 in milliseconds.
+The round trip runs from SSH write to recognizing the echoed comma,
+including the server and part of the output batch. The screen estimate
+uses the next refresh after the compositor shows the new pixels.
+Hardware keyboard latency and panel response time are outside the test.
 
 `--pressure` measures key-to-echo time, process CPU as a share of one core
 and incoming tmux bytes. It checks every echo, each producer's final

@@ -73,6 +73,8 @@ const WM_APP_DUMP_PANES: u32 = WM_APP + 5;
 // the user's keyboard or clipboard.
 #[cfg(feature = "bench")]
 const WM_APP_TEST_KEY: u32 = WM_APP + 7;
+#[cfg(feature = "bench")]
+const WM_APP_TRANSLATE_KEY: u32 = WM_APP + 8;
 // Not in the windows crate's WindowsAndMessaging module.
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const MOUSE_BUTTONS: [GhosttyMouseButton; 3] = [
@@ -188,8 +190,8 @@ impl CopyPress {
 }
 
 enum DeferredKey {
-    Down(u16, GhosttyMods),
-    Char(u16, bool),
+    Down(u16, GhosttyMods, u16),
+    Char(u16, bool, u16),
 }
 
 struct PendingPaste {
@@ -669,12 +671,12 @@ impl App {
 
     // Keys that don't come through WM_CHAR, or must not be sent as their
     // WM_CHAR. Returns true when handled.
-    fn on_keydown(&mut self, vk: u16, mods: GhosttyMods) -> bool {
+    fn on_keydown(&mut self, vk: u16, mods: GhosttyMods, repeat: u16) -> bool {
         // Some shortcuts (Ctrl+Tab) never generate WM_CHAR. Suppression
         // belongs only to the keydown that requested it.
         self.suppress_char = false;
         if let Some(paste) = self.current_paste() {
-            paste.keys.push(DeferredKey::Down(vk, mods));
+            paste.keys.push(DeferredKey::Down(vk, mods, repeat));
             return true;
         }
         let ctrl = mods as u32 & GHOSTTY_MODS_CTRL != 0;
@@ -690,9 +692,11 @@ impl App {
             unsafe {
                 let _ = PostMessageW(Some(self.hwnd), WM_APP_NEW_WINDOW, WPARAM(0), LPARAM(0));
             }
+        } else if vk == VK_SPACE.0 && ctrl && !alt {
+            // Windows translates Ctrl+Space to a space. Terminals send NUL.
+            self.on_char(0, false, repeat);
         } else if vk == b'V' as u16 && ctrl && shift {
-            self.panes.text("\x16", false); // literal ^V
-            self.after_input();
+            self.on_char(0x16, false, repeat); // literal ^V
         } else if vk == b'V' as u16 && ctrl {
             self.paste();
         } else if vk == b'C' as u16 && ctrl && !shift && self.panes.has_selection() {
@@ -706,6 +710,9 @@ impl App {
             return true;
         } else {
             let Some(suppress) = self.panes.key(vk, mods) else { return false };
+            for _ in 1..repeat {
+                self.panes.key(vk, mods);
+            }
             self.after_input();
             self.suppress_char = suppress;
             return true;
@@ -774,8 +781,8 @@ impl App {
         unsafe { let _ = KillTimer(Some(self.hwnd), PASTE_TIMER); }
         for key in pending.keys {
             match key {
-                DeferredKey::Down(vk, mods) => { self.on_keydown(vk, mods); }
-                DeferredKey::Char(unit, alt) => self.on_char(unit, alt),
+                DeferredKey::Down(vk, mods, repeat) => { self.on_keydown(vk, mods, repeat); }
+                DeferredKey::Char(unit, alt, repeat) => self.on_char(unit, alt, repeat),
             }
         }
     }
@@ -809,6 +816,9 @@ impl App {
     fn on_focus(&mut self, gained: bool) {
         if gained {
             self.sync_window(false);
+        } else {
+            self.high_surrogate = None;
+            self.suppress_char = false;
         }
         self.renderer.focused = gained;
         self.sync_focus();
@@ -1196,29 +1206,27 @@ impl App {
         true
     }
 
-    fn on_char(&mut self, unit: u16, alt: bool) {
+    fn on_char(&mut self, unit: u16, alt: bool, repeat: u16) {
         if std::mem::take(&mut self.suppress_char) {
             return;
         }
         if let Some(paste) = self.current_paste() {
-            paste.keys.push(DeferredKey::Char(unit, alt));
+            paste.keys.push(DeferredKey::Char(unit, alt, repeat));
             return;
         }
-        let mut units = Vec::with_capacity(2);
         if (0xD800..0xDC00).contains(&unit) {
             self.high_surrogate = Some(unit);
             return;
         }
-        if (0xDC00..0xE000).contains(&unit) {
-            match self.high_surrogate.take() {
-                Some(h) => units.extend([h, unit]),
-                None => return,
-            }
-        } else {
-            units.push(unit);
+        let high = self.high_surrogate.take();
+        let Some(ch) = char::from_u32(unit as u32).or_else(|| {
+            char::decode_utf16([high?, unit]).next()?.ok()
+        }) else { return };
+        let mut buf = [0; 4];
+        let text = ch.encode_utf8(&mut buf);
+        for _ in 0..repeat {
+            self.panes.text(text, alt);
         }
-        let text = String::from_utf16_lossy(&units);
-        self.panes.text(&text, alt);
         self.after_input();
     }
 
@@ -1340,18 +1348,16 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             WM_ERASEBKGND => LRESULT(1),
             WM_KEYDOWN | WM_SYSKEYDOWN => {
                 let mut handled = false;
-                with_app(&mut |app| handled = app.on_keydown(wp.0 as u16, App::mods()));
+                // Windows can combine held keys. Handle the repeat count
+                // once, on the keydown or its translated character.
+                with_app(&mut |app| handled = app.on_keydown(wp.0 as u16, App::mods(), (lp.0 as u16).max(1)));
                 if handled { LRESULT(0) } else { DefWindowProcW(hwnd, msg, wp, lp) }
             }
-            WM_CHAR => {
-                if wp.0 == b',' as usize {
+            WM_CHAR | WM_SYSCHAR => {
+                if msg == WM_CHAR && wp.0 == b',' as usize {
                     trace!(key());
                 }
-                with_app(&mut |app| app.on_char(wp.0 as u16, false));
-                LRESULT(0)
-            }
-            WM_SYSCHAR => {
-                with_app(&mut |app| app.on_char(wp.0 as u16, true));
+                with_app(&mut |app| app.on_char(wp.0 as u16, msg == WM_SYSCHAR, (lp.0 as u16).max(1)));
                 LRESULT(0)
             }
             WM_SETFOCUS | WM_KILLFOCUS => {
@@ -1516,9 +1522,35 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             #[cfg(feature = "bench")]
             WM_APP_TEST_KEY if std::env::var_os("SVNOCLIPBOARD").is_some() => {
                 with_app(&mut |app| {
-                    app.on_keydown(wp.0 as u16, lp.0 as GhosttyMods);
+                    app.on_keydown(wp.0 as u16, lp.0 as GhosttyMods, 1);
                 });
                 LRESULT(0)
+            }
+            #[cfg(feature = "bench")]
+            WM_APP_TRANSLATE_KEY if std::env::var_os("SVNOCLIPBOARD").is_some() => {
+                // Use this test thread's layout and Windows' dead-key state.
+                // No global input or changes to the foreground window.
+                let mut old = [0; 256];
+                if wp.0 > 255 || GetKeyboardState(&mut old).is_err() { return LRESULT(0); }
+                let mut state = [0; 256];
+                state[wp.0] = 128;
+                let mods = lp.0 as u32 & 7;
+                let sys = mods & (GHOSTTY_MODS_CTRL | GHOSTTY_MODS_ALT) == GHOSTTY_MODS_ALT;
+                for (bit, vk, side) in [(1, VK_SHIFT, VK_LSHIFT), (2, VK_CONTROL, VK_LCONTROL),
+                    (4, VK_MENU, if sys { VK_LMENU } else { VK_RMENU })] {
+                    if mods & bit != 0 {
+                        state[vk.0 as usize] = 128;
+                        state[side.0 as usize] = 128;
+                    }
+                }
+                if SetKeyboardState(&state).is_err() { return LRESULT(0); }
+                let scan = MapVirtualKeyW(wp.0 as u32, MAPVK_VK_TO_VSC);
+                let repeat = ((lp.0 >> 8) & 255).max(1);
+                let msg = MSG { hwnd, message: if sys { WM_SYSKEYDOWN } else { WM_KEYDOWN }, wParam: wp,
+                    lParam: LPARAM(repeat | (scan as isize) << 16 | (sys as isize) << 29), ..Default::default() };
+                crate::presentlog::mark("key");
+                dispatch_input(&msg);
+                return LRESULT(SetKeyboardState(&old).is_ok() as isize);
             }
             #[cfg(feature = "bench")]
             WM_APP_DUMP_PANES => {
@@ -2001,12 +2033,12 @@ fn shortcut_without_wm_char_keeps_the_next_letter() {
             let mut apps = apps.borrow_mut();
             let app = apps.get_mut(&key).unwrap();
             app.minimized = true;
-            assert!(app.on_keydown(VK_TAB.0, GHOSTTY_MODS_CTRL as GhosttyMods));
+            assert!(app.on_keydown(VK_TAB.0, GHOSTTY_MODS_CTRL as GhosttyMods, 1));
             // Ctrl+Tab produces no WM_CHAR on Windows.
-            assert!(!app.on_keydown(b'A' as u16, 0));
-            app.on_char(b'a' as u16, false);
-            assert!(app.on_keydown(VK_BACK.0, 0));
-            app.on_char(8, false);
+            assert!(!app.on_keydown(b'A' as u16, 0, 1));
+            app.on_char(b'a' as u16, false, 1);
+            assert!(app.on_keydown(VK_BACK.0, 0, 1));
+            app.on_char(8, false, 1);
             apps.remove(&key);
         });
         for expected in ["C-Tab", "a", "BSpace"] {
@@ -2014,6 +2046,37 @@ fn shortcut_without_wm_char_keeps_the_next_letter() {
             assert_eq!(data, format!("send-keys -K '{expected}'\n").as_bytes());
         }
         assert!(commands.try_recv().is_err());
+        DestroyWindow(hwnd).unwrap();
+    }
+}
+
+#[test]
+fn keyboard_repeats_and_incomplete_utf16() {
+    unsafe {
+        let hwnd = CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!("SVTEST-repeat"), WS_POPUP, 0, 0, 800, 600, None, None, None, None).unwrap();
+        let (ssh, mut commands) = ssh::Ssh::test_channel();
+        assert!(init_window(hwnd, ssh, 1, Shell::Direct(None)));
+        commands.try_recv().unwrap();
+        let mut app = APPS.with(|apps| apps.borrow_mut().remove(&(hwnd.0 as isize)).unwrap());
+        app.minimized = true;
+        app.on_keydown(VK_BACK.0, 0, 3);
+        app.on_char(8, false, 3); // already handled in the keydown
+        app.on_keydown(VK_SPACE.0, GHOSTTY_MODS_CTRL as GhosttyMods, 2);
+        app.on_char(32, false, 2);
+        app.on_char(0xd83c, false, 1);
+        app.on_char(b'a' as u16, true, 2);
+        app.on_char(0xdf0d, false, 1); // interrupted by the letter
+        app.on_char(0xd83c, false, 1);
+        app.on_focus(false);
+        app.on_char(0xdf0d, false, 1); // interrupted by the focus change
+        app.on_char(0xd83c, false, 2);
+        app.on_char(0xdf0d, false, 2);
+        let mut bytes = Vec::new();
+        while let Ok(ssh::Command::Data(_, _, data)) = commands.try_recv() {
+            bytes.extend(data);
+        }
+        assert_eq!(bytes, "\x7f\x7f\x7f\0\0\x1ba\x1ba🌍🌍".as_bytes());
+        drop(app);
         DestroyWindow(hwnd).unwrap();
     }
 }
@@ -2036,14 +2099,14 @@ fn delayed_input_stays_with_its_tmux_pane() {
             app.pending_paste = Some(PendingPaste {
                 retry: clipboard::Retry::new(), generation: app.panes.input_generation(), keys: Vec::new(),
             });
-            app.on_char(b'x' as u16, false);
-            app.on_keydown(VK_UP.0, 0);
+            app.on_char(b'x' as u16, false, 1);
+            app.on_keydown(VK_UP.0, 0, 1);
         };
         defer(&mut app);
         events.try_send(ssh::Event::Output(b"%window-pane-changed @0 %2\n".to_vec())).unwrap();
         app.on_output(OUTPUT_SLICE);
         assert_eq!(app.panes.active_pane(), Some(2));
-        app.on_char(b'y' as u16, false);
+        app.on_char(b'y' as u16, false, 1);
         app.retry_paste(false);
         let ssh::Command::Data(_, _, data) = commands.try_recv().unwrap() else { panic!("missing fresh key") };
         assert_eq!(data, b"send-keys -K 'y'\n");
@@ -2315,6 +2378,23 @@ fn startup_check() -> i32 {
     if ok.unwrap_or(false) { 0 } else { 4 }
 }
 
+unsafe fn dispatch_input(msg: &MSG) {
+    unsafe {
+        let _ = TranslateMessage(msg);
+        DispatchMessageW(msg);
+        // Dispatch translated characters before the next physical key.
+        // Otherwise the input peek could take a Backspace before its text.
+        if matches!(msg.message, WM_KEYDOWN | WM_SYSKEYDOWN) {
+            let mut ch = MSG::default();
+            while PeekMessageW(&mut ch, Some(msg.hwnd), WM_CHAR, WM_DEADCHAR, PM_REMOVE).as_bool()
+                || PeekMessageW(&mut ch, Some(msg.hwnd), WM_SYSCHAR, WM_SYSDEADCHAR, PM_REMOVE).as_bool()
+            {
+                DispatchMessageW(&ch);
+            }
+        }
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let arg = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1).cloned());
@@ -2423,20 +2503,7 @@ fn main() {
             if msg.message == WM_QUIT {
                 break;
             }
-            let _ = TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-            // The characters TranslateMessage just posted for a keystroke go
-            // now: they're posted messages, so the input peek above would
-            // take a key typed after them first (a Backspace before the
-            // letters it should delete, while the app is busy).
-            if matches!(msg.message, WM_KEYDOWN | WM_SYSKEYDOWN) {
-                let mut ch = MSG::default();
-                while PeekMessageW(&mut ch, Some(msg.hwnd), WM_CHAR, WM_DEADCHAR, PM_REMOVE).as_bool()
-                    || PeekMessageW(&mut ch, Some(msg.hwnd), WM_SYSCHAR, WM_SYSDEADCHAR, PM_REMOVE).as_bool()
-                {
-                    DispatchMessageW(&ch);
-                }
-            }
+            dispatch_input(&msg);
         }
         // Dropping the shared sender ends the ssh thread.
         SHARED.with(|s| s.borrow_mut().take());

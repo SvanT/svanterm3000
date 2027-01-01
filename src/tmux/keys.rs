@@ -357,6 +357,9 @@ pub(super) fn special_key(vk: u16, shift: bool, ctrl: bool, alt: bool) -> Option
         VK_NEXT => "NPage",
         VK_INSERT => "IC",
         VK_DELETE => "DC",
+        // Normal tmux receives BS (^H) for Ctrl+Backspace. C-BSpace
+        // can be dropped entirely by send-keys -K.
+        VK_BACK if ctrl && !alt => return Some("C-h".into()),
         VK_BACK => "BSpace",
         VK_TAB if shift && !ctrl && !alt => return Some("BTab".into()),
         VK_TAB if ctrl => "Tab",

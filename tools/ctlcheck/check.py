@@ -22,6 +22,8 @@ screen.
     python tools/ctlcheck/check.py --layouts 100
     python tools/ctlcheck/check.py --tui
     python tools/ctlcheck/check.py --editor
+    python tools/ctlcheck/check.py --keyboard
+    python tools/ctlcheck/check.py --latency idle
     python tools/ctlcheck/check.py --prompts
 
 Writes a report and each difference's details to tools/ctlcheck/out/ (not
@@ -646,7 +648,9 @@ def editor_checks(name, rdir, app, hwnd, app_dump, report, out):
     failed = 0
     path = os.path.join(out, "present.log")
     for label, keys, hz in [("cursor", "lh"*120, 120), ("scroll", "\x05"*240, 120),
-                            ("pages", "\x06"*80, 60)]:
+                            ("pages", "\x06"*80, 60), ("pages-noshowcmd", "\x06"*80, 60)]:
+        if label == "pages-noshowcmd":
+            type_keys(hwnd, ":set noshowcmd\r")
         type_keys(hwnd, "1000Gzt0")
         time.sleep(.4)
         before = app_dump()["0"]
@@ -682,6 +686,74 @@ def editor_checks(name, rdir, app, hwnd, app_dump, report, out):
         report.append(("DIFF " if diffs else "same ") + label + " " + stats + "".join("\n  " + d for d in diffs[:2]))
         print(report[-1], flush=True)
     return failed
+
+
+def editor_latency(mode, t, rdir, hwnd, title, app_dump, report, out):
+    """Time one translated key at a time through the echo and desktop pixels."""
+    from bisect import bisect_right
+    from collections import defaultdict
+    if mode == "normal":
+        normal_client(t, hwnd, app_dump)
+    if not user32.SetWindowPos(wintypes.HWND(hwnd), wintypes.HWND(-1), 0, 0, 0, 0, 0x13):
+        raise ctypes.WinError()
+    if mode != "ssh":
+        translated_key(hwnd, ord("I"))
+    time.sleep(.4)
+    if mode in ("hidden", "split"):
+        remote(f"touch {rdir}/go")
+    count = 30
+    cmd = f"""
+$ErrorActionPreference = 'Stop'
+Add-Type -Path ./Probe.cs -ReferencedAssemblies System.Runtime.InteropServices, System.Collections, System.Threading, System.Threading.Thread, System.Diagnostics.Process, System.Console
+[void][LatencyProbe]::Run('{title}', {count}, $true, $true)
+[LatencyProbe]::Log
+"""
+    probe = subprocess.check_output(["pwsh", "-NoProfile", "-Command", cmd], text=True,
+                                    cwd=os.path.join(ROOT, "tools", "latency"), timeout=60)
+    with open(os.path.join(out, "probe.txt"), "w") as f:
+        f.write(probe)
+    samples = [tuple(map(int, line.split()[2:4])) for line in probe.splitlines() if line.startswith("QPC ")]
+    if len(samples) != count:
+        raise RuntimeError(f"expected {count} echoes, got {len(samples)}\n{probe[:400]}")
+    times = defaultdict(list)
+    with open(os.path.join(out, "present.log")) as log:
+        for line in log:
+            parts = line.split()
+            if parts[0] == "M":
+                times[parts[1]].append(int(parts[2]))
+            elif parts[0] in ("F", "Q", "V"):
+                times[parts[0]].append(int(parts[1]))
+    freq = times["Q"][0]
+    refresh = times["V"]
+    hz = (len(refresh)-1) * freq / (refresh[-1]-refresh[0])
+    stages = defaultdict(list)
+    for start, seen in samples:
+        prev = start
+        marks = []
+        # A flooding pane also submits frames. Wait for the comma from
+        # Neovim before counting the next draw, as in screen.ps1.
+        for name in ("key", "ssh-write", "arrived", "parsed", "app-draw", "F"):
+            i = bisect_right(times[name], prev)
+            if i == len(times[name]) or times[name][i] > seen:
+                break
+            prev = times[name][i]
+            marks.append(prev)
+        else:
+            key, sent, echo, parsed, draw, frame = marks
+            output = times["output"][bisect_right(times["output"], echo)-1]
+            for label, ticks in [("dispatch", key-start), ("input", sent-key), ("round trip", echo-sent),
+                                 ("output batch", parsed-output), ("schedule", draw-parsed), ("draw", frame-draw),
+                                 ("frame", frame-start), ("pixels", seen-start),
+                                 ("screen estimate", refresh[bisect_right(refresh, seen)]-start)]:
+                stages[label].append(ticks*1000/freq)
+    matched = len(stages["frame"])
+    report.append(f"{mode} {hz:.1f} Hz, {matched}/{count} echoes matched, p50/p95 ms")
+    for label, values in stages.items():
+        if values:
+            values.sort()
+            report.append(f"{label} {values[len(values)//2]:.2f}/{values[int(len(values)*.95)]:.2f}")
+    print("\n".join(report), flush=True)
+    return int(matched != count)
 
 
 def lifecycle(name, rdir, hwnd, app_dump, report, resize=False):
@@ -1393,6 +1465,79 @@ def sync_checks(t, rdir, hwnd, app_dump, report, clipboard):
     return compare_cases(control, normal, report)
 
 
+def translated_key(hwnd, vk, mods=0, repeat=1):
+    if not user32.SendMessageW(wintypes.HWND(hwnd), 0x8008, vk, mods | repeat << 8):
+        raise RuntimeError("could not translate key in the test window")
+
+
+def keyboard_checks(t, rdir, hwnd, app_dump, report):
+    """Translate virtual keys on the test UI thread and compare raw pane input."""
+    shift, ctrl, alt, altgr = 1, 2, 4, 6
+    cases = [
+        ("modifier changes", b"aAa\x01\x1baA", 65, (65, shift), 65, (65, ctrl), (65, alt), (65, shift)),
+        ("repeated letter", b"aaaa", (65, 0, 4)),
+        ("repeated backspace", b"\x7f"*3, (8, 0, 3)),
+        ("repeated left", b"\x1b[D"*3, (0x25, 0, 3)),
+        ("shift tab then tab", b"\x1b[Z\t", (9, shift), 9),
+        ("control space", b"\x00", (32, ctrl)),
+        ("control backspace", b"\x08", (8, ctrl)),
+        ("shift backspace", None, (8, shift)),
+        ("control shift backspace", None, (8, ctrl | shift)),
+        ("control tab binding", b"tab", (9, ctrl)),
+        ("control shift tab binding", b"prev", (9, ctrl | shift)),
+        ("alt letter repeat", b"\x1ba"*3, (65, alt, 3)),
+        ("repeated shift tab", b"\x1b[Z"*3, (9, shift, 3)),
+        ("repeated enter", b"\r"*3, (13, 0, 3)),
+        ("alt backspace", None, (8, alt)),
+        ("control arrows", None, (0x25, ctrl), (0x27, ctrl)),
+        ("shift arrows", None, (0x26, shift), (0x28, shift)),
+        ("alt arrows", None, (0x26, alt), (0x28, alt)),
+        ("control shift arrows", None, (0x26, 3), (0x28, 3)),
+        ("shift enter", None, (13, shift)),
+        ("control enter", None, (13, ctrl)),
+        ("alt enter", None, (13, alt)),
+        ("escape then text", b"\x1bx", 27, 88),
+        ("focus during shortcut", b"\x7fa", 8, "focus", 65),
+    ]
+    thread = user32.GetWindowThreadProcessId(wintypes.HWND(hwnd), None)
+    if user32.GetKeyboardLayout(thread) >> 16 == 0x041d:
+        cases.extend([
+            ("Swedish letters", "åäöÅÄÖ".encode(), 0xdd, 0xde, 0xc0, (0xdd, 1), (0xde, 1), (0xc0, 1)),
+            ("AltGr symbols", "@£$€{[]}\\|".encode(), *[(k, altgr) for k in [50, 51, 52, 53, 55, 56, 57, 48, 0xbb, 0xe2]]),
+            ("acute and diaeresis", "éü".encode(), 0xdb, 69, 0xba, 85),
+            ("dead key then space", b"^~", (0xba, shift), 32, (0xba, altgr), 32),
+            ("uncombined accent", "´x".encode(), 0xdb, 88),
+            ("AltGr then control", b"@\x01a", (50, altgr), (65, ctrl), 65),
+        ])
+
+    def run():
+        for _, _, *keys in cases:
+            for key in keys:
+                if key == "focus":
+                    for msg in (8, 7):
+                        user32.SendMessageW(wintypes.HWND(hwnd), msg, 0, 0)
+                else:
+                    translated_key(hwnd, *(key if isinstance(key, tuple) else (key,)))
+            for c in "ZXZ":
+                translated_key(hwnd, ord(c))
+        chunks = bytes.fromhex(remote(f"sleep .4; od -An -v -tx1 {rdir}/keys; : > {rdir}/keys")).split(b"zxz")
+        if len(chunks) != len(cases)+1 or chunks[-1]:
+            raise RuntimeError(f"lost an input delimiter: {chunks!r}")
+        return {case[0]: data for case, data in zip(cases, chunks)}
+
+    control = run()
+    normal_client(t, hwnd, app_dump)
+    normal = run()
+    expected = {label: data for label, data, *_ in cases if data is not None}
+    failed = compare_cases(control, normal, report)
+    for label, want in expected.items():
+        got = normal[label]
+        failed += got != want
+        report.append(("same " if got == want else f"DIFF expected {want!r}, normal {got!r} ") + "bytes " + label)
+        print(report[-1], flush=True)
+    return failed
+
+
 def binding_checks(t, rdir, hwnd, app_dump, report):
     """Send identical keys to control and normal tmux. Compare both raw PTYs."""
     send = user32.SendMessageW
@@ -1961,6 +2106,7 @@ def main():
     ap.add_argument("--lifecycle", action="store_true", help="change panes and windows, reconnect, then continue output")
     ap.add_argument("--tui", action="store_true", help="compare Neovim, less, fzf and htop with tmux")
     ap.add_argument("--editor", action="store_true", help="time Neovim cursor motion, scrolling and paging")
+    ap.add_argument("--latency", choices=("idle", "hidden", "split", "normal", "ssh"), help="measure typing in a visible test window")
     ap.add_argument("--resize", action="store_true", help="resize the Windows client with three live panes")
     ap.add_argument("--multi", action="store_true", help="check two differently sized clients on one session")
     ap.add_argument("--input", action="store_true", help="check keys, pastes, mouse reports and selection in tmux panes")
@@ -1968,6 +2114,7 @@ def main():
     ap.add_argument("--clipboard", action="store_true", help="check tmux buffers, Neovim and OSC 52 with a fake clipboard")
     ap.add_argument("--drag", action="store_true", help="drag borders, pane titles and tabs")
     ap.add_argument("--bindings", action="store_true", help="compare control-mode bindings with a normal tmux client")
+    ap.add_argument("--keyboard", action="store_true", help="compare Windows keyboard translation in both tmux modes")
     ap.add_argument("--status", action="store_true", help="compare window list overflow and tab targets")
     ap.add_argument("--titles", action="store_true", help="check and measure pane title updates across 20 windows")
     ap.add_argument("--pressure", choices=PRODUCERS, help="measure echo latency under output load")
@@ -2022,9 +2169,11 @@ def main():
                 print(f"{state} {scen} {seed} {cols}x{rows}" + ("".join("\n  " + d for d in detail) if state == "DIFF" else ""), flush=True)
         return
     name = f"svbench-ctl{uuid.uuid4().hex[:12]}"
-    mode = next((k for k in ("multi", "input", "sync", "clipboard", "resize", "lifecycle", "drag", "bindings", "status", "titles", "prompts", "tui", "editor") if getattr(args, k)), "")
+    mode = next((k for k in ("multi", "input", "sync", "clipboard", "resize", "lifecycle", "drag", "bindings", "status", "titles", "prompts", "tui", "editor", "keyboard") if getattr(args, k)), "")
     if args.pressure:
         mode = "pressure-" + args.pressure
+    if args.latency:
+        mode = "latency-" + args.latency
     if args.restore:
         mode = f"restore-{args.restore}"
     if args.soak:
@@ -2045,7 +2194,16 @@ def main():
     remote(f"mkdir -p {rdir}")
     scp(os.path.join(HERE, "gen.py"), os.path.join(HERE, "cap.py"), f"{HOST}:{rdir}/")
     t = f"tmux -L {name}"
-    if args.tui or args.editor:
+    if args.latency == "ssh":
+        # A plain SSH PTY with the kernel echoing and erasing our test character.
+        job = "stty sane echo echoe erase '^?' -echonl; exec sleep 120"
+    elif args.latency:
+        job = tui_program(rdir, "nvim --clean -i NONE -n")
+        remote(f"{t} -f /dev/null new-session -ds cc {job}")
+        if args.latency in ("hidden", "split"):
+            create = "new-window -d" if args.latency == "hidden" else "split-window -dv"
+            remote(f"{t} {create} 'while ! test -f {rdir}/go; do sleep .02; done; timeout 18 base64 /dev/urandom; sleep 60'")
+    elif args.tui or args.editor:
         job = tui_program(rdir, "nvim --clean -i NONE -n -c 'set number nowrap' demo.py")
         remote(f"""awk 'BEGIN {{for (i=1;i<=5000;i++) printf "value_%04d = (%d + 42) * 3  # example line %d\\n",i,i,i}}' > {rdir}/demo.py &&
 {t} -f /dev/null new-session -ds cc {job} && {t} set -g assume-paste-time 0""")
@@ -2091,6 +2249,10 @@ def main():
                f"{t} setw -g mode-keys vi && "
                f"{t} set -g status-keys emacs && {t} set -g assume-paste-time 0 && "
                f"{t} bind y confirm-before -c k -p 'apply?' 'rename-window confirmed'")
+    elif args.keyboard:
+        remote(f"{t} -f /dev/null new-session -d -s cc 'stty raw -echo; exec cat >> {rdir}/keys' && "
+               f"{t} set -g assume-paste-time 0 && {t} bind -n C-Tab send-keys -l tab && "
+               f"{t} bind -n C-S-Tab send-keys -l prev")
     elif args.bindings:
         remote(f"{t} -f /dev/null new-session -d -s cc 'stty raw -echo; exec cat >> {rdir}/keys0' && "
                f"{t} split-window -hd -t cc 'stty raw -echo; exec cat >> {rdir}/keys1' && "
@@ -2135,13 +2297,13 @@ def main():
         env["SVSIZE"] = "960x640"
         if args.multi or args.status or args.soak:
             env.update(SVWHOLE="1", SVHIDDEN="1")
-        if args.resize or args.multi or args.drag or args.status or args.soak or args.tui or args.editor:
+        if args.resize or args.multi or args.drag or args.status or args.soak or args.tui or args.editor or args.latency:
             user32.SetThreadDpiAwarenessContext(ctypes.c_void_p(-4))
             env["SVPRESENTLOG"] = os.path.join(out, "present.log")
         else:
             env["SVRENDERER"] = "gdi"
         si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-        si.wShowWindow = subprocess.SW_HIDE
+        si.wShowWindow = 4 if args.latency else subprocess.SW_HIDE  # SW_SHOWNOACTIVATE
     with open(os.path.join(ROOT, "config.json"), encoding="utf-8") as f:
         host = json.load(f)["sshHost"]
     with open(os.path.join(out, "config.json"), "w", encoding="utf-8") as f:
@@ -2154,9 +2316,10 @@ def main():
         env["SVSIZE"] = "1600x940"
     if args.editor:
         env.update(SVSIZE="2400x1400", SVALLDRAWS="1")
-    if args.drag or args.bindings or args.status or args.prompts or args.clipboard or args.sync or args.titles or args.tui:
+    if args.drag or args.bindings or args.status or args.prompts or args.clipboard or args.sync or args.titles or args.tui or args.keyboard:
         env.update(SVHIDDEN="1", SVTMUXLOG=os.path.join(out, "tmux.log"))
-    app = subprocess.Popen([os.path.abspath(args.exe), "--exec", f"{t} -C attach -t cc", "--exec-other", f"{t} attach -t cc", "--control", "--title", title], env=env, cwd=out, startupinfo=si)
+    command = ["--exec", job] if args.latency == "ssh" else ["--exec", f"{t} -C attach -t cc", "--exec-other", f"{t} attach -t cc", "--control"]
+    app = subprocess.Popen([os.path.abspath(args.exe), *command, "--title", title], env=env, cwd=out, startupinfo=si)
     report = []
     failed = 0
     try:
@@ -2190,6 +2353,8 @@ def main():
             failed = tui_checks(name, rdir, hwnd, app_dump, report)
         elif args.editor:
             failed = editor_checks(name, rdir, app, hwnd, app_dump, report, out)
+        elif args.latency:
+            failed = editor_latency(args.latency, t, rdir, hwnd, title, app_dump, report, out)
         elif args.soak:
             failed = soak_checks(t, args.soak, app, hwnd, title, app_dump, report)
         elif args.layouts:
@@ -2226,6 +2391,8 @@ def main():
             print(report[-1], flush=True)
         elif args.drag:
             failed = drag_checks(t, hwnd, app_dump, report)
+        elif args.keyboard:
+            failed = keyboard_checks(t, rdir, hwnd, app_dump, report)
         elif args.bindings:
             failed = binding_checks(t, rdir, hwnd, app_dump, report)
         elif args.sync:

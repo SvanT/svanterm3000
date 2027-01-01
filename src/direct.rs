@@ -142,6 +142,12 @@ impl Panes for Direct {
 
     fn key(&mut self, vk: u16, mods: GhosttyMods) -> Option<bool> {
         let (ctrl, shift) = (mods as u32 & GHOSTTY_MODS_CTRL != 0, mods as u32 & GHOSTTY_MODS_SHIFT != 0);
+        if vk == VK_TAB.0 && ctrl {
+            // tmux reads modified BackTab as C-S-Tab, but CSI 9;6u
+            // as C-BTab, which is a different binding.
+            self.out.extend_from_slice(if shift { b"\x1b[1;5Z" } else { b"\x1b[9;5u" });
+            return Some(true);
+        }
         if vk == VK_RETURN.0 && (ctrl || shift) {
             // CSI u, so they survive ssh + tmux to the application; the
             // user's tmux binds these (bind-key -n C-Enter / S-Enter).

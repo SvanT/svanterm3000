@@ -51,7 +51,7 @@ public static class LatencyProbe
     [StructLayout(LayoutKind.Explicit)] struct INPUT { [FieldOffset(0)] public uint type; [FieldOffset(8)] public KEYBDINPUT ki; [FieldOffset(8)] public MOUSEINPUT mi; }
 
     public static string Log = "";
-    static bool posting;
+    static bool posting, translating;
     static IntPtr target;
     static void Say(string s) { Log += s + "\n"; }
 
@@ -83,6 +83,12 @@ public static class LatencyProbe
     {
         if (posting)
         {
+            if (translating)
+            {
+                // Bench UI thread runs TranslateMessage with its own key state.
+                PostMessage(target, 0x8008, new IntPtr(vk), IntPtr.Zero);
+                return;
+            }
             // As WM_CHAR: ',' and Backspace as DEL (what the app sends for
             // it). Not a posted WM_KEYDOWN: the app would read the real
             // keyboard's modifiers with it (Ctrl held elsewhere made it
@@ -127,13 +133,13 @@ public static class LatencyProbe
 
 
     // Returns latencies in ms. title: window title substring.
-    public static double[] Run(string title, int count, bool post = false)
+    public static double[] Run(string title, int count, bool post = false, bool translate = false)
     {
         SetProcessDpiAwarenessContext(new IntPtr(-4)); // per-monitor aware v2: real pixels
         Log = ""; // a previous run in the same session
         IntPtr h = Find(title);
         if (h == IntPtr.Zero) { Say("window not found: " + title); return new double[0]; }
-        posting = post; target = h;
+        posting = post; translating = translate; target = h;
         if (!post && !Focus(h)) { Say("could not focus the window; aborting before typing anything"); return new double[0]; }
 
         RECT cr; GetClientRect(h, out cr);
@@ -141,7 +147,9 @@ public static class LatencyProbe
         // Calibrate: learn which pixels change on their own (a flooding
         // pane, a clock) by watching without typing, then type one char and
         // take the changed pixels that aren't noise as the echo region.
-        var band = new Rectangle(origin.X, origin.Y, Math.Min(cr.R, 900), Math.Min(cr.B, 300));
+        // The editor probe types at the top left. Exclude Neovim's status
+        // line and welcome text, which also change on the first edit.
+        var band = new Rectangle(origin.X, origin.Y, Math.Min(cr.R, translate ? 120 : 900), Math.Min(cr.B, translate ? 64 : 300));
         Thread.Sleep(500); // let a just-focused window settle
         int stride = band.Width * 4, pixels = band.Width * band.Height;
         var noise = new bool[pixels];
