@@ -221,7 +221,9 @@ python -I tools\ctlcheck\check.py --multi              # two client sizes on one
 python -I tools\ctlcheck\check.py --tui                # Neovim, less, fzf and htop
 python -I tools\ctlcheck\check.py --editor             # profile drawing in Neovim
 python -I tools\ctlcheck\check.py --keyboard           # Windows layout and held keys in both tmux modes
+python -I tools\ctlcheck\check.py --mouse              # Neovim, Shift selection and interrupted drags
 python -I tools\ctlcheck\check.py --latency idle       # visible Neovim typing probe
+python -I tools\ctlcheck\check.py --latency second     # flood a second SvanTerm window sharing SSH
 python -I tools\ctlcheck\check.py --input              # keys, pastes, mouse reports and selection
 python -I tools\ctlcheck\check.py --sync               # synchronized panes vs normal tmux
 python -I tools\ctlcheck\check.py --clipboard          # tmux buffers, Neovim and OSC 52
@@ -260,12 +262,19 @@ It compares raw input in normal tmux and control mode and also checks
 expected bytes for keys where both modes share the same translation.
 With a Swedish keyboard layout it includes AltGr, accents and dead keys.
 
+`--mouse` checks Neovim's yank register after dragging across a split,
+scrolls the editor and checks local Shift selections against the text on
+screen. A 240-move drag reports frames, rows redrawn and drawing time.
+It also checks tmux's copy buffer after double and triple clicks on
+wrapped Unicode text and after losing focus or switching tabs mid-drag.
+
 `--latency` opens a visible, topmost test window on DISPLAY1 without
 taking focus. Leave the top left of its client area unobscured. It
 posts 30 virtual keys to the test process and watches the echo pixels.
 Use `ssh` for a plain PTY, `normal` for Neovim under regular tmux, and
 `idle`, `hidden` or `split` for control mode with no load, a flooding
-background window or a flooding visible split. The report in
+background window or a flooding visible split. With `second`, the load
+runs in a separate SvanTerm window sharing the SSH connection. The report in
 `tools/ctlcheck/out/latency-<mode>/` gives median and p95 in milliseconds.
 The round trip runs from SSH write to recognizing the echoed comma,
 including the server and part of the output batch. The screen estimate

@@ -20,6 +20,7 @@ pub fn write(panes: &dyn Panes, path: &str, grid: (u16, u16), cell: (i32, i32)) 
             p["status"] = json!(status);
         }
         p["copy"] = json!(panes.in_copy(id));
+        p["selection"] = json!(panes.term(id)?.selection_text());
         p["scrolled"] = json!(panes.term(id)?.scrolled().0);
         p["left"] = json!(place.x);
         p["top"] = json!(place.y);

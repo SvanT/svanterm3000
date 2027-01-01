@@ -267,7 +267,8 @@ struct App {
     last_chrome: Option<(u16, u16)>,
     // The pane the mouse buttons went down in (drags and releases go to
     // it), and the last motion reported (pane, cell or pixel, buttons).
-    mouse_pane: Option<u32>,
+    // Keep the press geometry for the release if the pane is hidden mid-drag.
+    mouse_pane: Option<(u32, panes::Place)>,
     last_motion: Option<(u32, i32, i32, u8)>,
     // Bench builds: when the mode was switched, until a frame shows the
     // active pane's content (its cursor off the top left), for the trace.
@@ -600,6 +601,9 @@ impl App {
                     #[cfg(feature = "bench")]
                     let t0 = Instant::now();
                     self.panes.feed(&chunk);
+                    if self.buttons != 0 && self.mouse_pane.is_some_and(|(id, _)| self.panes.pane_rect(id).is_none()) {
+                        self.cancel_mouse();
+                    }
                     trace!(parsed(chunk.len(), t0.elapsed()));
                     any = true;
                 }
@@ -817,6 +821,7 @@ impl App {
         if gained {
             self.sync_window(false);
         } else {
+            self.cancel_mouse();
             self.high_surrogate = None;
             self.suppress_char = false;
         }
@@ -837,15 +842,21 @@ impl App {
     // here, as tmux's default mouse bindings pass them on); otherwise the
     // left button selects, a click opens a link and the wheel scrolls.
     // bit: 0 left, 1 middle, 2 right.
-    fn on_button(&mut self, bit: u8, down: bool, x: i32, y: i32) {
+    fn on_button(&mut self, bit: u8, down: bool, x: i32, y: i32, shift: bool) {
         if down {
             self.retry_paste(true);
         }
         if !down && self.buttons & (1 << bit) == 0 {
             return; // already released on capture loss
         }
+        // Windows may coalesce the last move into button-up. Ghostty
+        // extends a local selection on drag, not on release.
+        if !down && bit == 0 && !self.reporting && !self.chrome_drag && self.copy_press.is_none()
+            && self.mouse_pane.is_some() && self.mouse_point != (x, y)
+        {
+            self.on_move(x, y);
+        }
         self.mouse_point = (x, y);
-        let shift = Self::mods() as u32 & GHOSTTY_MODS_SHIFT != 0;
         let (col, row) = self.cell_at(x, y);
         let (cw, ch) = (self.fonts.cell_w, self.fonts.cell_h);
         // Outside the panes (control mode: tabs, borders, pane titles).
@@ -880,8 +891,8 @@ impl App {
         }
         if down {
             if self.buttons == 0 {
-                let hit = self.panes.pane_at(col, row).map(|h| h.0);
-                self.mouse_pane = hit;
+                self.mouse_pane = self.panes.pane_at(col, row);
+                let hit = self.mouse_pane.map(|(id, _)| id);
                 // Shift forces local selection, as in xterm.js.
                 self.reporting = !shift && hit.is_some_and(|id| !self.panes.in_copy(id) && self.panes.term(id).is_some_and(|t| t.mouse_tracking()));
                 if let Some(id) = hit {
@@ -896,7 +907,7 @@ impl App {
                 let _ = unsafe { ReleaseCapture() };
             }
         }
-        let Some(id) = self.mouse_pane else {
+        let Some((id, _)) = self.mouse_pane else {
             self.after_input();
             return;
         };
@@ -920,7 +931,9 @@ impl App {
         // Control mode: the left button works tmux's copy mode, as tmux's
         // default mouse bindings (Shift: the local selection, as always).
         if down && self.buttons == 1 && !shift && self.panes.has_copy_mode() {
-            self.panes.clear_selection(None);
+            if self.panes.clear_selection(None) {
+                self.request_draw();
+            }
             let double = std::time::Duration::from_millis(unsafe { GetDoubleClickTime() } as u64);
             let clicks = match self.last_click {
                 Some((t, pane, at, n)) if pane == id && at == (pc, pr) && t.elapsed() < double && n < 3 => n + 1,
@@ -979,7 +992,7 @@ impl App {
         }
         if redraw {
             self.flush();
-            self.draw(true);
+            self.request_draw();
         } else {
             self.after_input();
         }
@@ -992,10 +1005,13 @@ impl App {
         if held == 0 {
             return;
         }
+        if unsafe { GetCapture() } == self.hwnd {
+            let _ = unsafe { ReleaseCapture() };
+        }
         if self.chrome_drag {
             self.panes.chrome_mouse(panes::ChromeMouse::Cancel, 0, 0);
             self.chrome_drag = false;
-        } else if let Some(id) = self.mouse_pane {
+        } else if let Some((id, _)) = self.mouse_pane {
             if self.reporting {
                 let (x, y) = self.mouse_point;
                 for (i, button) in MOUSE_BUTTONS.into_iter().enumerate() {
@@ -1032,7 +1048,9 @@ impl App {
     // A mouse report to a pane's program, at a window pixel.
     fn pane_report(&mut self, id: u32, action: GhosttyMouseAction, button: Option<GhosttyMouseButton>, x: i32, y: i32) {
         let (cw, ch) = (self.fonts.cell_w, self.fonts.cell_h);
-        let Some(r) = self.panes.pane_rect(id) else { return };
+        let Some(r) = self.panes.pane_rect(id).or_else(|| {
+            self.mouse_pane.filter(|(p, _)| *p == id && action == GhosttyMouseAction_GHOSTTY_MOUSE_ACTION_RELEASE).map(|(_, r)| r)
+        }) else { return };
         let (_, _, px, py) = pane_point(r, x, y, cw, ch);
         let g = ghostty::MouseGeometry { width: r.w as u32 * cw as u32, height: r.h as u32 * ch as u32, cell_w: cw as u32, cell_h: ch as u32 };
         let Some(term) = self.panes.term(id) else { return };
@@ -1091,7 +1109,7 @@ impl App {
         let (cw, ch) = (self.fonts.cell_w, self.fonts.cell_h);
         // The pane a held button went down in, or the one under the mouse.
         let (id, r) = match self.mouse_pane.filter(|_| self.buttons != 0) {
-            Some(id) => match self.panes.pane_rect(id) {
+            Some((id, _)) => match self.panes.pane_rect(id) {
                 Some(r) => (id, r),
                 None => return,
             },
@@ -1136,7 +1154,7 @@ impl App {
                 }
             }
             if redraw {
-                self.draw(true);
+                self.request_draw();
             }
         }
     }
@@ -1374,7 +1392,8 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                     WM_RBUTTONDOWN => (2, true),
                     _ => (2, false),
                 };
-                with_app(&mut |app| app.on_button(bit, down, x, y));
+                // Use Shift as it was at the press, even if released by the next move.
+                with_app(&mut |app| app.on_button(bit, down, x, y, wp.0 & 4 != 0)); // MK_SHIFT
                 LRESULT(0)
             }
             WM_CANCELMODE | WM_CAPTURECHANGED => {
@@ -1965,20 +1984,19 @@ fn mouse_modifiers_and_capture_loss() {
         let mut saved = [0; 256];
         GetKeyboardState(&mut saved).unwrap();
         let mut keys = [0; 256];
-        keys[VK_SHIFT.0 as usize] = 128;
         SetKeyboardState(&keys).unwrap();
-        app.on_button(0, true, 0, 1);
-        app.on_move(4 * app.fonts.cell_w - 1, 1);
-        app.on_button(0, false, 4 * app.fonts.cell_w - 1, 1);
+        // Shift at press, released before the final (coalesced) move.
+        app.on_button(0, true, 0, 1, true);
+        app.on_move(2 * app.fonts.cell_w - 1, 1);
+        app.on_button(0, false, 4 * app.fonts.cell_w - 1, 1, false);
         let selected = app.panes.selection_text();
         let local = commands.try_recv().is_err();
-        keys[VK_SHIFT.0 as usize] = 0;
         keys[VK_CONTROL.0 as usize] = 128;
         SetKeyboardState(&keys).unwrap();
-        app.on_button(0, true, 1, 1);
+        app.on_button(0, true, 1, 1, false);
         let _ = ReleaseCapture();
         app.cancel_mouse();
-        app.on_button(0, false, 1, 1);
+        app.on_button(0, false, 1, 1, false);
         SetKeyboardState(&saved).unwrap();
         DestroyWindow(hwnd).unwrap();
         assert!(local);

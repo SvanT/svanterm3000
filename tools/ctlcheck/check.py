@@ -23,6 +23,7 @@ screen.
     python tools/ctlcheck/check.py --tui
     python tools/ctlcheck/check.py --editor
     python tools/ctlcheck/check.py --keyboard
+    python tools/ctlcheck/check.py --mouse
     python tools/ctlcheck/check.py --latency idle
     python tools/ctlcheck/check.py --prompts
 
@@ -643,6 +644,129 @@ def tui_checks(name, rdir, hwnd, app_dump, report):
     return failed
 
 
+def mouse_checks(t, rdir, hwnd, app_dump, report, out):
+    """Check editor yanks, Shift selections and actual tmux copy buffers."""
+    send = user32.SendMessageW
+    send.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    editor = app_dump()["0"]
+    cw, ch = editor["cell"]
+    failed = 0
+
+    def check(label, got, want):
+        nonlocal failed
+        failed += got != want
+        report.append("same " + label if got == want else f"DIFF {label}: expected {want!r}, got {got!r}")
+        print(report[-1], flush=True)
+
+    def mouse(msg, col, row, shift=False, end=False):
+        x = col*cw + (cw-1 if end else 1)
+        flags = int(msg != 0x202) | (4 if shift else 0)
+        send(hwnd, msg, flags, ((row*ch + ch//2) << 16) | x)
+
+    def drag(row, start, via, end, shift=False):
+        mouse(0x201, start, row, shift)
+        if via is not None:
+            time.sleep(.05)
+            mouse(0x200, via, row)
+            time.sleep(.05)
+        mouse(0x202, end, row, end=True)
+
+    def yank():
+        time.sleep(.1)
+        type_keys(hwnd, 'y:call writefile([@0], "yank")\r')
+        return remote(f"sleep .2; cat {rdir}/yank; : > {rdir}/yank").rstrip("\n")
+
+    check("Neovim mouse enabled", 1002 in editor["modes"], True)
+    drag(1, 7, 11, 11)
+    check("Neovim visual drag", yank(), "alpha")
+    drag(2, 7, 9, 11)
+    check("Neovim release beyond last move", yank(), "alpha")
+    drag(3, 7, 11, editor["w"]+5)
+    # A drag beyond EOL can include the newline (writefile encodes it as NUL).
+    check("Neovim drag across pane border", yank().removesuffix("\0"), "alpha 漢字 omega")
+    check("neighbor receives no drag", remote(f"cat {rdir}/neighbor"), "")
+    before = app_dump()["0"]["cursor"]
+    drag(4, 7, 9, 11, True)
+    check("Shift selection ends at release", app_dump()["0"]["selection"], "alpha")
+    drag(5, 13, None, 16, True)
+    check("Shift selects wide text without motion", app_dump()["0"]["selection"], "漢字")
+    check("Shift leaves editor cursor alone", app_dump()["0"]["cursor"], before)
+    # A fast mouse reports many positions within a cell. Check the final
+    # selection and count actual frames and rows submitted during the drag.
+    with open(os.path.join(out, "present.log")) as log:
+        log.seek(0, os.SEEK_END)
+        mouse(0x201, 0, 6, True)
+        y = 6*ch + ch//2
+        start = time.perf_counter()
+        for i in range(240):
+            send(hwnd, 0x200, 1, (y << 16) | (1 + i*12*cw//240))
+            time.sleep(.001)
+        mouse(0x202, 11, 6, end=True)
+        elapsed = time.perf_counter() - start
+        time.sleep(.1)
+        lines = log.readlines()
+    draws = [line.split() for line in lines if line.startswith("DRAW ")]
+    frames = sum(line.startswith("F ") for line in lines)
+    report.append(f"240 moves in {elapsed*1000:.0f} ms, {frames} frames, {sum(int(d[2]) for d in draws)} rows, "
+                  f"{sum(int(d[1]) for d in draws)/1000:.1f} ms drawing")
+    print(report[-1], flush=True)
+    check("fast local drag", app_dump()["0"]["selection"], "row007 alpha")
+    scroll_wheel(hwnd, -2)
+    time.sleep(.25)
+    after = app_dump()["0"]
+    check("wheel scrolls editor", show(after["rows"][0]).startswith("row007"), True)
+    check("wheel stays outside copy mode", after["copy"], False)
+    scroll_wheel(hwnd, 2)
+    time.sleep(.25)
+    check("wheel returns to first line", show(app_dump()["0"]["rows"][0]).startswith("row001"), True)
+
+    remote(f"{t} new-window -n text 'stty raw -echo; exec cat'")
+    time.sleep(.4)
+    pid, pane = next(iter(app_dump().items()))
+    word = "a"*(pane["w"]-4) + "漢字xyz"
+    gap = "b"*(pane["w"]-3) + "漢"
+    text = f"\r\none 漢字 two\r\n{word}\r\nlast line\r\n{gap}字xyz\r\n{gap} 字xyz\r\n".encode()
+    remote(f"{t} send-keys -t %{pid} -H {text.hex(' ')}")
+    time.sleep(.2)
+    for label, clicks, x, y, expected in [
+        ("Unicode word", 2, 4, 1, "漢字"),
+        ("wrapped word", 2, 1, 3, word),
+        ("wrapped line", 3, 2, 2, word + "\n"),
+        # Native tmux includes the spare cell when a wide glyph wraps.
+        ("wide glyph at edge", 3, 2, 5, gap + " 字xyz\n"),
+        ("literal space at edge", 3, 2, 7, gap + " 字xyz\n"),
+    ]:
+        remote(f"{t} set-buffer untouched")
+        for _ in range(clicks):
+            mouse(0x201, x, y)
+            mouse(0x202, x, y)
+        check(label, remote(f"sleep .45; {t} show-buffer"), expected)
+
+    for label, switch in [("focus loss", False), ("tab switch", True)]:
+        remote(f"{t} set-buffer untouched")
+        mouse(0x201, 0, 4)
+        mouse(0x200, 3, 4)
+        time.sleep(.15)
+        if switch:
+            remote(f"{t} select-window -t @0; sleep .2; {t} select-window -t text")
+            time.sleep(.2)
+        else:
+            send(hwnd, 8, 0, 0)
+            send(hwnd, 7, 0, 0)
+        mouse(0x202, 7, 4)
+        check(f"{label} cancels selection", remote(f"sleep .2; {t} show-buffer"), "untouched")
+        check(f"{label} releases copy mode", app_dump()[pid]["copy"], False)
+    remote(f"{t} select-window -t @0")
+    time.sleep(.3)
+    neighbor = app_dump()["1"]
+    mouse(0x201, neighbor["left"]+1, 2)
+    remote(f"sleep .2; {t} select-window -t text; sleep .2; {t} select-window -t @0")
+    time.sleep(.2)
+    mouse(0x202, neighbor["left"]+5, 2)
+    check("hidden application gets one release", remote(f"sleep .2; cat {rdir}/neighbor"), "\x1b[<0;2;3M\x1b[<0;2;3m")
+    return failed
+
+
 def editor_checks(name, rdir, app, hwnd, app_dump, report, out):
     """Pace real keystrokes, measure local drawing, then check the settled screen."""
     failed = 0
@@ -699,7 +823,7 @@ def editor_latency(mode, t, rdir, hwnd, title, app_dump, report, out):
     if mode != "ssh":
         translated_key(hwnd, ord("I"))
     time.sleep(.4)
-    if mode in ("hidden", "split"):
+    if mode in ("hidden", "split", "second"):
         remote(f"touch {rdir}/go")
     count = 30
     cmd = f"""
@@ -716,11 +840,19 @@ Add-Type -Path ./Probe.cs -ReferencedAssemblies System.Runtime.InteropServices, 
     if len(samples) != count:
         raise RuntimeError(f"expected {count} echoes, got {len(samples)}\n{probe[:400]}")
     times = defaultdict(list)
+    drawing = None
+    other_frames = 0
     with open(os.path.join(out, "present.log")) as log:
         for line in log:
             parts = line.split()
             if parts[0] == "M":
+                if parts[1] == "app-draw":
+                    drawing = int(parts[3])
+                    if drawing != hwnd:
+                        continue
                 times[parts[1]].append(int(parts[2]))
+            elif parts[0] == "F" and drawing != hwnd:
+                other_frames += 1
             elif parts[0] in ("F", "Q", "V"):
                 times[parts[0]].append(int(parts[1]))
     freq = times["Q"][0]
@@ -747,6 +879,10 @@ Add-Type -Path ./Probe.cs -ReferencedAssemblies System.Runtime.InteropServices, 
                                  ("screen estimate", refresh[bisect_right(refresh, seen)]-start)]:
                 stages[label].append(ticks*1000/freq)
     matched = len(stages["frame"])
+    if mode == "second":
+        if other_frames < count:
+            raise RuntimeError(f"second window submitted only {other_frames} frames")
+        report.append(f"second window submitted {other_frames} frames")
     report.append(f"{mode} {hz:.1f} Hz, {matched}/{count} echoes matched, p50/p95 ms")
     for label, values in stages.items():
         if values:
@@ -2106,7 +2242,7 @@ def main():
     ap.add_argument("--lifecycle", action="store_true", help="change panes and windows, reconnect, then continue output")
     ap.add_argument("--tui", action="store_true", help="compare Neovim, less, fzf and htop with tmux")
     ap.add_argument("--editor", action="store_true", help="time Neovim cursor motion, scrolling and paging")
-    ap.add_argument("--latency", choices=("idle", "hidden", "split", "normal", "ssh"), help="measure typing in a visible test window")
+    ap.add_argument("--latency", choices=("idle", "hidden", "split", "second", "normal", "ssh"), help="measure typing in a visible test window")
     ap.add_argument("--resize", action="store_true", help="resize the Windows client with three live panes")
     ap.add_argument("--multi", action="store_true", help="check two differently sized clients on one session")
     ap.add_argument("--input", action="store_true", help="check keys, pastes, mouse reports and selection in tmux panes")
@@ -2115,6 +2251,7 @@ def main():
     ap.add_argument("--drag", action="store_true", help="drag borders, pane titles and tabs")
     ap.add_argument("--bindings", action="store_true", help="compare control-mode bindings with a normal tmux client")
     ap.add_argument("--keyboard", action="store_true", help="compare Windows keyboard translation in both tmux modes")
+    ap.add_argument("--mouse", action="store_true", help="test Neovim mouse input, Shift selection and click gestures")
     ap.add_argument("--status", action="store_true", help="compare window list overflow and tab targets")
     ap.add_argument("--titles", action="store_true", help="check and measure pane title updates across 20 windows")
     ap.add_argument("--pressure", choices=PRODUCERS, help="measure echo latency under output load")
@@ -2169,7 +2306,7 @@ def main():
                 print(f"{state} {scen} {seed} {cols}x{rows}" + ("".join("\n  " + d for d in detail) if state == "DIFF" else ""), flush=True)
         return
     name = f"svbench-ctl{uuid.uuid4().hex[:12]}"
-    mode = next((k for k in ("multi", "input", "sync", "clipboard", "resize", "lifecycle", "drag", "bindings", "status", "titles", "prompts", "tui", "editor", "keyboard") if getattr(args, k)), "")
+    mode = next((k for k in ("multi", "input", "sync", "clipboard", "resize", "lifecycle", "drag", "bindings", "status", "titles", "prompts", "tui", "editor", "keyboard", "mouse") if getattr(args, k)), "")
     if args.pressure:
         mode = "pressure-" + args.pressure
     if args.latency:
@@ -2200,9 +2337,14 @@ def main():
     elif args.latency:
         job = tui_program(rdir, "nvim --clean -i NONE -n")
         remote(f"{t} -f /dev/null new-session -ds cc {job}")
-        if args.latency in ("hidden", "split"):
-            create = "new-window -d" if args.latency == "hidden" else "split-window -dv"
+        if args.latency in ("hidden", "split", "second"):
+            create = {"hidden": "new-window -d", "split": "split-window -dv", "second": "new-session -ds load"}[args.latency]
             remote(f"{t} {create} 'while ! test -f {rdir}/go; do sleep .02; done; timeout 18 base64 /dev/urandom; sleep 60'")
+    elif args.mouse:
+        job = tui_program(rdir, "nvim --clean -i NONE -n -c 'set mouse=a nowrap scrolloff=0' mouse.txt")
+        remote(f"""awk 'BEGIN {{for (i=1;i<=200;i++) printf "row%03d alpha 漢字 omega\\n",i}}' > {rdir}/mouse.txt &&
+{t} -f /dev/null new-session -ds cc {job} && {t} set -g assume-paste-time 0 &&
+{t} split-window -hd -t cc 'stty raw -echo; printf "\\033[?1002h\\033[?1006h"; exec cat > {rdir}/neighbor'""")
     elif args.tui or args.editor:
         job = tui_program(rdir, "nvim --clean -i NONE -n -c 'set number nowrap' demo.py")
         remote(f"""awk 'BEGIN {{for (i=1;i<=5000;i++) printf "value_%04d = (%d + 42) * 3  # example line %d\\n",i,i,i}}' > {rdir}/demo.py &&
@@ -2297,7 +2439,7 @@ def main():
         env["SVSIZE"] = "960x640"
         if args.multi or args.status or args.soak:
             env.update(SVWHOLE="1", SVHIDDEN="1")
-        if args.resize or args.multi or args.drag or args.status or args.soak or args.tui or args.editor or args.latency:
+        if args.resize or args.multi or args.drag or args.status or args.soak or args.tui or args.editor or args.latency or args.mouse:
             user32.SetThreadDpiAwarenessContext(ctypes.c_void_p(-4))
             env["SVPRESENTLOG"] = os.path.join(out, "present.log")
         else:
@@ -2316,7 +2458,9 @@ def main():
         env["SVSIZE"] = "1600x940"
     if args.editor:
         env.update(SVSIZE="2400x1400", SVALLDRAWS="1")
-    if args.drag or args.bindings or args.status or args.prompts or args.clipboard or args.sync or args.titles or args.tui or args.keyboard:
+    if args.mouse:
+        env["SVALLDRAWS"] = "1"
+    if args.drag or args.bindings or args.status or args.prompts or args.clipboard or args.sync or args.titles or args.tui or args.keyboard or args.mouse:
         env.update(SVHIDDEN="1", SVTMUXLOG=os.path.join(out, "tmux.log"))
     command = ["--exec", job] if args.latency == "ssh" else ["--exec", f"{t} -C attach -t cc", "--exec-other", f"{t} attach -t cc", "--control"]
     app = subprocess.Popen([os.path.abspath(args.exe), *command, "--title", title], env=env, cwd=out, startupinfo=si)
@@ -2337,7 +2481,7 @@ def main():
         def app_dump(window=hwnd):
             if os.path.exists(dump):
                 os.remove(dump)
-            if traced or args.tui:
+            if traced or args.tui or args.mouse:
                 # Read only after Windows has finished replacing the file.
                 user32.SendMessageW(wintypes.HWND(window), WM_APP_DUMP_PANES, 0, 0)
             else:
@@ -2351,10 +2495,40 @@ def main():
 
         if args.tui:
             failed = tui_checks(name, rdir, hwnd, app_dump, report)
+        elif args.mouse:
+            failed = mouse_checks(t, rdir, hwnd, app_dump, report, out)
         elif args.editor:
             failed = editor_checks(name, rdir, app, hwnd, app_dump, report, out)
         elif args.latency:
-            failed = editor_latency(args.latency, t, rdir, hwnd, title, app_dump, report, out)
+            other = None
+            try:
+                if args.latency == "second":
+                    clients = f"{t} list-clients -F '#{{client_name}}'"
+                    first = remote(clients).strip()
+                    other = second_window(hwnd, title)
+                    for _ in range(20):
+                        added = set(remote(clients).splitlines()) - {first}
+                        if added:
+                            break
+                        time.sleep(.1)
+                    second, = added
+                    remote(f"{t} switch-client -c {shlex.quote(second)} -t load")
+                    time.sleep(.4)
+                    if "1" not in app_dump(other) or "0" not in app_dump():
+                        raise RuntimeError("test windows did not attach to separate sessions")
+                    # The probe finds its target by title. Both windows start
+                    # with the same title and position, so separate them.
+                    rect = wintypes.RECT()
+                    user32.GetWindowRect(wintypes.HWND(hwnd), ctypes.byref(rect))
+                    if not user32.SetWindowPos(wintypes.HWND(other), None, rect.left-960, rect.top, 0, 0, 0x15):
+                        raise ctypes.WinError()
+                    title += "-editor"
+                    if not user32.SetWindowTextW(wintypes.HWND(hwnd), title):
+                        raise ctypes.WinError()
+                failed = editor_latency(args.latency, t, rdir, hwnd, title, app_dump, report, out)
+            finally:
+                if other:
+                    user32.PostMessageW(other, WM_CLOSE, 0, 0)
         elif args.soak:
             failed = soak_checks(t, args.soak, app, hwnd, title, app_dump, report)
         elif args.layouts:
