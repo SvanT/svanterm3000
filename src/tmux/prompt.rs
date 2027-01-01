@@ -10,6 +10,7 @@ use super::style::{self, Cell, Style};
 pub(super) enum Input {
     Key(String),
     Paste(String),
+    Upload(Box<dyn FnOnce(u32)>),
 }
 
 impl Prompt {
@@ -183,6 +184,7 @@ impl Client {
             match event {
                 Input::Key(k) => self.key_name(&k),
                 Input::Paste(text) => self.paste(&text),
+                Input::Upload(start) => self.upload_target(start),
             }
         }
     }

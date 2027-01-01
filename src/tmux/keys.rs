@@ -460,6 +460,33 @@ mod tests {
     }
 
     #[test]
+    fn upload_target_is_resolved_between_switches_and_dropped_on_reconnect() {
+        let mut c = Client::new(0, 80, 24, (8, 16), std::rc::Rc::new(|_| {}));
+        c.reply(Req::Windows, false, b"@0 1 %1 abcd,21x6,0,0{10x6,0,0,1,10x6,11,0,2}\n".to_vec());
+        c.reqs.clear();
+        c.take_out();
+        let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let target = || {
+            let seen = seen.clone();
+            Box::new(move |id| seen.borrow_mut().push(id))
+        };
+        c.upload_target(target());
+        assert!(c.take_out().is_empty());
+        c.select(2);
+        c.upload_target(target());
+        c.feed(b"%begin 1 1 1\n%end 1 1 1\n");
+        c.upload_target(target());
+        assert_eq!(*seen.borrow(), [1]);
+        c.feed(b"%begin 1 2 1\n%2\n%end 1 2 1\n%begin 1 3 1\n%2\n%end 1 3 1\n");
+        assert_eq!(*seen.borrow(), [1, 2, 2]);
+        c.select(2);
+        c.upload_target(target());
+        c.started();
+        assert!(!c.reqs.iter().any(|req| matches!(req, Req::UploadTarget(_))));
+        assert_eq!(*seen.borrow(), [1, 2, 2]);
+    }
+
+    #[test]
     fn upload_paste_keeps_original_target_and_cleans_up_on_error() {
         let mut c = Client::new(0, 80, 24, (8, 16), std::rc::Rc::new(|_| {}));
         c.paste_uploaded(17, "/tmp/test ");

@@ -31,31 +31,45 @@ pub(super) async fn upload(handle: Arc<Handle>, bulk: Bulk, upload: Upload, owne
     let mut paths = Vec::new();
     let result: Result<(), String> = async {
         sftp.set_metadata(&dir, private).await.map_err(|e| e.to_string())?;
-        let mut create = async |name: String| {
+        let create = async |name: String| {
             connected()?;
             let path = format!("{dir}/{name}");
             let mut attrs = FileAttributes::empty();
             attrs.permissions = Some(0o600);
             let flags = OpenFlags::CREATE | OpenFlags::WRITE | OpenFlags::EXCLUDE;
             let file = sftp.open_with_flags_and_attributes(&path, flags, attrs).await.map_err(|e| e.to_string())?;
-            paths.push(path);
-            Ok::<_, String>(file)
+            Ok::<_, String>((path, file))
         };
         match upload {
             Upload::Files(files) => {
                 let mut names = std::collections::HashSet::new();
-                let mut buf = vec![0; CHUNK];
-                for file in files {
-                    let name = upload_name(&file, &mut names)?;
-                    let mut src = tokio::fs::File::open(&file).await.map_err(|e| format!("{name}: {e}"))?;
-                    let mut dst = create(name).await?;
+                let copy = async |file: &std::path::Path, name: String, created: &mut Option<String>| {
+                    let mut src = tokio::fs::File::open(file).await.map_err(|e| format!("{name}: {e}"))?;
+                    let (path, mut dst) = create(name).await?;
+                    *created = Some(path);
+                    let mut buf = vec![0; CHUNK];
                     loop {
                         connected()?;
                         let n = src.read(&mut buf).await.map_err(|e| e.to_string())?;
                         if n == 0 { break; }
                         dst.write_all(&buf[..n]).await.map_err(|e| e.to_string())?;
                     }
-                    dst.shutdown().await.map_err(|e| e.to_string())?;
+                    dst.shutdown().await.map_err(|e| e.to_string())
+                };
+                // Overlap small files' open/write/close round trips. Finish
+                // the batch even on failure so cleanup knows every path we
+                // created, and keep paths in clipboard order.
+                for batch in files.chunks(4) {
+                    let mut created = vec![None; batch.len()];
+                    let mut tasks = Vec::new();
+                    for (file, slot) in batch.iter().zip(&mut created) {
+                        tasks.push(copy(file, upload_name(file, &mut names)?, slot));
+                    }
+                    let results = futures_util::future::join_all(tasks).await;
+                    paths.extend(created.into_iter().flatten());
+                    for result in results {
+                        result?;
+                    }
                 }
             }
             Upload::Image(image) => {
@@ -65,7 +79,8 @@ pub(super) async fn upload(handle: Arc<Handle>, bulk: Bulk, upload: Upload, owne
                     Image::Dib(bytes) => tokio::task::spawn_blocking(move || dib_to_png(&bytes)).await
                         .map_err(|e| e.to_string())?.ok_or("unsupported clipboard bitmap")?,
                 };
-                let mut dst = create(format!("pasted-{ms}-0.png")).await?;
+                let (path, mut dst) = create(format!("pasted-{ms}-0.png")).await?;
+                paths.push(path);
                 for chunk in png.chunks(CHUNK) {
                     connected()?;
                     dst.write_all(chunk).await.map_err(|e| e.to_string())?;

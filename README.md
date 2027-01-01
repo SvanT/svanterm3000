@@ -124,6 +124,8 @@ try {
     python -I tools\ctlcheck\sshcheck.py --pressure --via $via
     python -I tools\ctlcheck\sshcheck.py --tmux-latency --via $via
     python -I tools\ctlcheck\sshcheck.py --ordering --via $via
+    python -I tools\ctlcheck\sshcheck.py --uploads --via $via
+    python -I tools\ctlcheck\sshcheck.py --upload-profile --via $via
 } finally { [Shaper]::Stop() }
 ```
 
@@ -135,6 +137,15 @@ beside a busy split. Times end when SvanTerm handles the reply or applies
 the snapshot. `--ordering` compares rapid switches followed by copy mode,
 rename and confirmation commands with a normal tmux client. Omit `--via`
 to run these tests on the normal link.
+
+`--uploads` checks overlapping screenshot pastes during pane switches,
+cleanup after a missing file and reconnect during an upload. `--upload-profile`
+times a 16 MiB file and twelve 4 KiB files, samples private memory and
+keystroke echoes, and checks file contents and order with `sha256sum`.
+Both use generated inputs and SFTP on the configured host. The bitmap
+test reads a local file in place of the Windows clipboard. To time the
+memory copy and PNG conversion alone, run
+`cargo test --release --locked screenshot_cost -- --ignored --nocapture`.
 
 Run `cargo test --release --locked text_paste_cost -- --ignored --nocapture`
 to measure the UI work for a 4 MiB text paste. It decodes synthetic Windows
@@ -148,8 +159,11 @@ pastes the remote paths. Dropping files onto the window works too. Each
 upload gets its own directory under `/tmp`. Names are sanitized for the
 shell and duplicates get a suffix such as `-2` before the extension.
 
-In tmux control mode, the paths go to the pane that was active when the
-upload started, even if you switch panes. Closing the window or ending
+In tmux control mode, a switch immediately before a paste selects its
+destination. Later switches leave it there. Overlapping uploads paste
+their paths in the order you requested them, independently for each pane
+in a window. A batch transfers up to four files at a time and keeps the
+clipboard order. Closing the window or ending
 its shell cancels outstanding transfers. SvanTerm tries to remove partial
 uploads while the connection is available. If a file fails, it skips the
 entire paste and shows the error in the title bar for six seconds.

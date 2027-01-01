@@ -199,6 +199,10 @@ impl Panes for Direct {
         self.term.encode_paste(&mut data, &mut self.out);
     }
 
+    fn upload_target(&mut self, start: Box<dyn FnOnce(u32)>) {
+        start(0);
+    }
+
     fn paste_uploaded(&mut self, _pane: u32, paths: &str) {
         self.paste(paths);
     }

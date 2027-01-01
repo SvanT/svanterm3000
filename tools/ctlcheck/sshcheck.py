@@ -1,14 +1,17 @@
 """Live SSH regression checks and startup timings for a Windows bench build."""
 import argparse
 import ctypes
+import hashlib
 import json
 import os
+import re
 import select
 import shlex
 import shutil
 import socket
 import socketserver
 import statistics
+import struct
 import subprocess
 import tempfile
 import threading
@@ -32,8 +35,8 @@ def post(hwnd, msg, key=0, mods=0):
         raise ctypes.WinError(ctypes.get_last_error())
 
 
-def wait(what, test):
-    end = time.monotonic() + 12
+def wait(what, test, timeout=12):
+    end = time.monotonic() + timeout
     while time.monotonic() < end:
         if result := test():
             return result
@@ -135,8 +138,14 @@ class App:
     def count(self, name):
         return sum(k == name for k, _ in self.events())
 
+    def memory(self):
+        mem = (ctypes.c_size_t * 10)()
+        if not ctypes.windll.psapi.GetProcessMemoryInfo(w.HANDLE(self.proc._handle), mem, ctypes.sizeof(mem)):
+            raise ctypes.WinError()
+        return mem[-1] / (1 << 20)
+
     @contextmanager
-    def launch(self, hold=False, direct=None, **ports):
+    def launch(self, hold=False, direct=None, files=None, dib=None, **ports):
         self.log.unlink(missing_ok=True)
         (self.path / "config.json").write_text(json.dumps(dict(sshHost=self.host, **ports)), encoding="utf-8")
         with socketserver.ThreadingTCPServer(("127.0.0.1", 0), Relay) as relay:
@@ -147,14 +156,16 @@ class App:
             threading.Thread(target=relay.serve_forever, args=(.05,), daemon=True).start()
             env = dict(os.environ, SVMONITOR="DISPLAY1", SVHIDDEN="1", SVNOCLIPBOARD="1",
                        SVSIZE="1600x960", SVCONNECT=f"127.0.0.1:{relay.server_address[1]}",
-                       SVPANEDUMP=str(self.path / "panes.json"), SVPRESENTLOG=str(self.log),
-                       SVCLIPFILES=str(self.path / (self.name + ".bin")))
+                       SVPANEDUMP=str(self.path / "panes.json"), SVPRESENTLOG=str(self.log))
             args = [self.path / "svanterm3000.exe", "--control", "--exec", self.tm + " -C attach -t e",
                     "--exec-other", self.tm + " attach -t e", "--title", "SVTEST-" + self.name]
             if direct:
-                del env["SVCLIPFILES"]
                 env["SVCLIPTEXTFILE"] = str(self.path / "paste.txt")
                 args = [args[0], "--exec", direct, *args[-2:]]
+            elif dib:
+                env["SVCLIPDIB"] = str(dib)
+            else:
+                env["SVCLIPFILES"] = os.pathsep.join(map(str, files or [self.path / (self.name + ".bin")]))
             self.start = now()
             self.proc = subprocess.Popen(args, cwd=self.path, env=env)
             try:
@@ -288,7 +299,7 @@ print(s.makefile('rb').read().decode())
                 remote.kill()
 
 
-def cancel_upload(app):
+def cancel_upload(app, disconnect=False):
     path = app.path / (app.name + ".bin")
     length = 64 * 1024 * 1024
     with path.open("wb") as file:
@@ -298,19 +309,137 @@ def cancel_upload(app):
         with app.launch() as relay:
             app.ready()
             relay.slow = True
-            post(app.hwnd, KEY, ord("V"), 2)
-            post(app.hwnd, CHAR, 22)
+            upload_paste(app)
             size = wait("in-flight upload", lambda: int(app.remote(probe) or 0))
             check(0 < size < length, "partial SFTP file exists")
-            post(app.hwnd, SWITCH)
+            if disconnect:
+                relay.attempts[-1][1].shutdown(socket.SHUT_RDWR)
+            else:
+                post(app.hwnd, SWITCH)
             relay.slow = False
-            app.ready(1)
-            check(not app.remote(probe), "mode switch removes partial file")
+            wait("new shell during upload", lambda: app.count("shell-started") == 2)
+            app.ready(2 if disconnect else 1)
+            if not disconnect:
+                check(not app.remote(probe), "mode switch removes partial file")
+            post(app.hwnd, CHAR, ord("!"))
+            wait("working shell after upload interruption", lambda: "!" in "".join(app.panes(app.hwnd)))
             check(path.name not in "".join(app.panes(app.hwnd)), "no stale paste in new shell")
     finally:
         app.remote(f'for f in /tmp/upload-????????/{path.name}; do '
                    'd=$(dirname "$f"); if [ -f "$f" ] && [ ! -L "$d" ]; then '
                    'rm -f -- "$f" && rmdir -- "$d"; fi; done')
+
+
+def upload_paste(app):
+    start = now()
+    USER.SendMessageW(app.hwnd, KEY, ord("V"), 2)
+    USER.SendMessageW(app.hwnd, CHAR, 22, 0)
+    return now() - start
+
+
+def screenshot(path, w, h):
+    # Opaque 32-bit Windows bitmap with blocks of colour, like screenshot_cost.
+    with path.open("wb") as file:
+        file.write(struct.pack("<IiiHH24x", 40, w, h, 1, 32))
+        for y in range(0, h, 16):
+            row = b"".join(bytes((v, v // 2, v, 0)) * 16
+                           for v in ((x // 16 ^ y // 8) % 256 for x in range(0, w, 16)))
+            file.write(row[:4*w] * min(16, h-y))
+
+
+def upload_screenshots(app):
+    dib = app.path / "shot.dib"
+    screenshot(dib, 3840, 2160)
+    paths = {}
+    with app.launch(dib=dib):
+        app.ready()
+        def switch():
+            for c in "\x02o":
+                USER.SendMessageW(app.hwnd, CHAR, ord(c), 0)
+
+        def received():
+            for pane in app.dump(app.hwnd):
+                text = "".join(cell[0] for row in pane["rows"] for cell in row)
+                for path in re.findall(r"/tmp/upload-[0-9a-f]{8}/pasted-\d+-0\.png", text):
+                    paths[path] = pane["id"]
+            return len(paths) == 2
+
+        try:
+            switch()
+            start = now()
+            blocked = upload_paste(app)
+            screenshot(dib, 2, 2)
+            upload_paste(app)
+            switch()
+            wait("both screenshot paths", received)
+            print(f"4K + tiny screenshot: UI {blocked:.1f} ms, both pasted {now()-start:.0f} ms", flush=True)
+            sizes = app.remote("python3 -c " + shlex.quote(
+                "import sys,struct\nfor p in sys.argv[1:]: print(*struct.unpack('>II',open(p,'rb').read(24)[16:24]))")
+                + " " + " ".join(paths)).splitlines()
+            print("pane ids", list(paths.values()), "PNG dimensions", sizes, flush=True)
+            check(list(paths.values()) == [1, 1], "uploads target the pane selected at paste time")
+            check(sizes == ["3840 2160", "2 2"], "screenshot paths arrive in paste order")
+        finally:
+            if paths:
+                app.remote(" && ".join(f"rm -f -- {p} && rmdir -- {p.rsplit('/',1)[0]}" for p in paths))
+
+
+def failed_batch(app):
+    files = [app.path / f"{app.name}-{i}.bin" for i in range(3)]
+    files[0].write_bytes(b"first")
+    files[2].write_bytes(b"last")
+    with app.launch(files=files):
+        app.ready()
+        upload_paste(app)
+        def failed():
+            title = ctypes.create_unicode_buffer(512)
+            USER.GetWindowTextW(w.HWND(app.hwnd), title, len(title))
+            return files[1].name in title.value
+        wait("missing file reported", failed)
+        check(app.name not in "".join(app.panes(app.hwnd)), "failed batch pastes no paths")
+        probe = f"stat -c %s /tmp/upload-????????/{app.name}-?.bin 2>/dev/null || true"
+        check(not app.remote(probe), "failed batch removes files created by its other transfers")
+
+
+def upload_profile(app):
+    for count, size in [(1, 16 << 20), (12, 4096)]:
+        token = app.name[-12:] + f"-{count}-"
+        files = [app.path / f"{token}{i}.bin" for i in range(count)]
+        for path in files:
+            path.write_bytes(os.urandom(size))
+        with app.launch(files=files):
+            app.ready()
+            time.sleep(3)  # let the renderer warm up before sampling memory
+            before = peak = app.memory()
+            echoes = []
+            start = now()
+            blocked = upload_paste(app)
+
+            def received():
+                nonlocal peak
+                peak = max(peak, app.memory())
+                text = "".join(app.panes(app.hwnd))
+                paths = re.findall(r"/tmp/upload-[0-9a-f]{8}/" + token + r"\d+\.bin", text)
+                if len(paths) == count:
+                    return paths
+                t = now()
+                post(app.hwnd, CHAR, ord(","))
+                tick = wait("typing during upload", lambda: next(
+                    (at for k, at in app.events() if k == "arrived" and at >= t), None))
+                echoes.append(tick - t)
+
+            paths = wait("uploaded file paths", received, 45)
+            elapsed = now() - start
+            print(f"{count} x {size} bytes: UI {blocked:.1f} ms, paths {elapsed:.0f} ms, "
+                  f"{count*size/elapsed/1000:.2f} MB/s, private +{peak-before:.1f} MiB, "
+                  f"echo median/max {statistics.median(echoes):.1f}/{max(echoes):.1f} ms", flush=True)
+            names = " ".join(paths)
+            try:
+                hashes = app.remote("sha256sum -- " + names)
+                check([line.split()[0] for line in hashes.splitlines()] ==
+                      [hashlib.sha256(p.read_bytes()).hexdigest() for p in files], "file contents and path order")
+            finally:
+                app.remote(f"rm -f -- {names} && rmdir -- {paths[0].rsplit('/',1)[0]}")
 
 
 def pressure(app):
@@ -336,12 +465,6 @@ while c := os.read(0, 1):
     assert os.read(0, 1) == b'!'
     os.write(1, b'COMPLETE')
 """
-    def memory():
-        mem = (ctypes.c_size_t * 10)()
-        if not ctypes.windll.psapi.GetProcessMemoryInfo(w.HANDLE(app.proc._handle), mem, ctypes.sizeof(mem)):
-            raise ctypes.WinError()
-        return mem[-1] / (1 << 20)
-
     def paste():
         # A posted WM_CHAR can overtake a posted bench key.
         USER.SendMessageW(app.hwnd, KEY, ord("V"), 2)
@@ -360,11 +483,11 @@ while c := os.read(0, 1):
             post(hwnd, CHAR, ord("w"))
             wait("warm echo", lambda: seen(hwnd, "w"))
         time.sleep(3)
-        before = memory()
+        before = app.memory()
         start = now()
         paste()
         time.sleep(.12)
-        during = memory()
+        during = app.memory()
         echoes = []
         progress = None
         for _ in range(8):
@@ -385,14 +508,14 @@ while c := os.read(0, 1):
         complete = now() - start
         time.sleep(.5)
         print(f"4 MiB paste: progress {progress:.0f} ms, complete {complete:.0f} ms, "
-              f"other window echo ms {echoes}, private MiB {before:.1f} -> {during:.1f} -> {memory():.1f}", flush=True)
+              f"other window echo ms {echoes}, private MiB {before:.1f} -> {during:.1f} -> {app.memory():.1f}", flush=True)
         check(len(relay.attempts) == 1, "two windows share one connection through a large paste")
         check(seen(other, "," * 8), "typing during paste arrives in the other window")
         for i in range(2, 5):
             paste()
             wait("repeat paste", lambda: "".join(app.panes(app.hwnd)).count("COMPLETE") == i)
             time.sleep(.3)
-            print(f"paste {i}: {memory():.1f} MiB", flush=True)
+            print(f"paste {i}: {app.memory():.1f} MiB", flush=True)
         relay.stalled = True
         stalled = now()
         paste()
@@ -581,6 +704,8 @@ def main():
     parser.add_argument("--pressure", action="store_true", help="test a blocked paste, another window and a stalled link")
     parser.add_argument("--tmux-latency", action="store_true", help="time pane and window switches, resize, history and typing")
     parser.add_argument("--ordering", action="store_true", help="compare rapid switch and command sequences with native tmux")
+    parser.add_argument("--uploads", action="store_true", help="check upload targets, order and contents")
+    parser.add_argument("--upload-profile", action="store_true", help="time single and multi-file uploads and typing")
     parser.add_argument("--via", type=int, help="forward the test SSH connection through a localhost shaper port")
     args = parser.parse_args()
     if args.profile is not None and args.profile < 1:
@@ -600,7 +725,13 @@ def main():
         cat = "'stty raw -echo; printf READY; exec cat'"
         try:
             app.remote(f"{app.tm} -f /dev/null new-session -d -s e {cat} && {app.tm} split-window -hd -t %0 {cat}")
-            if args.ordering:
+            if args.uploads:
+                upload_screenshots(app)
+                failed_batch(app)
+                cancel_upload(app, disconnect=True)
+            elif args.upload_profile:
+                upload_profile(app)
+            elif args.ordering:
                 ordering(app)
             elif args.tmux_latency:
                 tmux_latency(app)

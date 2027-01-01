@@ -688,6 +688,7 @@ async fn shell(
         Some(())
     };
     let write = async {
+        let mut last_upload = HashMap::<u32, tokio::task::JoinHandle<()>>::new();
         loop {
             let cmd = recv_for(rx, generation, control).await;
             match cmd.filter(|_| !events.is_closed()) {
@@ -724,13 +725,21 @@ async fn shell(
                     let (handle, bulk) = (handle.clone(), bulk.clone());
                     let (events, wake) = (events.clone(), wake.clone());
                     let owner = Arc::downgrade(&session);
-                    tokio::spawn(async move {
+                    // Transfer concurrently, but deliver paths to each pane
+                    // in paste order. Other panes never wait on this one.
+                    last_upload.retain(|_, task| !task.is_finished());
+                    let previous = last_upload.remove(&target.pane);
+                    let task = tokio::spawn(async move {
                         let result = upload(handle, bulk, files, owner).await;
                         drop(active);
+                        if let Some(task) = previous {
+                            let _ = task.await;
+                        }
                         if events.send(Event::Uploaded(target, result)).await.is_ok() {
                             wake();
                         }
                     });
+                    last_upload.insert(target.pane, task);
                 }
                 None => break,
             }

@@ -179,6 +179,7 @@ enum Req {
     ClipCopy,
     MaySwitch,
     ResumeKeys,
+    UploadTarget(Box<dyn FnOnce(u32)>),
     Repeat,
     SetPaste(String),
     Paste(String),
@@ -884,6 +885,14 @@ impl Client {
             Req::Ignore | Req::MaySwitch => {}
             Req::ResumeKeys => {
                 if error { self.after_switch.clear(); }
+            }
+            Req::UploadTarget(start) => {
+                if !error && let Some(id) = proto::pane_id(&text()) {
+                    start(id);
+                } else {
+                    self.message = Some("Upload failed: no target pane".into());
+                    self.rebuild_decor();
+                }
             }
             Req::TabCommands(remaining) => {
                 // if -F replies first, then either each command (until an
@@ -1607,6 +1616,20 @@ impl Panes for Client {
             self.active_pane()
         };
         self.paste_buffer(text, pane, true);
+    }
+
+    fn upload_target(&mut self, start: Box<dyn FnOnce(u32)>) {
+        if !self.after_switch.is_empty() {
+            self.after_switch.push(prompt::Input::Upload(start));
+        } else if let Some(id) = self.active_pane() && !self.switch_pending()
+            && !self.reqs.iter().any(|r| matches!(r, Req::UploadTarget(_)))
+        {
+            start(id);
+        } else {
+            // Ask in command order. A later switch may already be visible
+            // by the time we process the reply.
+            self.send("display-message -p '#{pane_id}'", Req::UploadTarget(start));
+        }
     }
 
     fn paste_uploaded(&mut self, pane: u32, paths: &str) {

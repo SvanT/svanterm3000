@@ -752,13 +752,17 @@ impl App {
         }
     }
 
-    fn upload(&self, upload: ssh::Upload) {
-        let Some(pane) = self.panes.active_pane().filter(|_| self.generation.get() != 0) else {
+    fn upload(&mut self, upload: ssh::Upload) {
+        let generation = self.generation.get();
+        if generation == 0 {
             self.upload_error("not connected to a pane");
             return;
-        };
-        let target = ssh::UploadTarget { generation: self.generation.get(), pane };
-        self.ssh.send(ssh::Command::Upload(self.id, target, upload));
+        }
+        let (ssh, id) = (self.ssh.clone(), self.id);
+        self.panes.upload_target(Box::new(move |pane| {
+            ssh.send(ssh::Command::Upload(id, ssh::UploadTarget { generation, pane }, upload));
+        }));
+        self.flush();
     }
 
     // The following keys belong to the same target as the paste. Drop
