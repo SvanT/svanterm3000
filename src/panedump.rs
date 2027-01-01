@@ -4,11 +4,11 @@
 // window gets WM_APP_DUMP_PANES, to the file SVPANEDUMP names (through a
 // temporary file, so a reader never sees half of one).
 use crate::ghostty::bindings::*;
-use crate::panes::Panes;
 use serde_json::{Value, json};
 use std::ffi::c_void;
 
-pub fn write(panes: &dyn Panes, path: &str, grid: (u16, u16), cell: (i32, i32)) {
+pub fn write(app: &crate::App, path: &str) {
+    let panes = app.panes.as_ref();
     let out = panes.shown().into_iter().filter_map(|id| {
         let place = panes.pane_rect(id)?;
         let mut p = pane(id, panes.term(id)?);
@@ -24,8 +24,9 @@ pub fn write(panes: &dyn Panes, path: &str, grid: (u16, u16), cell: (i32, i32)) 
         p["scrolled"] = json!(panes.term(id)?.scrolled().0);
         p["left"] = json!(place.x);
         p["top"] = json!(place.y);
-        p["grid"] = json!(grid);
-        p["cell"] = json!(cell);
+        p["grid"] = json!([app.cols, app.rows]);
+        p["cell"] = json!([app.fonts.cell_w, app.fonts.cell_h]);
+        p["display"] = json!([app.renderer.w, app.renderer.h, app.fonts.dpi, app.frame.as_secs_f64().recip().round() as u32]);
         p["view"] = json!([place.view.x, place.view.y, place.view.w, place.view.h]);
         Some(p)
     }).collect();

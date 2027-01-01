@@ -340,14 +340,20 @@ It moves a flooding pane between windows, switches while zoomed and
 checks fresh output after breaking out and rejoining a pane during detach.
 See `tools/ctlcheck/out/lifecycle/report.txt`.
 
-`--resize` grows the Windows client, shrinks and enlarges it in 80 steps
-each way, then restores its original size. It compares all three panes
-with tmux after each drag, including wrapped output and an alternate
-screen. It also checks the shell and cursor after leaving the smaller
-editor pane. See `tools/ctlcheck/out/resize/report.txt` and `present.log`
-in the same directory. Count `tmux-size`, `tmux-seed` and `pane-ready`
-to compare requested layouts, requested snapshots and applied snapshots.
-`gpu-buffer` and `gpu-cells` mark presentation and cell buffer allocations.
+`--resize` shrinks and enlarges a cloaked Windows client in 80 steps each
+way and repeats the drag with scrolling output. It compares three panes
+with tmux, including wrapped text, an alternate screen and the shell
+after leaving the editor. It moves the window to each attached display,
+checks client pixels, DPI, grid size and mouse targeting, then times the
+first frame submitted after restoring a minimized window. It also sends
+resume and display change messages to the test window during a tmux
+reconnect. The machine stays awake and display settings stay unchanged.
+
+`tools/ctlcheck/out/resize/report.txt` gives draw times and counts of GPU
+buffer allocations, font rebuilds, tmux resizes and pane captures. See
+`present.log` in the same directory for individual events. Compare
+`tmux-size`, `tmux-seed` and `pane-ready` for requested layouts, requested
+snapshots and applied snapshots.
 
 `--multi` opens two cloaked windows in one process on the same session.
 It checks the sizes reported by tmux, the visible part of each split,

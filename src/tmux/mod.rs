@@ -1270,7 +1270,13 @@ impl Panes for Client {
 
     /// The window is now `cols` x `rows` cells (the status line included).
     fn resize(&mut self, cols: u16, rows: u16, cell: (u32, u32)) {
-        self.cell = cell;
+        if self.cell != cell {
+            // A DPI change can leave the grid and tmux layout identical.
+            self.cell = cell;
+            for p in self.panes.values_mut() {
+                p.term.resize(p.size.0, p.size.1, cell.0, cell.1);
+            }
+        }
         if (cols, rows) == (self.cols, self.rows) {
             return;
         }

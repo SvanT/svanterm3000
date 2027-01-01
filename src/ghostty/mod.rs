@@ -222,6 +222,16 @@ impl Terminal {
         (cols, rows)
     }
 
+    #[cfg(test)]
+    pub fn pixels(&self) -> (u32, u32) {
+        let (mut w, mut h) = (0u32, 0u32);
+        unsafe {
+            ghostty_terminal_get(self.raw, GhosttyTerminalData_GHOSTTY_TERMINAL_DATA_WIDTH_PX, &mut w as *mut _ as *mut c_void);
+            ghostty_terminal_get(self.raw, GhosttyTerminalData_GHOSTTY_TERMINAL_DATA_HEIGHT_PX, &mut h as *mut _ as *mut c_void);
+        }
+        (w, h)
+    }
+
     /// Where the cursor is: column and row of the active area.
     pub fn cursor(&self) -> (u16, u16) {
         let (mut x, mut y) = (0u16, 0u16);
@@ -880,6 +890,17 @@ mod tests {
         }
         assert_eq!(&*copied.borrow(), &["héllo"]);
         assert!(reply.borrow().starts_with(b"\x1b]52;c;aMOpbGxv"), "{:?}", reply.borrow());
+    }
+
+    #[test]
+    fn direct_cell_pixels_before_first_resize() {
+        use crate::panes::Panes;
+        let mut d = crate::direct::Direct::new(term(20, 6), 20, 6, (8, 16));
+        d.started();
+        assert_eq!(d.term(0).unwrap().pixels(), (160, 96));
+        d.resize(20, 6, (12, 24));
+        d.started();
+        assert_eq!(d.term(0).unwrap().pixels(), (240, 144));
     }
 
     #[test]

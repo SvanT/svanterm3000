@@ -1358,8 +1358,9 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 BeginPaint(hwnd, &mut ps);
                 let _ = EndPaint(hwnd, &ps);
                 with_app(&mut |app| {
-                    app.sync_window(false);
-                    app.draw(true);
+                    if app.sync_window(false) || app.renderer.needs_paint() {
+                        app.draw(true);
+                    }
                 });
                 LRESULT(0)
             }
@@ -1574,7 +1575,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             #[cfg(feature = "bench")]
             WM_APP_DUMP_PANES => {
                 if let Ok(path) = std::env::var("SVPANEDUMP") {
-                    with_app(&mut |app| panedump::write(app.panes.as_ref(), &path, (app.cols, app.rows), (app.fonts.cell_w, app.fonts.cell_h)));
+                    with_app(&mut |app| panedump::write(app, &path));
                 }
                 LRESULT(0)
             }

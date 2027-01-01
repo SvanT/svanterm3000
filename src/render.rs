@@ -384,6 +384,13 @@ impl Renderer {
         }
     }
 
+    /// DirectComposition retains the frame already drawn on WM_SIZE.
+    /// GDI needs the exposed area painted, and a failed present uses
+    /// WM_PAINT to recover the device even if there's no more output.
+    pub fn needs_paint(&mut self) -> bool {
+        self.on_screen.is_empty() || self.gpu.as_mut().is_none_or(|g| g.lost())
+    }
+
     /// Whether a frame can be shown now without waiting for a free buffer
     /// (GPU renderer; GDI always can).
     pub fn ready(&mut self) -> bool {

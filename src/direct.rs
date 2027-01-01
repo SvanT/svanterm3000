@@ -20,7 +20,8 @@ pub struct Direct {
 }
 
 impl Direct {
-    pub fn new(term: Terminal, cols: u16, rows: u16, cell: (u32, u32)) -> Direct {
+    pub fn new(mut term: Terminal, cols: u16, rows: u16, cell: (u32, u32)) -> Direct {
+        term.resize(cols, rows, cell.0, cell.1);
         Direct { term, rs: RenderState::new(), gesture: SelectionGesture::new(), keys: KeyEncoder::new(), cols, rows, cell, out: Vec::new(), changed: true, hover: None }
     }
 

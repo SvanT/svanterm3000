@@ -390,6 +390,18 @@ mod tests {
     }
 
     #[test]
+    fn pane_cell_pixels_change_without_a_layout_change() {
+        let mut c = client();
+        c.panes.get_mut(&1).unwrap().term.write(b"1234567890");
+        c.resize(10, 7, (12, 24));
+        assert!(c.take_out().is_empty());
+        let t = &mut c.panes.get_mut(&1).unwrap().term;
+        assert_eq!(t.pixels(), (120, 144));
+        t.write(b"X");
+        assert_eq!(t.cursor(), (1, 1)); // wrap still pending after the DPI change
+    }
+
+    #[test]
     fn resize_sends_latest_grid_after_reply_or_reconnect() {
         let mut c = client();
         c.resize(20, 10, (8, 16));

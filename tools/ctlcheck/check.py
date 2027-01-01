@@ -857,6 +857,8 @@ Add-Type -Path ./Probe.cs -ReferencedAssemblies System.Runtime.InteropServices, 
                 times[parts[0]].append(int(parts[1]))
     freq = times["Q"][0]
     refresh = times["V"]
+    if len(refresh) < 2:
+        raise RuntimeError("no usable refresh timing from the test display")
     hz = (len(refresh)-1) * freq / (refresh[-1]-refresh[0])
     stages = defaultdict(list)
     for start, seen in samples:
@@ -892,7 +894,7 @@ Add-Type -Path ./Probe.cs -ReferencedAssemblies System.Runtime.InteropServices, 
     return int(matched != count)
 
 
-def lifecycle(name, rdir, hwnd, app_dump, report, resize=False):
+def lifecycle(name, rdir, hwnd, app_dump, report, resize_log=None):
     """Compare live layouts, then keep writing after a fresh attach."""
     t = f"tmux -L {name}"
     failed = 0
@@ -949,7 +951,7 @@ def lifecycle(name, rdir, hwnd, app_dump, report, resize=False):
               write(1, b"path\x1b\\LINK\x1b]8;;\x1b\\"), write(2, b"\x8c\x8d!"),
               link="https://example.com/path")
 
-    if resize:
+    if resize_log:
         # Resize the actual hidden Windows client, not just the remote panes.
         def size(w, h):
             if not user32.SetWindowPos(wintypes.HWND(hwnd), None, 0, 0, w, h, 0x16):  # no move, z-order or activation
@@ -961,12 +963,29 @@ def lifecycle(name, rdir, hwnd, app_dump, report, resize=False):
 
         original = grid(check("wrapped text and editor", write(0, b"\x1b[32m" + b"0123456789" * 25 + b"\x1b[m"),
                               write(1, b"shell\x1b[?1049h\x1b[Heditor\x1b[3;6H>"), write(2, b"BOTTOM")))
-        def drag(label, sizes):
+        def drag(label, sizes, busy=False):
+            if busy:
+                # The bottom-right pane scrolls while the other two reflow.
+                remote(f"{t} respawn-pane -kt %2 'stty raw -echo; i=0; "
+                       f'while ! test -f {rdir}/done; do printf "line %s\\r\\n" "$i"; '
+                       "i=$((i+1)); sleep .005; done; exec cat'")
+            offset = os.path.getsize(resize_log)
             start = time.perf_counter()
             for w, h in sizes:
                 size(w, h)
-            print(f"{label}: {len(sizes)} resizes in {(time.perf_counter() - start) * 1000:.1f} ms", flush=True)
+            elapsed = time.perf_counter() - start
+            if busy:
+                remote(f"touch {rdir}/done")
             time.sleep(0.35)
+            with open(resize_log) as f:
+                f.seek(offset)
+                lines = f.readlines()
+            counts = {k: sum(line.startswith("M " + k + " ") for line in lines)
+                      for k in ("gpu-buffer", "fonts-rebuilt", "tmux-size", "tmux-seed")}
+            draws = [int(line.split()[1]) for line in lines if line.startswith("DRAW ")]
+            report.append(f"{label}: {len(sizes)} resizes in {elapsed*1000:.1f} ms, "
+                          f"{len(draws)} draws in {sum(draws)/1000:.1f} ms, {counts}")
+            print(report[-1], flush=True)
             return grid(check(label, write(2, b".")))
 
         large = drag("grow", [(1680, 990)])
@@ -978,6 +997,83 @@ def lifecycle(name, rdir, hwnd, app_dump, report, resize=False):
         check("shrink editor pane", "resize-pane -t %1 -y 4")
         check("continue after resizing", write(0, b"-end"), write(1, b"\x1b[?1049l!"), write(2, b"-end"))
         interrupted("resize")
+        drag("drag with scrolling output", [(1320 + i*10, 800 + i*5) for i in range(1, 81)], busy=True)
+
+        # Move the cloaked window across actual displays. Compare client
+        # pixels and Windows DPI with the renderer and the remote panes.
+        screens = []
+        @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HANDLE, wintypes.HDC, ctypes.POINTER(wintypes.RECT), wintypes.LPARAM)
+        def screen(mon, dc, rect, data):
+            r = rect.contents
+            screens.append((r.left, r.top, r.right - r.left, r.bottom - r.top))
+            return True
+
+        if not user32.EnumDisplayMonitors(None, None, screen, 0):
+            raise ctypes.WinError()
+        window = wintypes.HWND(hwnd)
+        def move(rect):
+            x, y, w, h = rect
+            if not user32.SetWindowPos(window, None, x, y, w, h, 0x14):
+                raise ctypes.WinError()
+
+        def geometry(label):
+            tm = check(label, "select-pane -t %0", write(0, b"."))
+            p = app_dump()["0"]
+            rc = wintypes.RECT()
+            if not user32.GetClientRect(window, ctypes.byref(rc)):
+                raise ctypes.WinError()
+            cw, ch = p["cell"]
+            cols, rows = rc.right//cw, rc.bottom//ch
+            pixels = [rc.right, rc.bottom, user32.GetDpiForWindow(window)]
+            if p["display"][:3] != pixels or p["grid"] != [cols, rows] or grid(tm) != (cols, rows-1):
+                raise RuntimeError(f"{label}: Windows {pixels}, renderer {p['display']}, cell {p['cell']}, "
+                                   f"grid {p['grid']}, tmux {grid(tm)}")
+            print(f"{label}: {p['display']}, cell {cw}x{ch}, grid {cols}x{rows}", flush=True)
+            # Last cell of the bottom-right pane, just above the status.
+            point = ((rows-2)*ch + ch//2) << 16 | ((cols-1)*cw + cw//2)
+            user32.SendMessageW(window, 0x201, 1, point)
+            user32.SendMessageW(window, 0x202, 0, point)
+            clicked = check("mouse after " + label, write(2, b"."))
+            if not clicked["2"]["active"]:
+                raise RuntimeError("click missed the bottom-right pane")
+
+        for i, rect in enumerate(screens):
+            move(rect)
+            time.sleep(.4)
+            geometry(f"display {i+1}")
+        # With output already parsed in the minimized window, time the
+        # first frame submitted on restore separately from SSH latency.
+        user32.ShowWindow(window, 7)  # SW_SHOWMINNOACTIVE
+        with open(resize_log) as log:
+            freq = int(log.readline().split()[1])
+            log.seek(0, os.SEEK_END)
+            check("live output while minimized", write(0, b"MINIMIZED"))
+            if any(line.startswith("F ") for line in log):
+                raise RuntimeError("drew while minimized")
+            start = ctypes.c_longlong()
+            ctypes.windll.kernel32.QueryPerformanceCounter(ctypes.byref(start))
+            user32.ShowWindow(window, 4)  # SW_SHOWNOACTIVATE
+            time.sleep(.3)
+            first = next(int(line.split()[1]) for line in log if line.startswith("F "))
+            report.append(f"restore to first frame: {(first-start.value)*1000/freq:.2f} ms")
+            print(report[-1], flush=True)
+        geometry("restore with fresh output")
+        user32.ShowWindow(window, 7)  # SW_SHOWMINNOACTIVE
+        if not user32.IsIconic(window):
+            raise RuntimeError("test window didn't minimize")
+        remote(f"{t} detach-client -s cc && {t} {write(0, b'ASLEEP')}")
+        user32.SendMessageW(window, 0x218, 18, 0)  # PBT_APMRESUMEAUTOMATIC
+        user32.SendMessageW(window, 0x7e, 32, 0)   # WM_DISPLAYCHANGE
+        time.sleep(.7)  # let the delayed display check run while minimized
+        user32.ShowWindow(window, 4)  # SW_SHOWNOACTIVATE
+        move(screens[0])
+        size(1100, 710)
+        time.sleep(1.7)
+        geometry("restore during reconnect")
+        with open(resize_log) as log:
+            transitions = [line.split()[1] for line in log if line.startswith(("M shell-ended ", "M shell-started "))]
+            if transitions != ["shell-started", "shell-ended", "shell-started"]:
+                raise RuntimeError(f"unexpected shell transitions: {transitions}")
         return failed
 
     check("initial panes", write(0, b"LEFT"), write(1, b"TOP"), write(2, b"BOTTOM"))
@@ -2458,7 +2554,8 @@ def main():
         env["SVSIZE"] = "1600x940"
     if args.editor:
         env.update(SVSIZE="2400x1400", SVALLDRAWS="1")
-    if args.mouse:
+    if args.mouse or args.resize:
+        env["SVHIDDEN"] = "1"
         env["SVALLDRAWS"] = "1"
     if args.drag or args.bindings or args.status or args.prompts or args.clipboard or args.sync or args.titles or args.tui or args.keyboard or args.mouse:
         env.update(SVHIDDEN="1", SVTMUXLOG=os.path.join(out, "tmux.log"))
@@ -2582,7 +2679,7 @@ def main():
         elif args.input:
             failed = input_checks(name, rdir, hwnd, app_dump, report, env)
         elif args.lifecycle or args.resize:
-            failed = lifecycle(name, rdir, hwnd, app_dump, report, args.resize)
+            failed = lifecycle(name, rdir, hwnd, app_dump, report, env.get("SVPRESENTLOG") if args.resize else None)
         for scen in [] if mode else args.scenarios.split(","):
             for seed in range(args.seeds):
                 panes = [l.split() for l in remote(f"tmux -L {name} list-panes -t cc -F '#{{pane_id}} #{{pane_width}} #{{pane_height}}'").split("\n") if l]

@@ -73,10 +73,17 @@ mod imp {
                 let mut j = 0;
                 while let Ok(o) = a.EnumOutputs(j) {
                     if o.GetDesc().is_ok_and(|d| d.Monitor.0 as usize == monitor) {
-                        while o.WaitForVBlank().is_ok() {
-                            line(format_args!("V {}", qpc()));
+                        // On an inactive output DXGI can report success in
+                        // microseconds. Don't spin or log those as refreshes.
+                        loop {
+                            let start = std::time::Instant::now();
+                            if o.WaitForVBlank().is_err() { return; }
+                            if start.elapsed().as_micros() < 500 {
+                                std::thread::sleep(std::time::Duration::from_millis(10));
+                            } else {
+                                line(format_args!("V {}", qpc()));
+                            }
                         }
-                        return;
                     }
                     j += 1;
                 }
