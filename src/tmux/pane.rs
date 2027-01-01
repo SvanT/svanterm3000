@@ -52,7 +52,7 @@ impl Client {
                 None => {
                     let pane = self.new_pane(size);
                     self.panes.insert(id, pane);
-                    self.seed(id);
+                    self.seed_with(id, false, true);
                 }
             }
         }
@@ -69,8 +69,7 @@ impl Client {
     pub(super) fn restore_deferred(&mut self, id: u32) {
         if let Some(size) = self.deferred.remove(&id) {
             self.panes.insert(id, self.new_pane(size));
-            self.seed(id);
-            self.panes.get_mut(&id).unwrap().seed.live = true;
+            self.seed_with(id, false, true);
         }
     }
 
@@ -244,8 +243,8 @@ pub(super) fn apply_seed(p: &mut Pane, state: &str, cell: (u32, u32), history: b
         p.term.resize(w, h, cell.0, cell.1);
     }
     let seed = std::mem::take(&mut p.seed);
-    // tmux exposes cell styles but not the current pen. Only carry it
-    // across a local resize or history load with no intervening output.
+    // tmux exposes cell styles but not the pen for subsequent writes.
+    // Carry it across the snapshot if we followed the output continuously.
     let pen = seed.keep_pen.then(|| p.term.pen_sgr());
     p.term.reset();
     // tmux doesn't expose history behind an alternate screen.
@@ -445,7 +444,8 @@ mod tests {
         c.feed(b"%layout-change @0 a,8x6,0,0,1 a,8x6,0,0,1 *\n%output %1 new\n\
                  %layout-change @0 b,9x6,0,0,1 b,9x6,0,0,1 *\n");
         assert_eq!(String::from_utf8(c.take_out()).unwrap().lines().count(), 2);
-        assert!(!c.panes[&1].seed.keep_pen);
+        assert!(c.panes[&1].seed.keep_pen);
+        assert_eq!(c.panes[&1].term.cursor(), (3, 0));
         block(&mut c, "%layout-change @0 c,5x6,0,0,1 c,5x6,0,0,1 *\n");
         assert_eq!(c.panes[&1].size, (9, 6));
         assert!(c.take_out().is_empty());
@@ -785,7 +785,7 @@ mod tests {
     }
 
     #[test]
-    fn resize_keeps_the_pen_only_until_output_is_missed() {
+    fn resize_keeps_the_latest_pen_including_a_reset() {
         for interrupted in [false, true] {
             let mut c = client();
             c.feed(b"%output %1 \\033[1;3;4:3;38;2;12;23;34;48;5;99;58;5;2m\n");
@@ -803,6 +803,23 @@ mod tests {
             assert_eq!(term.read_row(0, 10).text(3), crate::copymode::Text::Char('D'));
             assert_eq!(term.pen_sgr(), if interrupted { String::new() } else { before });
         }
+    }
+
+    #[test]
+    fn editor_redraw_during_attach_sets_the_style_for_the_next_write() {
+        let mut c = client();
+        c.reply(Req::Windows, false, b"@0 1 %2 abcd,10x6,0,0,2\n".to_vec());
+        c.feed(b"%output %2 \\033[?1049h\\033[48;2;20;22;27mhello\n");
+        let pen = c.panes[&2].term.pen_sgr();
+        assert!(!pen.is_empty());
+        block(&mut c, "- shell\n");
+        block(&mut c, "- hello\n");
+        finish_seed(&mut c, "1 5 0 1 10 6 2000 7,25\n");
+        c.feed(b"%output %2 i\n");
+        let term = &c.panes[&2].term;
+        assert_eq!(term.pen_sgr(), pen);
+        assert_eq!(term.cursor(), (6, 0));
+        assert_eq!(term.read_row(0, 10).text(5), crate::copymode::Text::Char('i'));
     }
 
     #[test]

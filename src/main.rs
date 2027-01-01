@@ -449,6 +449,16 @@ impl App {
         // SVPRESENTLOG: a draw over 2.5 ms logs its stages (µs) and the
         // glyphs it had to make (see tools: slow draws).
         #[cfg(feature = "bench")]
+        static ALL_DRAWS: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("SVALLDRAWS").is_some());
+        #[cfg(feature = "bench")]
+        if *ALL_DRAWS {
+            let s = self.renderer.stats;
+            crate::presentlog::line(format_args!("DRAW {} {} {} {} {} {} {}",
+                t0.elapsed().as_micros(), s.rows - s0.rows, (s.update - s0.update).as_micros(),
+                (s.cells - s0.cells).as_micros(), (s.text - s0.text).as_micros(),
+                (s.blit - s0.blit).as_micros(), self.fonts.misses.0 - m0.0));
+        }
+        #[cfg(feature = "bench")]
         if t0.elapsed().as_micros() > 2500 {
             let (s, m) = (self.renderer.stats, self.fonts.misses);
             let us = |a: std::time::Duration, b: std::time::Duration| (a - b).as_micros();

@@ -20,6 +20,8 @@ screen.
     python tools/ctlcheck/check.py --restore 100
     python tools/ctlcheck/check.py --soak 40
     python tools/ctlcheck/check.py --layouts 100
+    python tools/ctlcheck/check.py --tui
+    python tools/ctlcheck/check.py --editor
     python tools/ctlcheck/check.py --prompts
 
 Writes a report and each difference's details to tools/ctlcheck/out/ (not
@@ -544,6 +546,144 @@ def scroll_wheel(hwnd, notches):
         raise ctypes.WinError()
 
 
+def tui_program(rdir, command):
+    # Keep application settings, histories and temporary files off the user's home.
+    return shlex.quote(f"cd {rdir} || exit 1; export HOME={rdir} XDG_CONFIG_HOME={rdir} XDG_STATE_HOME={rdir} "
+                       f"XDG_DATA_HOME={rdir} XDG_CACHE_HOME={rdir} LESSHISTFILE=- FZF_DEFAULT_OPTS=; "
+                       f"printf 'SHELL\\r\\n'; {command}; printf 'RETURNED'; stty raw -echo; exec cat")
+
+
+def type_keys(hwnd, text):
+    for ch in text:
+        if not user32.PostMessageW(hwnd, 0x102, ord(ch), 0):
+            raise ctypes.WinError()
+
+
+def tui_checks(name, rdir, hwnd, app_dump, report):
+    t = f"tmux -L {name}"
+    failed = 0
+
+    def check(label, keys="", contains="", shape=None, alt=True):
+        nonlocal failed
+        type_keys(hwnd, keys)
+        time.sleep(.25)
+        tm = json.loads(remote(f"python3 {rdir}/cap.py {name} cc"))
+        pid, want = next(iter(tm.items()))
+        deadline = time.monotonic() + 2
+        while True:
+            got = app_dump().get(pid)
+            diffs = ["missing pane"] if not got else compare(want, got)[:2]
+            if got:
+                # 2031 is a colour scheme notification subscription, not a display mode.
+                modes = [m for m in want["modes"] if m != 2031]
+                # fzf enables 1000 then 1002. Ghostty remembers both flags,
+                # tmux reports just the active tracking mode (button motion).
+                actual = [m for m in got["modes"] if m != 1000 or 1002 not in got["modes"]]
+                if modes != actual:
+                    diffs.append(f"modes: {modes} vs {actual}")
+                if got["alt"] != alt or contains not in "\n".join(show(r) for r in got["rows"]):
+                    diffs.append(f"expected alternate={alt}, text={contains!r}")
+                if shape and (got["shape"] != shape or want["shape"] != shape):
+                    diffs.append(f"cursor: expected {shape}, tmux {want['shape']}, app {got['shape']}")
+            if not diffs or time.monotonic() >= deadline:
+                break
+            time.sleep(.05)
+        failed += bool(diffs)
+        report.append(("DIFF " if diffs else "same ") + label + "".join("\n  " + d for d in diffs))
+        print(report[-1], flush=True)
+        return want
+
+    def size(w, h):
+        if not user32.SetWindowPos(wintypes.HWND(hwnd), None, 0, 0, w, h, 0x16):
+            raise ctypes.WinError()
+
+    def reconnect():
+        remote(f"{t} detach-client -s cc")
+        time.sleep(1.6)
+
+    check("Neovim normal", contains="value_0001", shape="block")
+    check("Neovim insert", "i# hello ", "# hello", "bar")
+    reconnect()
+    check("reattach in insert", contains="# hello", shape="bar")
+    check("edit after reattach", "world\x1b", "# hello world", "block")
+    editor = check("visual lines", "V4j", "VISUAL")
+    check("page down", "\x1b\x06", f"value_{editor['h']:04d}")
+    check("vertical split", ":vsplit\r", "│")
+    size(1290, 815)
+    check("grow split editor", "10j")
+    size(890, 560)
+    check("shrink split editor")
+    remote(f"{t} new-window -n away 'exec sleep 180'")
+    check("switch back to editor", "\x02p")
+    check("replace mode", "R", shape="underline")
+    check("return from Neovim", "\x1b:qa!\r", "RETURNED", alt=False)
+    size(960, 640)
+    for app, command, keys, text, quit_keys in [
+        ("less", "less -+F demo.py", "/value_0321\r", "value_0321", "q"),
+        ("fzf", "fzf < demo.py", "value_0321", "value_0321", "\x1b"),
+        ("htop", "htop --readonly -d 100 -p $$", "h", "Process state", "qq"),
+    ]:
+        remote(f"{t} new-window -n {app} {tui_program(rdir, command)}")
+        time.sleep(.5)
+        check(app, keys, text)
+        if app == "htop":
+            # Resizing dismisses help. Reopen it for a stable screen.
+            type_keys(hwnd, "q")
+            time.sleep(.2)
+        size(1200, 760)
+        if app == "htop":
+            time.sleep(.2)
+        check(f"grow {app}", "h" if app == "htop" else "", text)
+        reconnect()
+        check(f"reattach {app}", contains=text)
+        check(f"return from {app}", quit_keys, "RETURNED", alt=False)
+        size(960, 640)
+    return failed
+
+
+def editor_checks(name, rdir, app, hwnd, app_dump, report, out):
+    """Pace real keystrokes, measure local drawing, then check the settled screen."""
+    failed = 0
+    path = os.path.join(out, "present.log")
+    for label, keys, hz in [("cursor", "lh"*120, 120), ("scroll", "\x05"*240, 120),
+                            ("pages", "\x06"*80, 60)]:
+        type_keys(hwnd, "1000Gzt0")
+        time.sleep(.4)
+        before = app_dump()["0"]
+        if "value_1000" not in show(before["rows"][0]):
+            raise RuntimeError("Neovim failed to position the viewport")
+        with open(path) as log:
+            log.seek(0, os.SEEK_END)
+            cpu = cpu_seconds(app)
+            start = time.perf_counter()
+            for i, key in enumerate(keys):
+                time.sleep(max(0, start + i/hz - time.perf_counter()))
+                type_keys(hwnd, key)
+            time.sleep(.3)
+            used = cpu_seconds(app) - cpu
+            lines = log.readlines()
+        draws = [list(map(int, line.split()[1:])) for line in lines if line.startswith("DRAW ")]
+        frames = sum(line.startswith("F ") for line in lines)
+        if not frames or not draws:
+            raise RuntimeError(f"no frames for {label}")
+        draw, rows, update, cells, text, blit, misses = zip(*draws)
+        want = json.loads(remote(f"python3 {rdir}/cap.py {name} cc"))["0"]
+        got = app_dump()["0"]
+        diffs = compare(want, got)
+        if label == "cursor" and got["cursor"] != before["cursor"]:
+            diffs.append("cursor did not return")
+        if label != "cursor" and got["rows"][0] == before["rows"][0]:
+            diffs.append("viewport did not scroll")
+        failed += bool(diffs)
+        stats = (f"{len(keys)} keys, {frames} frames, {used*1000:.0f} ms CPU, "
+                 f"{sum(rows)/frames:.1f} rows/frame, {sum(misses)} glyph misses, "
+                 f"draw p50/p95 {sorted(draw)[len(draw)//2]}/{sorted(draw)[int(len(draw)*.95)]} us, "
+                 f"avg update/cells/text/blit us " + "/".join(f"{sum(s)/frames:.0f}" for s in (update, cells, text, blit)))
+        report.append(("DIFF " if diffs else "same ") + label + " " + stats + "".join("\n  " + d for d in diffs[:2]))
+        print(report[-1], flush=True)
+    return failed
+
+
 def lifecycle(name, rdir, hwnd, app_dump, report, resize=False):
     """Compare live layouts, then keep writing after a fresh attach."""
     t = f"tmux -L {name}"
@@ -938,10 +1078,10 @@ def input_checks(name, rdir, hwnd, app_dump, report, env):
     text("\x16")
     check("application Up and bracketed paste after reattach", right=b"\x1bOA\x1b[200~" + paste + b"\x1b[201~")
 
-    # SGR mouse reporting with button motion, as used by editors. Read
+    # SGR mouse reporting with button motion, enabled as in fzf. Read
     # the pane-relative bytes, including a drag across the split.
     for pid in (0, 1):
-        remote(f"{t} respawn-pane -k -t %{pid} 'stty raw -echo; printf \"\\033[?1002h\\033[?1006h\"; exec cat >> {rdir}/keys{pid}'")
+        remote(f"{t} respawn-pane -k -t %{pid} 'stty raw -echo; printf \"\\033[?1000h\\033[?1002h\\033[?1006h\"; exec cat >> {rdir}/keys{pid}'")
     time.sleep(0.5)
     panes = app_dump()
     rect = wintypes.RECT()
@@ -1501,13 +1641,15 @@ def restore_checks(t, count, app, hwnd, app_dump, report, out):
 PRODUCERS = {"idle": 0, "hidden": 1, "switch": 1, "single": 1, "multi": 3, "staggered": 3}
 
 
+def cpu_seconds(app):
+    times = [ctypes.c_ulonglong() for _ in range(4)]
+    if not ctypes.windll.kernel32.GetProcessTimes(wintypes.HANDLE(app._handle), *map(ctypes.byref, times)):
+        raise ctypes.WinError()
+    return (times[2].value + times[3].value) / 1e7
+
+
 def pressure_checks(t, rdir, mode, app, hwnd, app_dump, report, out):
     """Time isolated echoes and check every producer's final screen."""
-    def cpu():
-        times = [ctypes.c_ulonglong() for _ in range(4)]
-        if not ctypes.windll.kernel32.GetProcessTimes(wintypes.HANDLE(app._handle), *map(ctypes.byref, times)):
-            raise ctypes.WinError()
-        return (times[2].value + times[3].value) / 1e7
 
     def send(ch):
         if not user32.PostMessageW(hwnd, 0x102, ord(ch), 0):
@@ -1517,7 +1659,7 @@ def pressure_checks(t, rdir, mode, app, hwnd, app_dump, report, out):
     remote(f"touch {rdir}/go")
     start = time.perf_counter()
     time.sleep(.6)
-    before = cpu()
+    before = cpu_seconds(app)
     probe = time.perf_counter()
     count = 0
     with open(os.path.join(out, "present.log"), "rb") as log:
@@ -1533,7 +1675,7 @@ def pressure_checks(t, rdir, mode, app, hwnd, app_dump, report, out):
                 time.sleep(.002)
                 events += log.read()
             time.sleep(max(0, .125 - (time.perf_counter() - pressed)))
-    usage = (cpu() - before) / (time.perf_counter() - probe)
+    usage = (cpu_seconds(app) - before) / (time.perf_counter() - probe)
     print(f"{mode}: {100*usage:.1f}% of one core, {count} echoes", flush=True)
 
     def wait_for(pid, text):
@@ -1817,6 +1959,8 @@ def main():
     ap.add_argument("--seeds", type=int, default=1, help="runs of each scenario, each with new random output")
     ap.add_argument("--keep", action="store_true", help="leave the window and server when done")
     ap.add_argument("--lifecycle", action="store_true", help="change panes and windows, reconnect, then continue output")
+    ap.add_argument("--tui", action="store_true", help="compare Neovim, less, fzf and htop with tmux")
+    ap.add_argument("--editor", action="store_true", help="time Neovim cursor motion, scrolling and paging")
     ap.add_argument("--resize", action="store_true", help="resize the Windows client with three live panes")
     ap.add_argument("--multi", action="store_true", help="check two differently sized clients on one session")
     ap.add_argument("--input", action="store_true", help="check keys, pastes, mouse reports and selection in tmux panes")
@@ -1878,7 +2022,7 @@ def main():
                 print(f"{state} {scen} {seed} {cols}x{rows}" + ("".join("\n  " + d for d in detail) if state == "DIFF" else ""), flush=True)
         return
     name = f"svbench-ctl{uuid.uuid4().hex[:12]}"
-    mode = next((k for k in ("multi", "input", "sync", "clipboard", "resize", "lifecycle", "drag", "bindings", "status", "titles", "prompts") if getattr(args, k)), "")
+    mode = next((k for k in ("multi", "input", "sync", "clipboard", "resize", "lifecycle", "drag", "bindings", "status", "titles", "prompts", "tui", "editor") if getattr(args, k)), "")
     if args.pressure:
         mode = "pressure-" + args.pressure
     if args.restore:
@@ -1887,7 +2031,7 @@ def main():
         mode = "soak"
     if args.layouts:
         mode = f"layouts-{args.layouts}"
-    traced = args.pressure or args.restore or args.layouts or args.soak
+    traced = args.pressure or args.restore or args.layouts or args.soak or args.editor
     out = os.path.join(HERE, "out", mode)
     os.makedirs(out, exist_ok=True)
     for f in os.listdir(out):
@@ -1901,7 +2045,11 @@ def main():
     remote(f"mkdir -p {rdir}")
     scp(os.path.join(HERE, "gen.py"), os.path.join(HERE, "cap.py"), f"{HOST}:{rdir}/")
     t = f"tmux -L {name}"
-    if args.soak:
+    if args.tui or args.editor:
+        job = tui_program(rdir, "nvim --clean -i NONE -n -c 'set number nowrap' demo.py")
+        remote(f"""awk 'BEGIN {{for (i=1;i<=5000;i++) printf "value_%04d = (%d + 42) * 3  # example line %d\\n",i,i,i}}' > {rdir}/demo.py &&
+{t} -f /dev/null new-session -ds cc {job} && {t} set -g assume-paste-time 0""")
+    elif args.soak:
         remote(f"{t} -f /dev/null new-session -ds cc 'stty raw -echo; exec cat' && "
                f"{t} set -g history-limit 10000 && {t} new-session -ds other 'exec sleep infinity'")
     elif args.restore or args.layouts:
@@ -1987,7 +2135,7 @@ def main():
         env["SVSIZE"] = "960x640"
         if args.multi or args.status or args.soak:
             env.update(SVWHOLE="1", SVHIDDEN="1")
-        if args.resize or args.multi or args.drag or args.status or args.soak:
+        if args.resize or args.multi or args.drag or args.status or args.soak or args.tui or args.editor:
             user32.SetThreadDpiAwarenessContext(ctypes.c_void_p(-4))
             env["SVPRESENTLOG"] = os.path.join(out, "present.log")
         else:
@@ -2004,7 +2152,9 @@ def main():
         env.update(SVHIDDEN="1", SVTRACE=out, SVPRESENTLOG=os.path.join(out, "present.log"))
     if args.restore:
         env["SVSIZE"] = "1600x940"
-    if args.drag or args.bindings or args.status or args.prompts or args.clipboard or args.sync or args.titles:
+    if args.editor:
+        env.update(SVSIZE="2400x1400", SVALLDRAWS="1")
+    if args.drag or args.bindings or args.status or args.prompts or args.clipboard or args.sync or args.titles or args.tui:
         env.update(SVHIDDEN="1", SVTMUXLOG=os.path.join(out, "tmux.log"))
     app = subprocess.Popen([os.path.abspath(args.exe), "--exec", f"{t} -C attach -t cc", "--exec-other", f"{t} attach -t cc", "--control", "--title", title], env=env, cwd=out, startupinfo=si)
     report = []
@@ -2024,7 +2174,7 @@ def main():
         def app_dump(window=hwnd):
             if os.path.exists(dump):
                 os.remove(dump)
-            if traced:
+            if traced or args.tui:
                 # Read only after Windows has finished replacing the file.
                 user32.SendMessageW(wintypes.HWND(window), WM_APP_DUMP_PANES, 0, 0)
             else:
@@ -2036,7 +2186,11 @@ def main():
                 time.sleep(0.05)
             raise RuntimeError("no dump from the app")
 
-        if args.soak:
+        if args.tui:
+            failed = tui_checks(name, rdir, hwnd, app_dump, report)
+        elif args.editor:
+            failed = editor_checks(name, rdir, app, hwnd, app_dump, report, out)
+        elif args.soak:
             failed = soak_checks(t, args.soak, app, hwnd, title, app_dump, report)
         elif args.layouts:
             failed = layout_checks(name, rdir, args.layouts, app_dump, report, out)

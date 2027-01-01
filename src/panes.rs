@@ -77,6 +77,8 @@ pub trait Panes {
     fn status_line(&self) -> Option<String> { None }
     #[cfg(feature = "bench")]
     fn pane_title(&self, _id: u32) -> Option<&str> { None }
+    #[cfg(feature = "bench")]
+    fn cursor_shape(&self, _id: u32) -> Option<&str> { None }
 
     /// Output from the connection.
     fn feed(&mut self, data: &[u8]);

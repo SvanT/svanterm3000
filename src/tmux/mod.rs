@@ -117,8 +117,6 @@ struct Seed {
     screen: Vec<u8>,
     pending: Vec<u8>,
     keep_pen: bool,
-    // A background pane's first output can include a split OSC 52 copy.
-    live: bool,
 }
 
 // Keep each reply in one buffer. A history capture can have 100,000
@@ -611,13 +609,15 @@ impl Client {
         if let Some(p) = self.panes.get_mut(&pane) {
             p.recent += data.len() as u64;
             if p.seeding.is_some() {
-                if p.seed.live {
-                    // The snapshot includes the text, but not clipboard events.
+                // The snapshot includes the text, but not the current SGR
+                // or clipboard events. Follow live output until it arrives.
+                if p.seed.keep_pen && p.copy.is_none() {
                     p.term.write(data);
                     self.title_set.set(false);
+                } else {
+                    // A frozen copy must not change under the reader.
+                    p.seed.keep_pen = false;
                 }
-                // The capture includes these bytes, but our local pen doesn't.
-                p.seed.keep_pen = false;
                 return;
             }
             // capture-pane -P omits incomplete UTF-8. If the first output
@@ -1188,6 +1188,15 @@ impl Panes for Client {
     #[cfg(feature = "bench")]
     fn pane_title(&self, id: u32) -> Option<&str> {
         self.panes.get(&id).map(|p| p.title.as_str())
+    }
+
+    #[cfg(feature = "bench")]
+    fn cursor_shape(&self, id: u32) -> Option<&str> {
+        use crate::ghostty::bindings::*;
+        let shape = self.panes.get(&id)?.rs.cursor().visual_style;
+        Some(if shape == GhosttyCursorStyle_GHOSTTY_CURSOR_STYLE_BAR { "bar" }
+            else if shape == GhosttyCursorStyle_GHOSTTY_CURSOR_STYLE_UNDERLINE { "underline" }
+            else { "block" })
     }
 
     #[cfg(feature = "bench")]

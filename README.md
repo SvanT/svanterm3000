@@ -218,6 +218,8 @@ python -I tools\ctlcheck\check.py                      # every scenario, ~5 min
 python -I tools\ctlcheck\check.py --lifecycle          # layouts, sessions and reattaching
 python -I tools\ctlcheck\check.py --resize             # resize a hidden window with three live panes
 python -I tools\ctlcheck\check.py --multi              # two client sizes on one tmux session
+python -I tools\ctlcheck\check.py --tui                # Neovim, less, fzf and htop
+python -I tools\ctlcheck\check.py --editor             # profile drawing in Neovim
 python -I tools\ctlcheck\check.py --input              # keys, pastes, mouse reports and selection
 python -I tools\ctlcheck\check.py --sync               # synchronized panes vs normal tmux
 python -I tools\ctlcheck\check.py --clipboard          # tmux buffers, Neovim and OSC 52
@@ -236,6 +238,18 @@ python -I tools\ctlcheck\check.py --replay --scenarios unicode
 python -I tools\ctlcheck\check.py --bisect "fuzz 0 97 53"
 python -I tools\ctlcheck\check.py --probe "ab\r\x1b[3bX" --size 12x3
 ```
+
+`--tui` runs the four programs on the SSH host in a temporary home. It
+compares the pane with tmux after typing, resizing, reconnecting and
+returning to the shell. In Neovim it also checks the cursor shape in
+normal, insert and replace modes.
+
+`--editor` drives a clean Neovim session in a hidden 2400×1400 window.
+It sends cursor and scroll keys at 120 Hz and page keys at 60 Hz. Each
+phase checks the final pane against tmux and reports process CPU time,
+submitted frames, rows redrawn, glyph misses and local draw times in
+`tools/ctlcheck/out/editor/report.txt`. A key can trigger multiple frames.
+Draw times exclude the SSH round trip and the wait for display refresh.
 
 `--pressure` measures key-to-echo time, process CPU as a share of one core
 and incoming tmux bytes. It checks every echo, each producer's final

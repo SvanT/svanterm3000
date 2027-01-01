@@ -891,9 +891,13 @@ unsafe fn read_cells(cells: GhosttyRenderStateRowCells, rd: &mut RowData, ctx: &
                 // grapheme cluster needs a separate buffer.
                 let mut c = 0u32;
                 ghostty_cell_get(raw, GhosttyCellData_GHOSTTY_CELL_DATA_CODEPOINT, &mut c as *mut _ as *mut c_void);
-                cp = Some(c);
-                emoji = crate::font::emoji_presentation(c);
-                shade |= crate::boxdraw::is_shade(c);
+                // Editors paint long runs of spaces. Their background is
+                // already in the run above, and decorations are added below.
+                if c != b' ' as u32 {
+                    cp = Some(c);
+                    emoji = crate::font::emoji_presentation(c);
+                    shade |= crate::boxdraw::is_shade(c);
+                }
             } else if len > 1 && flags & (1 << 5) == 0 {
                 let start = rd.codepoints.len();
                 rd.codepoints.resize(start + len as usize, 0);
@@ -1232,6 +1236,25 @@ fn unicode_cell_positions() {
     let row = &r.frame[2];
     assert_eq!(row.cells[0].cluster.len(), 41);
     assert_eq!(row.cells[1].px, fonts.cell_w);
+}
+
+#[test]
+fn spaces_keep_background_and_decorations_without_glyphs() {
+    let mut term = Terminal::new(12, 1, crate::ghostty::Effects {
+        reply: Box::new(|_| {}), clipboard_write: Box::new(|_| {}), clipboard_read: Box::new(|| None),
+        render_hold: Box::new(|_| {}), title_changed: Box::new(|| {}),
+    });
+    term.write(b"\x1b[?25l\x1b[48;2;20;22;27m     \x1b[4m \x1b[24;9m \x1b[0mX");
+    let mut fonts = Fonts::new(96, None).unwrap();
+    let mut r = Renderer::in_memory();
+    r.resize(12 * fonts.cell_w, fonts.cell_h);
+    r.draw(&term, &mut RenderState::new(), &mut fonts, None, true);
+    let row = &r.frame[0];
+    assert_eq!(row.runs[0], (0, 7 * fonts.cell_w, 0x14161b));
+    assert_eq!(row.cells.len(), 3);
+    assert!(row.cells[0].underline && row.cells[0].cp.is_none());
+    assert!(row.cells[1].strike && row.cells[1].cp.is_none());
+    assert_eq!(row.cells[2].px, 7 * fonts.cell_w);
 }
 
 // Everything that decides a row's pixels, hashed (FxHash's mixing).
