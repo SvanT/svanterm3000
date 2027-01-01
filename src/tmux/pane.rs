@@ -42,8 +42,16 @@ impl Client {
                         copy.pending.clear();
                         p.regrid_copy();
                     } else if !self.paused.contains_key(&id) {
-                        // tmux and the terminal may rewrap differently.
-                        self.seed_with(id, false, true);
+                        // Keep following output locally. Reconcile rewrap once
+                        // per pane after a burst, even if it ends at the old size.
+                        // A capture restoring missed output must still run now.
+                        if p.seeding.is_some() && !p.seed.keep_pen {
+                            self.seed_with(id, false, true);
+                        } else {
+                            p.seeding = None;
+                            p.seed = Seed::default();
+                            self.resize_seeds.insert(id);
+                        }
                     }
                 }
                 None if hidden => {
@@ -60,6 +68,22 @@ impl Client {
         // changes), and pane numbers in them change with the layout.
         self.request_titles(None);
         self.changed = true;
+    }
+
+    // A Size reply can send the next size in the same read. Wait until
+    // the whole read is handled, then capture visible panes first.
+    pub(super) fn flush_resize_seeds(&mut self) {
+        if self.resize_seeds.is_empty() || self.size_pending() { return; }
+        let mut ids: Vec<_> = self.resize_seeds.drain().collect();
+        ids.sort_by_key(|&id| !self.pane_shown(id));
+        for id in ids {
+            if self.paused.contains_key(&id) { continue; }
+            if let Some(copy) = self.panes.get_mut(&id).and_then(|p| p.copy.as_mut()) {
+                copy.stale = true;
+            } else {
+                self.seed_with(id, false, true);
+            }
+        }
     }
 
     pub(super) fn restore_deferred(&mut self, id: u32) {
@@ -144,6 +168,7 @@ impl Client {
     // and ~25% more parsing time in a flood. Capture history and screen
     // together: a line can wrap across the boundary between the two.
     pub(super) fn seed_with(&mut self, id: u32, history: bool, keep_pen: bool) {
+        self.resize_seeds.remove(&id);
         let Some(p) = self.panes.get_mut(&id) else { return };
         self.seed_serial += 1;
         let keep_pen = keep_pen && (p.seeding.is_none() || p.seed.keep_pen);
@@ -233,6 +258,21 @@ fn replay(v: &mut Vec<u8>, lines: &[u8], flags: bool, width: u16, pending: Optio
     last
 }
 
+// tmux 3.8 emits overline as 5:3 at the end of a capture's SGR list.
+// Use the standard 53, zero-padded to keep row offsets intact. Leave
+// literal text, links and other colon parameters alone.
+fn capture_overlines(mut data: &mut [u8]) {
+    while let Some(i) = memchr::memmem::find(data, b"5:3m") {
+        let start = data[..i].iter().rposition(|b| !matches!(b, b'0'..=b'9' | b';' | b':'));
+        if matches!(data[..i].last(), Some(b'[' | b';'))
+            && start.is_some_and(|j| j > 0 && &data[j-1..=j] == b"\x1b[")
+        {
+            data[i..i+3].copy_from_slice(b"053");
+        }
+        data = &mut data[i+4..];
+    }
+}
+
 // A seed's replies are in: reset the pane's terminal to the captured
 // screen (the normal one first if an alternate one is up), cursor and modes.
 pub(super) fn apply_seed(p: &mut Pane, state: &str, cell: (u32, u32), history: bool, flags: bool, styles: &super::Styles) {
@@ -306,6 +346,7 @@ pub(super) fn apply_seed(p: &mut Pane, state: &str, cell: (u32, u32), history: b
     let pending = (flags && cx == w as u32 && cy < h as u32)
         .then(|| memchr::memchr_iter(b'\n', &seed.screen).count().saturating_sub(h as usize) + cy as usize);
     let wrap_row = replay(&mut v, &seed.screen, flags, w, pending);
+    capture_overlines(&mut v);
     // tmux reports zero-based margins and an absolute cursor. Both DECSTBM
     // and origin mode home the cursor, so position it after restoring them.
     let mut row = cy;
@@ -428,6 +469,48 @@ mod tests {
     }
 
     #[test]
+    fn resize_captures_after_the_last_size_reply_even_without_another_layout() {
+        let mut c = client();
+        c.reply(Req::Windows, false, b"@0 1 %1 abcd,10x6,0,0,1\n".to_vec());
+        c.resize(20, 7, (8, 16));
+        c.resize(30, 7, (8, 16));
+        c.take_out();
+        block(&mut c, ""); // first size acknowledged, second sent
+        assert!(c.take_out().starts_with(b"refresh-client -C 30x6"));
+        block(&mut c, "status\n");
+        c.feed(b"%layout-change @0 a,20x6,0,0,1 a,20x6,0,0,1 *\n%output %1 \\033[31mhello\n");
+        c.feed(b"%layout-change @0 b,30x6,0,0,1 b,30x6,0,0,1 *\n");
+        assert!(c.take_out().is_empty());
+        assert_eq!(c.panes[&1].term.cursor(), (5, 0));
+        block(&mut c, "");
+        let sent = String::from_utf8(c.take_out()).unwrap();
+        assert!(sent.starts_with("capture-pane") && sent.lines().count() == 1);
+        block(&mut c, "status\n");
+        block(&mut c, "");
+        block(&mut c, "- final\n");
+        finish_seed(&mut c, "0 5 0 1 30 6 2000 7,25\n");
+        let term = &c.panes[&1].term;
+        assert_eq!(term.read_row(0, 30).text(0), crate::copymode::Text::Char('f'));
+        assert!(!term.pen_sgr().is_empty());
+        assert!(c.reqs.is_empty());
+    }
+
+    #[test]
+    fn history_load_supersedes_a_deferred_resize_capture() {
+        let mut c = client();
+        c.reply(Req::Windows, false, b"@0 1 %1 abcd,10x6,0,0,1\n".to_vec());
+        c.resize(20, 7, (8, 16));
+        c.take_out();
+        c.feed(b"%layout-change @0 a,20x6,0,0,1 a,20x6,0,0,1 *\n");
+        assert!(c.take_out().is_empty());
+        c.enter_copy(1, "");
+        assert!(String::from_utf8(c.take_out()).unwrap().contains("-S - "));
+        block(&mut c, "");
+        assert!(c.take_out().is_empty());
+        assert!(c.resize_seeds.is_empty());
+    }
+
+    #[test]
     fn window_burst_refreshes_once_per_read() {
         let mut c = client();
         c.feed(b"%window-add @1\n%window-add @2\n%window-close @1\n%window-renamed @2 final\n");
@@ -460,7 +543,7 @@ mod tests {
         c.reply(Req::Windows, false, b"@0 1 %1 abcd,10x6,0,0,1\n".to_vec());
         c.feed(b"%layout-change @0 a,8x6,0,0,1 a,8x6,0,0,1 *\n%output %1 new\n\
                  %layout-change @0 b,9x6,0,0,1 b,9x6,0,0,1 *\n");
-        assert_eq!(String::from_utf8(c.take_out()).unwrap().lines().count(), 2);
+        assert_eq!(String::from_utf8(c.take_out()).unwrap().lines().count(), 1);
         assert!(c.panes[&1].seed.keep_pen);
         assert_eq!(c.panes[&1].term.cursor(), (3, 0));
         block(&mut c, "%layout-change @0 c,5x6,0,0,1 c,5x6,0,0,1 *\n");
@@ -773,6 +856,13 @@ mod tests {
             c.feed(format!("%output %1 \\033[?{mode}l\n").as_bytes());
             assert!(c.can_scroll(1), "exit mode {mode}");
         }
+    }
+
+    #[test]
+    fn captured_overlines_only_change_sgr() {
+        let mut bytes = *b"\x1b[5:3m[5:3m ;5:3m\x1b[1;4:3;5:3m\x1b[38:5:3m";
+        capture_overlines(&mut bytes);
+        assert_eq!(&bytes, b"\x1b[053m[5:3m ;5:3m\x1b[1;4:3;053m\x1b[38:5:3m");
     }
 
     #[test]

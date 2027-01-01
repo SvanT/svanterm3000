@@ -68,6 +68,7 @@ float4 ps(float4 pos : SV_Position) : SV_Target {
             bool inside = x >= px && x < px + (int)cw * span;
             if ((flags & 1) != 0 && inside && y == py + (int)ch - 2) p = fg;
             if ((flags & 2) != 0 && inside && y == py + (int)(ch / 2)) p = fg;
+            if ((flags & 4) != 0 && inside && y == py) p = fg;
             uint cursor = flags >> 4;
             if (cursor != 0 && inside) {
                 if (cursor == 1 && x < px + (int)cw && (y == py || y == py + (int)ch - 1 || x == px || x == px + (int)cw - 1)) p = rgb(def_fg);

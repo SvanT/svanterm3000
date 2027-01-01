@@ -219,7 +219,7 @@ python -I tools\ctlcheck\check.py --lifecycle          # layouts, sessions and r
 python -I tools\ctlcheck\check.py --protocol           # PTY dimensions and terminal query replies
 python -I tools\ctlcheck\check.py --resize             # resize a hidden window with three live panes
 python -I tools\ctlcheck\check.py --multi              # two client sizes on one tmux session
-python -I tools\ctlcheck\check.py --tui                # Neovim, less, fzf and htop
+python -I tools\ctlcheck\check.py --tui                # Neovim, less, fzf, htop and Git
 python -I tools\ctlcheck\check.py --editor             # profile drawing in Neovim
 python -I tools\ctlcheck\check.py --keyboard           # Windows layout and held keys in both tmux modes
 python -I tools\ctlcheck\check.py --mouse              # Neovim, Shift selection and interrupted drags
@@ -245,10 +245,14 @@ python -I tools\ctlcheck\check.py --bisect "fuzz 0 97 53"
 python -I tools\ctlcheck\check.py --probe "ab\r\x1b[3bX" --size 12x3
 ```
 
-`--tui` runs the four programs on the SSH host in a temporary home. It
+`--tui` runs the five programs on the SSH host in a temporary home. It
 compares the pane with tmux after typing, resizing, reconnecting and
-returning to the shell. In Neovim it also checks the cursor shape in
-normal, insert and replace modes.
+returning to the shell. Neovim checks include cursor shape, deleting and
+restoring lines inside a split, and a combining mark at the right edge.
+A Git diff with a green background exercises autowrap at the bottom of
+the screen. The test replays the same bytes in libghostty-vt to identify
+the known background difference. After reattachment, the captured pane
+must match tmux exactly.
 
 `--editor` drives a clean Neovim session in a hidden 2400×1400 window.
 It sends cursor and scroll keys at 120 Hz and page keys at 60 Hz. Each
@@ -366,8 +370,15 @@ first frame submitted after restoring a minimized window. It also sends
 resume and display change messages to the test window during a tmux
 reconnect. The machine stays awake and display settings stay unchanged.
 
-`tools/ctlcheck/out/resize/report.txt` gives draw times and counts of GPU
-buffer allocations, font rebuilds, tmux resizes and pane captures. See
+While a client size update is outstanding, SvanTerm follows output in
+the resized panes locally. Once tmux acknowledges the latest size, it
+captures each affected pane once to reconcile wrapping, visible panes
+first. Scrollback requests and recovery after missing output take priority.
+
+`tools/ctlcheck/out/resize/report.txt` gives process CPU time, incoming
+tmux bytes, the delay from the last resize to the draw after the last
+applied capture, and counts of GPU buffer allocations, font rebuilds,
+tmux resizes, snapshots requested and snapshots applied. See
 `present.log` in the same directory for individual events. Compare
 `tmux-size`, `tmux-seed` and `pane-ready` for requested layouts, requested
 snapshots and applied snapshots.
@@ -444,8 +455,10 @@ Each is an edge case programs avoid:
 
 - an empty SGR parameter (`CSI 1;;4m`): tmux reads 0, libghostty-vt skips it;
 - a line scrolled in by an autowrap gets the current background in
-  libghostty-vt, the default one in tmux (the one most likely to be seen:
-  coloured lines wrapping at the bottom);
+  libghostty-vt, the default one in tmux. A long Git diff line with a
+  background color can leave the rest of the wrapped row colored until
+  the next pane capture. The resulting cells in libghostty-vt are identical
+  to those from an explicit erase with that background;
 - DECSTBM in origin mode homes the cursor to the region in libghostty-vt,
   to the screen in tmux;
 - IL/DL move the cursor to column 1 in libghostty-vt, and do nothing with

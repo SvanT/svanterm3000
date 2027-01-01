@@ -150,6 +150,7 @@ struct CellDraw {
     emoji: bool,
     underline: bool,
     strike: bool,
+    overline: bool,
     cursor: CursorOverlay,
 }
 
@@ -693,7 +694,7 @@ impl Renderer {
                         if cp.is_some() || d.underline || cursor != CursorOverlay::None {
                             shade[yi] |= cp.is_some_and(crate::boxdraw::is_shade);
                             let emoji = cp.is_some_and(crate::font::emoji_presentation);
-                            rd.cells.push(CellDraw { glyph: std::ptr::null(), cluster: 0..0, px, span: span as i32, fg, cp, bold: d.bold, emoji, underline: d.underline, strike: false, cursor });
+                            rd.cells.push(CellDraw { glyph: std::ptr::null(), cluster: 0..0, px, span: span as i32, fg, cp, bold: d.bold, emoji, underline: d.underline, strike: false, overline: false, cursor });
                         }
                     }
                 }
@@ -933,8 +934,9 @@ unsafe fn read_cells(cells: GhosttyRenderStateRowCells, rd: &mut RowData, ctx: &
             let hovered = ctx.hover.is_some_and(|(r, a, b)| r == y && x >= a && x <= b);
             let underline = (style.flags >> 8) & 7 != 0 || hovered;
             let strike = flags & (1 << 6) != 0;
-            if cp.is_some() || underline || strike || cursor != CursorOverlay::None {
-                rd.cells.push(CellDraw { glyph: std::ptr::null(), cluster, px, span, fg, cp, bold, emoji, underline, strike, cursor });
+            let overline = flags & (1 << 7) != 0;
+            if cp.is_some() || underline || strike || overline || cursor != CursorOverlay::None {
+                rd.cells.push(CellDraw { glyph: std::ptr::null(), cluster, px, span, fg, cp, bold, emoji, underline, strike, overline, cursor });
             }
             // The iterator visits the spacer after a wide glyph separately.
             x += 1;
@@ -1163,7 +1165,8 @@ impl Renderer {
             for d in rd.cells.iter() {
                 let variant = (d.px & 1 | (py & 1) << 1) as u8;
                 let g = d.lookup(fonts, &rd.codepoints, variant);
-                let flags = d.underline as u32 | (d.strike as u32) << 1 | ((d.span == 2) as u32) << 3 | (d.cursor as u32) << 4;
+                let flags = d.underline as u32 | (d.strike as u32) << 1 | (d.overline as u32) << 2
+                    | ((d.span == 2) as u32) << 3 | (d.cursor as u32) << 4;
                 cells.push(crate::gpu::CellIn { col: (d.px / cw) as u32, glyph: g.map_or(std::ptr::null(), |g| g as *const Glyph), fg: d.fg.0, flags });
             }
             gpu.write_row(yi as u32, &rd.runs, &cells, fonts);
@@ -1257,17 +1260,22 @@ fn spaces_keep_background_and_decorations_without_glyphs() {
         reply: Box::new(|_| {}), clipboard_write: Box::new(|_| {}), clipboard_read: Box::new(|| None),
         render_hold: Box::new(|_| {}), title_changed: Box::new(|| {}),
     });
-    term.write(b"\x1b[?25l\x1b[48;2;20;22;27m     \x1b[4m \x1b[24;9m \x1b[0mX");
+    term.write(b"\x1b[?25l\x1b[48;2;20;22;27m     \x1b[4m \x1b[24;9m \x1b[0mX\x1b[53m ");
     let mut fonts = Fonts::new(96, None).unwrap();
     let mut r = Renderer::in_memory();
     r.resize(12 * fonts.cell_w, fonts.cell_h);
     r.draw(&term, &mut RenderState::new(), &mut fonts, None, true);
     let row = &r.frame[0];
     assert_eq!(row.runs[0], (0, 7 * fonts.cell_w, 0x14161b));
-    assert_eq!(row.cells.len(), 3);
+    assert_eq!(row.cells.len(), 4);
     assert!(row.cells[0].underline && row.cells[0].cp.is_none());
     assert!(row.cells[1].strike && row.cells[1].cp.is_none());
     assert_eq!(row.cells[2].px, 7 * fonts.cell_w);
+    assert!(row.cells[3].overline && row.cells[3].cp.is_none());
+    let before = row.fp;
+    term.write(b"\x1b[1;8H\x1b[53mX");
+    r.draw(&term, &mut RenderState::new(), &mut fonts, None, false);
+    assert_ne!(before, r.frame[0].fp);
 }
 
 // Everything that decides a row's pixels, hashed (FxHash's mixing).
@@ -1279,7 +1287,7 @@ fn fingerprint(rd: &RowData, phase: Option<i32>) -> u64 {
     }
     for d in &rd.cells {
         let flags = d.span as u64 | (d.bold as u64) << 2 | (d.emoji as u64) << 3 | (d.underline as u64) << 4 | (d.strike as u64) << 5 | (d.cursor as u64) << 6;
-        h = mix(h, (d.px as u64) << 40 | flags << 32 | d.fg.0 as u64);
+        h = mix(h, (d.px as u64) << 40 | flags << 32 | (d.overline as u64) << 31 | d.fg.0 as u64);
         h = mix(h, d.cp.map_or(u64::MAX, |c| c as u64));
         for &c in &rd.codepoints[d.cluster.clone()] {
             h = mix(h, c as u64);
@@ -1458,6 +1466,9 @@ fn draw_row(ctx: &RowCtx, c: Canvas, rd: &RowData) {
         }
         if d.strike {
             c.fill(px, py + ch / 2, cw * span, 1, d.fg);
+        }
+        if d.overline {
+            c.fill(px, py, cw * span, 1, d.fg);
         }
         match d.cursor {
             CursorOverlay::None => {}

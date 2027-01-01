@@ -246,6 +246,8 @@ pub struct Client {
     reqs: VecDeque<Req>,
     // A zoom can drop and recreate a pane with the same id mid-capture.
     seed_serial: u64,
+    // Resized panes to reconcile once tmux has the latest client size.
+    resize_seeds: HashSet<u32>,
     out: Vec<u8>,
     panes: HashMap<u32, Pane>,
     // Hidden panes with no output since attach need only their layout size.
@@ -352,6 +354,7 @@ impl Client {
             block: None,
             reqs: VecDeque::new(),
             seed_serial: 0,
+            resize_seeds: HashSet::new(),
             out: Vec::new(),
             panes: HashMap::new(),
             deferred: HashMap::new(),
@@ -780,6 +783,7 @@ impl Client {
                     // unrelated window. Never finish the old drag here.
                     self.drag = None;
                     self.panes.clear();
+                    self.resize_seeds.clear();
                     self.deferred.clear();
                     self.windows.clear();
                     self.current = None;
@@ -1208,11 +1212,13 @@ impl Panes for Client {
     }
 
     fn feed(&mut self, data: &[u8]) {
+        crate::presentlog::mark_n("tmux-read", data.len() as u64);
         let mut lines = std::mem::take(&mut self.lines);
         let mut updates = Updates::default();
         lines.feed(data, |l| self.line(l, &mut updates));
         self.lines = lines;
         if updates.layouts { self.apply_layouts(&mut updates); }
+        self.flush_resize_seeds();
         if updates.windows { self.refresh_windows(); }
         if updates.status { self.refresh_status(); }
     }
@@ -1222,6 +1228,7 @@ impl Panes for Client {
         self.lines.clear();
         self.block = None;
         self.reqs.clear();
+        self.resize_seeds.clear();
         self.out.clear();
         self.paused.clear();
         self.deferred.clear();

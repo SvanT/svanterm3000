@@ -529,7 +529,7 @@ fn features(cols: usize) -> Vec<Feature> {
                 "\x1b[1mbold\x1b[0m \x1b[3mitalic\x1b[0m \x1b[2mdim\x1b[0m \x1b[4munder\x1b[0m \x1b[4:2mdouble\x1b[0m \x1b[4:3mcurly\x1b[0m \x1b[9mstrike\x1b[0m \x1b[7minverse\x1b[0m \x1b[8mhidden\x1b[0m",
                 "\x1b[38;5;208m256 orange\x1b[0m \x1b[38;2;10;200;120mtruecolor\x1b[0m \x1b[48;2;60;0;90m on purple \x1b[0m \x1b[58;2;255;0;0m\x1b[4mred underline\x1b[0m",
                 "\x1b[41m\x1b[Kerased with red to the end",
-                "\x1b[1;4;9;38;2;250;250;0;48;2;0;0;160mall at once\x1b[0m",
+                "\x1b[1;4;9;53;38;2;250;250;0;48;2;0;0;160mall at once\x1b[0m \x1b[53moverline 漢\x1b[55m off",
             ]),
             changes: ["\x1b[2;1H\x1b[0;1;31mBOLD".into(), "\x1b[4;1H\x1b[0;44m\x1b[2K\x1b[0m".into()],
             state: same,

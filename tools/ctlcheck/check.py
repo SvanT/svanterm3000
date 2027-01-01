@@ -700,7 +700,7 @@ def type_keys(hwnd, text):
             raise ctypes.WinError()
 
 
-def tui_checks(name, rdir, hwnd, app_dump, report):
+def tui_checks(name, rdir, hwnd, app_dump, report, exe, work):
     t = f"tmux -L {name}"
     failed = 0
 
@@ -754,10 +754,16 @@ def tui_checks(name, rdir, hwnd, app_dump, report):
     check("grow split editor", "10j")
     size(890, 560)
     check("shrink split editor")
+    check("delete lines inside a split", "0ww4dd")
+    check("restore lines inside a split", "u")
     remote(f"{t} new-window -n away 'exec sleep 180'")
     check("switch back to editor", "\x02p")
     check("replace mode", "R", shape="underline")
-    check("return from Neovim", "\x1b:qa!\r", "RETURNED", alt=False)
+    check("combined character in last column",
+          '\x1b:only\r:set nonumber noruler\r:call setline(1, repeat("x", winwidth(0)-1) . "e\\u0301")\rgg0', "e\u0301")
+    reconnect()
+    check("reattach with combined character at edge", contains="e\u0301")
+    check("return from Neovim", ":qa!\r", "RETURNED", alt=False)
     size(960, 640)
     for app, command, keys, text, quit_keys in [
         ("less", "less -+F demo.py", "/value_0321\r", "value_0321", "q"),
@@ -779,6 +785,30 @@ def tui_checks(name, rdir, hwnd, app_dump, report):
         check(f"reattach {app}", contains=text)
         check(f"return from {app}", quit_keys, "RETURNED", alt=False)
         size(960, 640)
+    # Compare live output against both terminals, as in --scenarios.
+    # After reattach the snapshot must match tmux even on wrapped rows.
+    command = ("read go; awk 'BEGIN {for (i=0;i<32;i++) printf \"line %03d %0100d\\n\",i,i}' >long.txt; "
+               "git -c color.diff.new='black green' --no-pager diff --color=always --no-index /dev/null long.txt >diff; cat diff")
+    remote(f"{t} new-window -n git {tui_program(rdir, command)}")
+    time.sleep(.5)
+    type_keys(hwnd, "\r")
+    time.sleep(.5)
+    data = base64.b64decode(remote(f"base64 -w0 {rdir}/diff"))
+    if b"line 031" not in data:
+        raise RuntimeError("missing Git diff")
+    pid, want = next(iter(json.loads(remote(f"python3 {rdir}/cap.py {name} cc")).items()))
+    got = app_dump()[pid]
+    if compare(want, got):
+        direct = vt(exe, data + b"RETURNED", want["w"], want["h"], work)
+        diffs = compare_vt(direct, got)
+        if diffs:
+            raise RuntimeError(f"Git diff differs from both terminals: {diffs[:2]}")
+        report.append("KNOWN colored Git diff: " + KNOWN["wrapbg"])
+    else:
+        report.append("same colored Git diff")
+    print(report[-1], flush=True)
+    reconnect()
+    check("reattach with wrapped Git diff", contains="line 031", alt=False)
     return failed
 
 
@@ -1032,7 +1062,7 @@ Add-Type -Path ./Probe.cs -ReferencedAssemblies System.Runtime.InteropServices, 
     return int(matched != count)
 
 
-def lifecycle(name, rdir, hwnd, app_dump, report, resize_log=None):
+def lifecycle(name, rdir, hwnd, app_dump, report, process, resize_log=None):
     """Compare live layouts, then keep writing after a fresh attach."""
     t = f"tmux -L {name}"
     failed = 0
@@ -1108,20 +1138,31 @@ def lifecycle(name, rdir, hwnd, app_dump, report, resize_log=None):
                        f'while ! test -f {rdir}/done; do printf "line %s\\r\\n" "$i"; '
                        "i=$((i+1)); sleep .005; done; exec cat'")
             offset = os.path.getsize(resize_log)
+            cpu = cpu_seconds(process)
             start = time.perf_counter()
             for w, h in sizes:
                 size(w, h)
             elapsed = time.perf_counter() - start
+            end = ctypes.c_longlong()
+            ctypes.windll.kernel32.QueryPerformanceCounter(ctypes.byref(end))
             if busy:
                 remote(f"touch {rdir}/done")
             time.sleep(0.35)
+            cpu = cpu_seconds(process) - cpu
             with open(resize_log) as f:
+                freq = int(f.readline().split()[1])
                 f.seek(offset)
                 lines = f.readlines()
             counts = {k: sum(line.startswith("M " + k + " ") for line in lines)
-                      for k in ("gpu-buffer", "fonts-rebuilt", "tmux-size", "tmux-seed")}
+                      for k in ("gpu-buffer", "fonts-rebuilt", "tmux-size", "tmux-seed", "pane-ready")}
+            received = sum(int(line.split()[3]) for line in lines if line.startswith("M tmux-read "))
+            ready = max((int(line.split()[2]) for line in lines if line.startswith("M pane-ready ")), default=0)
+            # A matching capture needs a draw check but may change no pixels.
+            draw = next((int(line.split()[2]) for line in lines if line.startswith("M app-draw ") and int(line.split()[2]) >= ready), None)
+            settle = f"{max(0, draw-end.value)*1000/freq:.1f} ms" if ready and draw else "n/a"
             draws = [int(line.split()[1]) for line in lines if line.startswith("DRAW ")]
             report.append(f"{label}: {len(sizes)} resizes in {elapsed*1000:.1f} ms, "
+                          f"{cpu*1000:.1f} ms CPU, {received} bytes in, final draw +{settle}, "
                           f"{len(draws)} draws in {sum(draws)/1000:.1f} ms, {counts}")
             print(report[-1], flush=True)
             return grid(check(label, write(2, b".")))
@@ -1242,7 +1283,7 @@ def lifecycle(name, rdir, hwnd, app_dump, report, resize_log=None):
 
     check("insert mode and colors", write(0, b"\x1bcABCD\r\x1b[4h"),
           write(1, b"\x1bc\x1b]10;#123456\a\x1b]11;#254109\a\x1b]12;#fa8500\aFG"),
-          write(2, b"\x1bc\x1b[1;3;4;38;2;123;45;67;48;5;99mstyled"))
+          write(2, b"\x1bc\x1b[1;3;4;53;38;2;123;45;67;48;5;99mstyled"))
     check("resize with insert mode and colors", "resize-pane -t %0 -x 29")
     check("write after resize", write(0, b"X"), write(2, b"+\x1b[m"))
     check("reattach with insert mode and colors", "detach-client -s cc", write(1, b"-offline"))
@@ -2474,7 +2515,7 @@ def main():
     ap.add_argument("--seeds", type=int, default=1, help="runs of each scenario, each with new random output")
     ap.add_argument("--keep", action="store_true", help="leave the window and server when done")
     ap.add_argument("--lifecycle", action="store_true", help="change panes and windows, reconnect, then continue output")
-    ap.add_argument("--tui", action="store_true", help="compare Neovim, less, fzf and htop with tmux")
+    ap.add_argument("--tui", action="store_true", help="compare Neovim, less, fzf, htop and Git with tmux")
     ap.add_argument("--editor", action="store_true", help="time Neovim cursor motion, scrolling and paging")
     ap.add_argument("--latency", choices=("idle", "hidden", "split", "second", "normal", "ssh"), help="measure typing in a visible test window")
     ap.add_argument("--resize", action="store_true", help="resize the Windows client with three live panes")
@@ -2751,7 +2792,7 @@ def main():
             raise RuntimeError("no dump from the app")
 
         if args.tui:
-            failed = tui_checks(name, rdir, hwnd, app_dump, report)
+            failed = tui_checks(name, rdir, hwnd, app_dump, report, args.exe, work)
         elif args.protocol:
             failed = protocol_checks(t, rdir, hwnd, app_dump, report)
         elif args.pacing:
@@ -2847,7 +2888,7 @@ def main():
         elif args.input:
             failed = input_checks(name, rdir, hwnd, app_dump, report, env)
         elif args.lifecycle or args.resize:
-            failed = lifecycle(name, rdir, hwnd, app_dump, report, env.get("SVPRESENTLOG") if args.resize else None)
+            failed = lifecycle(name, rdir, hwnd, app_dump, report, app, env.get("SVPRESENTLOG") if args.resize else None)
         for scen in [] if mode else args.scenarios.split(","):
             for seed in range(args.seeds):
                 panes = [l.split() for l in remote(f"tmux -L {name} list-panes -t cc -F '#{{pane_id}} #{{pane_width}} #{{pane_height}}'").split("\n") if l]
@@ -2922,7 +2963,11 @@ def main():
         elif args.pressure:
             echoes.sort()
             print(f"key to echo ms: p50 {echoes[len(echoes)//2]}, p90 {echoes[int(len(echoes)*.9)]}, max {echoes[-1]}")
-    print(f"{failed} comparison(s) differ" if failed else "all panes the same")
+    engine_diffs = sum(line.startswith(("KNOWN ", "TMUX ")) for line in report)
+    if engine_diffs:
+        print(f"{engine_diffs} terminal engine difference(s), {failed} other failure(s)")
+    else:
+        print(f"{failed} comparison(s) differ" if failed else "all panes the same")
     sys.exit(1 if failed else 0)
 
 

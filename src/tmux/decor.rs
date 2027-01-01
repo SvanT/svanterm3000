@@ -8,12 +8,16 @@ use super::style::{self, Color};
 use super::{Client, Req, drag};
 
 impl Client {
+    pub(super) fn size_pending(&self) -> bool {
+        self.reqs.iter().any(|r| matches!(r, Req::Size(..)))
+    }
+
     // The size tmux lays the window out in: the window less the status line
     // (a control client has none of its own).
     pub(super) fn send_size(&mut self) -> bool {
         // A drag can change the grid many times per round trip. The reply
         // checks the latest dimensions, so skip intermediate layouts.
-        if self.reqs.iter().any(|r| matches!(r, Req::Size(..))) {
+        if self.size_pending() {
             return false;
         }
         let (cols, rows) = (self.cols, self.pane_rows());
