@@ -221,7 +221,7 @@ pub(super) async fn tune(h: Arc<Handle>, flow: Arc<Flow>, control: bool, mut act
 }
 
 // Each forwarded channel can queue a full SSH window ahead of the next
-// keystroke. Share one byte budget across forwards and SFTP, never shells.
+// keystroke. Share one byte budget across forwards, SFTP and large pastes.
 // A ping behind a batch tells us when that batch has reached the server.
 // Keep several batches in flight so we don't stop for a round trip each time.
 pub(super) struct Upstream {

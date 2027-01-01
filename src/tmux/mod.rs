@@ -753,6 +753,7 @@ impl Client {
                 if let (Some(w), Some(p)) = (words.next().and_then(proto::window_id), words.next().and_then(proto::pane_id)) {
                     self.windows.entry(w).or_default().active = Some(p);
                     if self.current == Some(w) {
+                        crate::presentlog::mark_n("tmux-focus", p.into());
                         self.moved = true;
                         self.rebuild_decor();
                     }
@@ -764,6 +765,7 @@ impl Client {
                     return;
                 }
                 if let Some(w) = words.next().and_then(proto::window_id) {
+                    crate::presentlog::mark_n("tmux-switch", w.into());
                     self.current = Some(w);
                     self.restore_window(w);
                     self.resume_visible();

@@ -23,6 +23,7 @@ USER = ctypes.WinDLL("user32", use_last_error=True)
 USER.FindWindowExW.argtypes = [w.HWND, w.HWND, w.LPCWSTR, w.LPCWSTR]
 USER.FindWindowExW.restype = w.HWND
 USER.PostMessageW.argtypes = [w.HWND, w.UINT, w.WPARAM, w.LPARAM]
+USER.SendMessageW.argtypes = USER.PostMessageW.argtypes
 CLOSE, CHAR, NEW, SWITCH, DUMP, KEY = 0x10, 0x102, 0x8002, 0x8004, 0x8005, 0x8007
 
 
@@ -66,6 +67,8 @@ class Relay(socketserver.BaseRequestHandler):
                         data = src.recv(65536)
                         if not data:
                             return
+                        if server.stalled and client is server.attempts[0][1]:
+                            server.release.wait(15)
                         if src is client and server.slow:
                             time.sleep(.005)
                         (peer if src is client else client).sendall(data)
@@ -96,7 +99,7 @@ class App:
                 result.append(hwnd)
         return result
 
-    def panes(self, hwnd):
+    def dump(self, hwnd):
         path = self.path / "panes.json"
         path.unlink(missing_ok=True)
         post(hwnd, DUMP)
@@ -106,8 +109,10 @@ class App:
                 return path.read_bytes()
             except (FileNotFoundError, PermissionError):
                 return None  # still renaming the temporary file
-        return ["".join(cell[0] for row in p["rows"] for cell in row)
-                for p in json.loads(wait("pane dump", read))]
+        return json.loads(wait("pane dump", read))
+
+    def panes(self, hwnd):
+        return ["".join(cell[0] for row in p["rows"] for cell in row) for p in self.dump(hwnd)]
 
     def ready(self, count=2):
         def restored(hwnd):
@@ -131,13 +136,13 @@ class App:
         return sum(k == name for k, _ in self.events())
 
     @contextmanager
-    def launch(self, hold=False, **ports):
+    def launch(self, hold=False, direct=None, **ports):
         self.log.unlink(missing_ok=True)
         (self.path / "config.json").write_text(json.dumps(dict(sshHost=self.host, **ports)), encoding="utf-8")
         with socketserver.ThreadingTCPServer(("127.0.0.1", 0), Relay) as relay:
             relay.daemon_threads = True
             relay.target, relay.hold = self.target, hold
-            relay.slow = relay.offline = False
+            relay.slow = relay.offline = relay.stalled = False
             relay.attempts, relay.release = [], threading.Event()
             threading.Thread(target=relay.serve_forever, args=(.05,), daemon=True).start()
             env = dict(os.environ, SVMONITOR="DISPLAY1", SVHIDDEN="1", SVNOCLIPBOARD="1",
@@ -146,6 +151,10 @@ class App:
                        SVCLIPFILES=str(self.path / (self.name + ".bin")))
             args = [self.path / "svanterm3000.exe", "--control", "--exec", self.tm + " -C attach -t e",
                     "--exec-other", self.tm + " attach -t e", "--title", "SVTEST-" + self.name]
+            if direct:
+                del env["SVCLIPFILES"]
+                env["SVCLIPTEXTFILE"] = str(self.path / "paste.txt")
+                args = [args[0], "--exec", direct, *args[-2:]]
             self.start = now()
             self.proc = subprocess.Popen(args, cwd=self.path, env=env)
             try:
@@ -304,6 +313,162 @@ def cancel_upload(app):
                    'rm -f -- "$f" && rmdir -- "$d"; fi; done')
 
 
+def pressure(app):
+    """A PTY that stops consuming input, then a link that stops carrying traffic."""
+    size = 4 << 20
+    (app.path / "paste.txt").write_bytes(b"x" * size)
+    job = f"""
+import os, time, tty
+tty.setraw(0)
+os.write(1, b'READY')
+while c := os.read(0, 1):
+    if c != b'x':
+        os.write(1, c)
+        continue
+    time.sleep(.25)
+    os.write(1, b'PROGRESS')
+    time.sleep(1.5)
+    left = {size} - 1
+    while left:
+        part = os.read(0, min(left, 65536))
+        assert part and part == b'x' * len(part)
+        left -= len(part)
+    assert os.read(0, 1) == b'!'
+    os.write(1, b'COMPLETE')
+"""
+    def memory():
+        mem = (ctypes.c_size_t * 10)()
+        if not ctypes.windll.psapi.GetProcessMemoryInfo(w.HANDLE(app.proc._handle), mem, ctypes.sizeof(mem)):
+            raise ctypes.WinError()
+        return mem[-1] / (1 << 20)
+
+    def paste():
+        # A posted WM_CHAR can overtake a posted bench key.
+        USER.SendMessageW(app.hwnd, KEY, ord("V"), 2)
+        post(app.hwnd, CHAR, 22)
+        post(app.hwnd, CHAR, ord("!"))
+
+    def seen(hwnd, text):
+        return text in "".join(app.panes(hwnd))
+
+    with app.launch(direct="exec python3 -c " + shlex.quote(job)) as relay:
+        post(app.hwnd, NEW)
+        wait("two windows", lambda: len(app.windows()) == 2)
+        app.ready(1)
+        other = next(h for h in app.windows() if h != app.hwnd)
+        for hwnd in (other, app.hwnd):
+            post(hwnd, CHAR, ord("w"))
+            wait("warm echo", lambda: seen(hwnd, "w"))
+        time.sleep(3)
+        before = memory()
+        start = now()
+        paste()
+        time.sleep(.12)
+        during = memory()
+        echoes = []
+        progress = None
+        for _ in range(8):
+            t = now()
+            post(other, CHAR, ord(","))
+            def echo():
+                nonlocal progress
+                if progress is None and seen(app.hwnd, "PROGRESS"):
+                    progress = now()-start
+                return next((tick for k, tick in app.events() if k == "arrived" and tick > t), None)
+            arrived = wait("second window echo", echo)
+            echoes.append(round(arrived-t))
+            time.sleep(.05)
+        if progress is None:
+            wait("progress message", lambda: seen(app.hwnd, "PROGRESS"))
+            progress = now()-start
+        wait("complete paste and following key", lambda: seen(app.hwnd, "COMPLETE"))
+        complete = now() - start
+        time.sleep(.5)
+        print(f"4 MiB paste: progress {progress:.0f} ms, complete {complete:.0f} ms, "
+              f"other window echo ms {echoes}, private MiB {before:.1f} -> {during:.1f} -> {memory():.1f}", flush=True)
+        check(len(relay.attempts) == 1, "two windows share one connection through a large paste")
+        check(seen(other, "," * 8), "typing during paste arrives in the other window")
+        for i in range(2, 5):
+            paste()
+            wait("repeat paste", lambda: "".join(app.panes(app.hwnd)).count("COMPLETE") == i)
+            time.sleep(.3)
+            print(f"paste {i}: {memory():.1f} MiB", flush=True)
+        relay.stalled = True
+        stalled = now()
+        paste()
+        post(app.hwnd, CHAR, ord("z"))
+        wait("keepalive recovery without a TCP close", lambda: len(relay.attempts) > 1)
+        wait("both shells restarted", lambda: app.count("shell-started") == 4)
+        app.ready(1)
+        print(f"Recovered in {now() - stalled:.0f} ms")
+        check(len(relay.attempts) == 2 and not seen(app.hwnd, "z") and not seen(app.hwnd, "PROGRESS"),
+              "stalled link reconnects both windows without replay")
+        post(app.hwnd, CHAR, ord("?"))
+        wait("fresh echo", lambda: seen(app.hwnd, "?"))
+        check(progress < 1500, "shell output arrives before the remote program resumes reading")
+
+
+def tmux_latency(app):
+    """Time the client handling the server's reply, independent of dump polling."""
+    tm = app.tm
+    app.remote(f"{tm} respawn-pane -kt %0 'stty raw -echo; seq 1 2000; printf READY; exec cat' && " +
+               " && ".join(f"{tm} new-window -dt e:{i} 'stty raw -echo; printf WIN{i}; exec cat'" for i in range(1, 6)))
+
+    def elapsed(start, name, n=1):
+        def find():
+            ticks = [t for k, t in app.events() if k == name and t >= start]
+            return ticks[n-1] - start if len(ticks) >= n else None
+        return wait(name, find)
+
+    def prefix(key):
+        start = now()
+        post(app.hwnd, CHAR, 2)
+        post(app.hwnd, CHAR, ord(key))
+        return start
+
+    def echoes(label):
+        samples = []
+        for _ in range(10):
+            start = now()
+            post(app.hwnd, CHAR, ord(","))
+            samples.append(elapsed(start, "arrived"))
+        print(f"{label} echo ms: median {statistics.median(samples):.1f}, max {max(samples):.1f}", flush=True)
+
+    with app.launch() as relay:
+        app.ready()
+        time.sleep(.5)
+        echoes("idle")
+        for key, pid in [("o", 1), ("o", 0), ("1", 2), ("3", 4), ("0", 0), ("3", 4), ("0", 0)]:
+            start = prefix(key)
+            reply = elapsed(start, "tmux-focus" if key == "o" else "tmux-switch")
+            wait(f"active %{pid}", lambda: any(p["active"] and p["id"] == pid for p in app.dump(app.hwnd)))
+            if key not in ("o", "0"):
+                wait(f"window {key}", lambda: f"WIN{key}" in "".join(app.panes(app.hwnd)))
+            seeded = any(k == "tmux-seed" and t >= start for k, t in app.events())
+            ready = elapsed(start, "pane-ready") if seeded else reply
+            print(f"prefix {key}: reply {reply:.1f} ms, ready {ready:.1f} ms", flush=True)
+
+        start = now()
+        if not USER.SetWindowPos(w.HWND(app.hwnd), None, 0, 0, 1200, 820, 0x16):
+            raise ctypes.WinError()
+        print(f"resize, two visible panes ready {elapsed(start, 'pane-ready', 2):.1f} ms", flush=True)
+        app.ready()
+        time.sleep(.3)
+        start = prefix("[")
+        print(f"history ready {elapsed(start, 'pane-ready'):.1f} ms", flush=True)
+        post(app.hwnd, KEY, 0x21)  # Page Up
+        wait("history scrolled", lambda: any(p["copy"] and p["scrolled"] for p in app.dump(app.hwnd)))
+        post(app.hwnd, CHAR, ord("q"))
+        wait("copy mode closed", lambda: not any(p["copy"] for p in app.dump(app.hwnd)))
+
+        job = "import os,time\nfor _ in range(400):\n os.write(1,b'output\\r\\n'*4096); time.sleep(.01)"
+        app.remote(f"{tm} respawn-pane -kt %1 " + shlex.quote("python3 -c " + shlex.quote(job) + "; exec sleep 15"))
+        wait("busy split", lambda: "output" in "".join(app.panes(app.hwnd)))
+        echoes("busy split")
+        check(len(relay.attempts) == 1 and "," * 20 in "".join(app.panes(app.hwnd)),
+              "tmux switching, resize, history and typing under load")
+
+
 def profile(app, runs):
     samples = {"launch": [], "drop": [], "online": []}
     stages = ["ssh-start", "tcp-connected", "ssh-negotiated", "ssh-authenticated",
@@ -353,6 +518,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--exe", type=Path, default=ROOT / "target/release/svanterm3000.exe")
     parser.add_argument("--profile", type=int, metavar="RUNS", help="time launch, a forced drop and network recovery instead")
+    parser.add_argument("--pressure", action="store_true", help="test a blocked paste, another window and a stalled link")
+    parser.add_argument("--tmux-latency", action="store_true", help="time pane and window switches, resize, history and typing")
+    parser.add_argument("--via", type=int, help="forward the test SSH connection through a localhost shaper port")
     args = parser.parse_args()
     if args.profile is not None and args.profile < 1:
         parser.error("--profile needs at least one run")
@@ -363,10 +531,17 @@ def main():
         app = App(Path(tmp), host)
         shutil.copy2(args.exe, app.path / "svanterm3000.exe")
         shutil.copy2(args.exe.with_name("ghostty-vt.dll"), app.path)
+        if args.via:
+            app.target = ("127.0.0.1", args.via)
+        if args.pressure:
+            pressure(app)
+            return
         cat = "'stty raw -echo; printf READY; exec cat'"
         try:
             app.remote(f"{app.tm} -f /dev/null new-session -d -s e {cat} && {app.tm} split-window -hd -t %0 {cat}")
-            if args.profile:
+            if args.tmux_latency:
+                tmux_latency(app)
+            elif args.profile:
                 profile(app, args.profile)
             else:
                 checks(app)

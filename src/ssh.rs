@@ -307,6 +307,9 @@ async fn connect(target: Target, forwards: Forwards, control: bool) -> Result<Co
         // connection is noticed within ~3s.
         keepalive_interval: Some(Duration::from_secs(1)),
         keepalive_max: 2,
+        // russh can't poll keepalives while flushing to a stalled socket.
+        // Its inactivity timer also runs inside that write.
+        inactivity_timeout: Some(Duration::from_secs(4)),
         // AES-256-GCM first (russh prefers ChaCha20-Poly1305): with AES
         // instructions it costs less per packet, and floods come as many
         // small packets. Measured at ~80 MB/s with no tmux: this thread
@@ -635,55 +638,72 @@ async fn shell(
     // Closing a window can also interrupt a send to a full UI queue,
     // before we read the close from the command channel.
     let emit = async |event| {
-        if events.send(event).await.is_err() {
-            let _ = wr.close().await;
-            return None;
-        }
+        events.send(event).await.ok()?;
         wake();
         Some(())
     };
-    emit(Event::Started(generation)).await?;
+    if emit(Event::Started(generation)).await.is_none() {
+        let _ = wr.close().await;
+        return None;
+    }
     // The SSH connection can outlive this shell. An upload belongs only
     // to the shell that will receive its paths.
     let session = Arc::new(());
+    // Poll both directions independently. A large paste can wait for
+    // remote window space while the program prints progress or exits.
+    // Keep a single ordered writer, including across reads and resizes.
     let mut exit_code = None;
-    loop {
-        tokio::select! {
-            msg = rd.wait() => {
-                crate::presentlog::mark("ssh-read");
-                // Output already queued behind this message goes to the window
-                // as one chunk: in a flood the server sends small packets
-                // (measured with no tmux: ~336 bytes each, ~270k a second),
-                // and handing each over on its own cost more than parsing it.
-                let mut next = Some(msg);
-                let mut out = Vec::new();
-                let mut closed = false;
-                while let Some(msg) = next.take() {
-                    match msg {
-                        Some(ChannelMsg::Data { data }) | Some(ChannelMsg::ExtendedData { data, .. }) => out.extend_from_slice(&data),
-                        Some(ChannelMsg::ExitStatus { exit_status }) => exit_code = Some(exit_status),
-                        Some(ChannelMsg::Close) | None => {
-                            closed = true;
-                            break;
-                        }
-                        _ => {}
+    let read = async {
+        loop {
+            let msg = rd.wait().await;
+            crate::presentlog::mark("ssh-read");
+            // Output already queued behind this message goes to the window
+            // as one chunk: in a flood the server sends small packets
+            // (measured with no tmux: ~336 bytes each, ~270k a second),
+            // and handing each over on its own cost more than parsing it.
+            let mut next = Some(msg);
+            let mut out = Vec::new();
+            let mut closed = false;
+            while let Some(msg) = next.take() {
+                match msg {
+                    Some(ChannelMsg::Data { data }) | Some(ChannelMsg::ExtendedData { data, .. }) => out.extend_from_slice(&data),
+                    Some(ChannelMsg::ExitStatus { exit_status }) => exit_code = Some(exit_status),
+                    Some(ChannelMsg::Close) | None => {
+                        closed = true;
+                        break;
                     }
-                    if out.len() < MAX_CHUNK {
-                        next = ready_now(rd.wait());
-                    }
+                    _ => {}
                 }
-                if !out.is_empty() {
-                    emit(Event::Output(out)).await?;
-                }
-                if closed {
-                    break;
+                if out.len() < MAX_CHUNK {
+                    next = ready_now(rd.wait());
                 }
             }
-            cmd = recv_for(rx, generation, control) => match cmd.filter(|_| !events.is_closed()) {
+            if !out.is_empty() {
+                emit(Event::Output(out)).await?;
+            }
+            if closed {
+                break;
+            }
+        }
+        Some(())
+    };
+    let write = async {
+        loop {
+            let cmd = recv_for(rx, generation, control).await;
+            match cmd.filter(|_| !events.is_closed()) {
                 Some(ShellCommand::Data(_, d)) => {
                     crate::presentlog::mark("ssh-write");
-                    if wr.data(&d[..]).await.is_err() {
-                        break;
+                    const CHUNK: usize = 32 * 1024;
+                    if d.len() <= CHUNK {
+                        wr.data_bytes(d).await?;
+                    } else {
+                        // Share the upload budget only for bulk input. A paste
+                        // must not fill the connection ahead of other windows.
+                        let up = bulk.borrow().clone();
+                        for chunk in d.chunks(CHUNK) {
+                            wr.data(chunk).await?;
+                            up.sent(chunk.len() as u32).await;
+                        }
                     }
                     crate::presentlog::mark("ssh-written");
                 }
@@ -695,7 +715,9 @@ async fn shell(
                 }
                 Some(ShellCommand::Upload(target, files)) => {
                     if target.generation != generation {
-                        emit(Event::Uploaded(target, Err("session changed".into()))).await?;
+                        if emit(Event::Uploaded(target, Err("session changed".into()))).await.is_none() {
+                            break;
+                        }
                         continue;
                     }
                     let active = uploads.subscribe();
@@ -710,12 +732,19 @@ async fn shell(
                         }
                     });
                 }
-                None => {
-                    let _ = wr.close().await;
-                    return None;
-                }
-            },
+                None => break,
+            }
         }
+        Ok::<_, russh::Error>(())
+    };
+    let closed = tokio::select! {
+        _ = events.closed() => true,
+        result = read => result.is_none(),
+        result = write => result.is_ok(),
+    };
+    if closed {
+        let _ = wr.close().await;
+        return None;
     }
     Some(match exit_code {
         Some(code) if !handle.is_closed() => format!("shell exited with code {code}"),

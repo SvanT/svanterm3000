@@ -111,6 +111,28 @@ rejecting the second retry. The negotiation column includes the relay's
 connection to the server. Compare medians over several runs since Windows
 can take longer to launch a newly copied executable.
 
+Use the local shaper to repeat the responsiveness checks on a slower link.
+This example adds 20 ms of round-trip delay and caps each direction at
+2 MB/s. Use 0 for an unlimited rate.
+
+```powershell
+. .\tools\latency\shaper.ps1
+$target = (Get-Content config.json -Raw | ConvertFrom-Json).sshHost.Split('@')[-1].Split(':')
+$port = if ($target.Count -gt 1) { [int]$target[1] } else { 22 }
+$via = [Shaper]::Start($target[0], $port, 20, 2)
+try {
+    python -I tools\ctlcheck\sshcheck.py --pressure --via $via
+    python -I tools\ctlcheck\sshcheck.py --tmux-latency --via $via
+} finally { [Shaper]::Stop() }
+```
+
+`--pressure` pastes 4 MiB into a direct shell that pauses its reads while
+printing progress. It checks ordered delivery, typing in another window
+and recovery when the relay stops forwarding without closing the socket.
+`--tmux-latency` times pane and window changes, resize, history and typing
+beside a busy split. Times end when SvanTerm handles the reply or applies
+the snapshot. Omit `--via` to run either test on the normal link.
+
 ## Pasting files and screenshots
 
 Ctrl+V uploads files copied in Explorer or a screenshot over SFTP and
