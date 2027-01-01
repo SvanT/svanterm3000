@@ -454,6 +454,65 @@ def second_window(hwnd, title):
     raise RuntimeError("no second window")
 
 
+def protocol_checks(t, rdir, hwnd, app_dump, report):
+    actual, expected = {}, {}
+
+    def probe(label, mode):
+        p = next(iter(app_dump().values()))
+        type_keys(hwnd, "q")
+        raw = remote(f"cd {rdir}; for i in $(seq 1 60); do if test -f reply; then cat reply; rm reply; break; fi; sleep .05; done")
+        if not raw:
+            raise RuntimeError(f"no replies from {label}")
+        result = json.loads(raw)
+        cols, rows = p["grid"]
+        cw, ch = p["cell"]
+        if mode != "direct":
+            rows -= 1  # tmux status
+        if mode == "control":
+            # refresh-client -C takes a grid only. tmux supplies its virtual
+            # cell size, which must agree with the pane PTY and CSI replies.
+            cw, ch = result["pty"][2] // cols, result["pty"][3] // rows
+            if not cw or not ch:
+                raise RuntimeError(f"missing tmux pixel dimensions: {result}")
+        w, h = cols*cw, rows*ch
+        want = {
+            "pty": [rows, cols, w, h],
+            "cursor": "\033[4;9R",
+            "attributes": "\033[?62;22c\033[>1;0;0c" if mode == "direct" else "\033[?1;2;4c\033[>84;0;0c",
+            "size": f"\033[4;{h};{w}t\033[6;{ch};{cw}t\033[8;{rows};{cols}t",
+            "modes": "\033[?2004;1$y\033[?2004;2$y",
+            "colors": "\033]10;rgb:ffff/ffff/ffff\007\033]11;rgb:0000/0000/0000\007",
+        }
+        for key, value in want.items():
+            actual[label + " " + key] = result[key]
+            expected[label + " " + key] = value
+
+    def resize(w, h):
+        if not user32.SetWindowPos(wintypes.HWND(hwnd), None, 0, 0, w, h, 0x16):
+            raise ctypes.WinError()
+        time.sleep(.25)
+
+    probe("direct", "direct")
+    resize(1230, 760)
+    probe("resized", "direct")
+    user32.PostMessageW(hwnd, 0x8004, 0, 0)
+    time.sleep(1)
+    probe("control", "control")
+    resize(1100, 700)
+    probe("control resized", "control")
+    remote(f"{t} detach-client -s cc")
+    time.sleep(1.8)
+    probe("reattached", "control")
+    user32.PostMessageW(hwnd, 0x8004, 0, 0)
+    time.sleep(1)
+    probe("back to direct", "direct")
+    type_keys(hwnd, "n")
+    time.sleep(.8)
+    resize(1230, 760)
+    probe("normal tmux", "normal")
+    return compare_cases(actual, expected, report)
+
+
 def pacing(mode, app, hwnd, other, app_dump, report, out):
     """Keep a real presentation buffer queued while the other window types."""
     send = user32.SendMessageW
@@ -2420,6 +2479,7 @@ def main():
     ap.add_argument("--latency", choices=("idle", "hidden", "split", "second", "normal", "ssh"), help="measure typing in a visible test window")
     ap.add_argument("--resize", action="store_true", help="resize the Windows client with three live panes")
     ap.add_argument("--multi", action="store_true", help="check two differently sized clients on one session")
+    ap.add_argument("--protocol", action="store_true", help="check PTY size and terminal query replies")
     ap.add_argument("--pacing", choices=("hidden", "visible", "covered"), help="test input with GPU buffers busy")
     ap.add_argument("--input", action="store_true", help="check keys, pastes, mouse reports and selection in tmux panes")
     ap.add_argument("--sync", action="store_true", help="compare synchronized panes with native tmux")
@@ -2489,6 +2549,8 @@ def main():
         mode = "latency-" + args.latency
     if args.pacing:
         mode = "pacing-" + args.pacing
+    if args.protocol:
+        mode = "protocol"
     if args.restore:
         mode = f"restore-{args.restore}"
     if args.soak:
@@ -2518,6 +2580,10 @@ def main():
         if args.latency in ("hidden", "split", "second"):
             create = {"hidden": "new-window -d", "split": "split-window -dv", "second": "new-session -ds load"}[args.latency]
             remote(f"{t} {create} 'while ! test -f {rdir}/go; do sleep .02; done; timeout 18 base64 /dev/urandom; sleep 60'")
+    elif args.protocol:
+        scp(os.path.join(HERE, "protocol.py"), f"{HOST}:{rdir}/")
+        job = f"python3 {rdir}/protocol.py"
+        remote(f"{t} -f /dev/null new-session -ds cc '{job}'")
     elif args.pacing:
         remote(f"{t} -f /dev/null new-session -ds cc 'stty raw -echo; exec cat'")
     elif args.mouse:
@@ -2650,6 +2716,10 @@ def main():
     if args.drag or args.bindings or args.status or args.prompts or args.clipboard or args.sync or args.titles or args.tui or args.keyboard or args.mouse:
         env.update(SVHIDDEN="1", SVTMUXLOG=os.path.join(out, "tmux.log"))
     command = ["--exec", job] if args.latency == "ssh" else ["--exec", f"{t} -C attach -t cc", "--exec-other", f"{t} attach -t cc", "--control"]
+    if args.protocol:
+        user32.SetThreadDpiAwarenessContext(ctypes.c_void_p(-4))
+        env["SVHIDDEN"] = "1"
+        command = ["--exec", f"{job}; exec {t} attach -t cc", "--exec-other", f"{t} -C attach -t cc"]
     app = subprocess.Popen([os.path.abspath(args.exe), *command, "--title", title], env=env, cwd=out, startupinfo=si)
     report = []
     failed = 0
@@ -2682,6 +2752,8 @@ def main():
 
         if args.tui:
             failed = tui_checks(name, rdir, hwnd, app_dump, report)
+        elif args.protocol:
+            failed = protocol_checks(t, rdir, hwnd, app_dump, report)
         elif args.pacing:
             other = second_window(hwnd, title)
             try:

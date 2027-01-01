@@ -53,6 +53,7 @@ pub struct Terminal {
 
 struct Callbacks {
     effects: Effects,
+    size: GhosttySizeReportSize,
     hold_until: Option<Instant>,
     // Borrowed only for the synchronous call in write_output.
     snapshot: GhosttyRenderState,
@@ -64,6 +65,11 @@ fn effects<'a>(userdata: *mut c_void) -> &'a mut Effects {
 
 unsafe extern "C" fn write_pty(_t: GhosttyTerminal, userdata: *mut c_void, data: *const u8, len: usize) {
     (effects(userdata).reply)(unsafe { std::slice::from_raw_parts(data, len) });
+}
+
+unsafe extern "C" fn report_size(_t: GhosttyTerminal, userdata: *mut c_void, out: *mut GhosttySizeReportSize) -> bool {
+    unsafe { *out = (*(userdata as *const Callbacks)).size };
+    true
 }
 
 unsafe extern "C" fn xtversion(_t: GhosttyTerminal, _userdata: *mut c_void) -> GhosttyString {
@@ -144,13 +150,15 @@ impl Terminal {
         unsafe {
             let mut raw = null_mut();
             assert_eq!(ghostty_terminal_new(std::ptr::null(), &mut raw, cols, rows), GhosttyResult_GHOSTTY_SUCCESS);
-            let mut callbacks = Box::new(Callbacks { effects, hold_until: None, snapshot: null_mut() });
+            let size = GhosttySizeReportSize { rows, columns: cols, cell_width: 0, cell_height: 0 };
+            let mut callbacks = Box::new(Callbacks { effects, size, hold_until: None, snapshot: null_mut() });
             let ud = &mut *callbacks as *mut Callbacks as *mut c_void;
             let set = |opt: GhosttyTerminalOption, v: *const c_void| {
                 assert_eq!(ghostty_terminal_set(raw, opt, v), GhosttyResult_GHOSTTY_SUCCESS, "terminal option {opt}");
             };
             set(GhosttyTerminalOption_GHOSTTY_TERMINAL_OPT_USERDATA, ud);
             set(GhosttyTerminalOption_GHOSTTY_TERMINAL_OPT_WRITE_PTY, write_pty as *const c_void);
+            set(GhosttyTerminalOption_GHOSTTY_TERMINAL_OPT_SIZE, report_size as *const c_void);
             set(GhosttyTerminalOption_GHOSTTY_TERMINAL_OPT_XTVERSION, xtversion as *const c_void);
             set(GhosttyTerminalOption_GHOSTTY_TERMINAL_OPT_RENDER_HOLD, render_hold as *const c_void);
             set(GhosttyTerminalOption_GHOSTTY_TERMINAL_OPT_TITLE_CHANGED, title_changed as *const c_void);
@@ -457,6 +465,7 @@ impl Terminal {
     }
 
     pub fn resize(&mut self, cols: u16, rows: u16, cell_w: u32, cell_h: u32) {
+        self.callbacks.size = GhosttySizeReportSize { rows, columns: cols, cell_width: cell_w, cell_height: cell_h };
         unsafe {
             ghostty_terminal_resize(self.raw, cols, rows, cell_w, cell_h);
         }

@@ -49,11 +49,7 @@ impl Client {
                 None if hidden => {
                     self.deferred.insert(id, size);
                 }
-                None => {
-                    let pane = self.new_pane(size);
-                    self.panes.insert(id, pane);
-                    self.seed_with(id, false, true);
-                }
+                None => self.open_pane(id, size),
             }
         }
         self.resume_visible();
@@ -68,8 +64,17 @@ impl Client {
 
     pub(super) fn restore_deferred(&mut self, id: u32) {
         if let Some(size) = self.deferred.remove(&id) {
-            self.panes.insert(id, self.new_pane(size));
-            self.seed_with(id, false, true);
+            self.open_pane(id, size);
+        }
+    }
+
+    fn open_pane(&mut self, id: u32, size: (u16, u16)) {
+        self.panes.insert(id, self.new_pane(size));
+        self.seed_with(id, false, true);
+        // A control client has no outer PTY to answer tmux's color queries.
+        // Match the defaults in set_xterm_js_colors.
+        for (code, rgb) in [(10, "ffff/ffff/ffff"), (11, "0000/0000/0000")] {
+            self.send(&format!(r#"refresh-client -r "%{id}:\033]{code};rgb:{rgb}\007""#), Req::Ignore);
         }
     }
 
@@ -501,7 +506,7 @@ mod tests {
         assert!(c.take_out().is_empty());
         c.feed(b"%extended-output %3 0 : background\n%extended-output %3 0 : more\n");
         let out = String::from_utf8(c.take_out()).unwrap();
-        assert_eq!(out.lines().count(), 1);
+        assert_eq!(out.lines().filter(|l| l.starts_with("capture-pane ")).count(), 1);
         assert!(out.contains("-t %3"));
         c.feed(b"%session-window-changed $0 @2\n");
         assert_eq!(c.panes[&2].size, (11, 6));

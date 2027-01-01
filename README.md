@@ -216,6 +216,7 @@ anything else, neither counted); otherwise it's a DIFF, a real fault.
 ```
 python -I tools\ctlcheck\check.py                      # every scenario, ~5 min
 python -I tools\ctlcheck\check.py --lifecycle          # layouts, sessions and reattaching
+python -I tools\ctlcheck\check.py --protocol           # PTY dimensions and terminal query replies
 python -I tools\ctlcheck\check.py --resize             # resize a hidden window with three live panes
 python -I tools\ctlcheck\check.py --multi              # two client sizes on one tmux session
 python -I tools\ctlcheck\check.py --tui                # Neovim, less, fzf and htop
@@ -348,6 +349,13 @@ mouse wheel to check that copy mode freezes output and catches up on exit.
 It moves a flooding pane between windows, switches while zoomed and
 checks fresh output after breaking out and rejoining a pane during detach.
 See `tools/ctlcheck/out/lifecycle/report.txt`.
+
+`--protocol` runs a raw-mode probe over direct SSH and inside tmux with
+both types of client. It checks cursor position, device attributes, window
+and cell sizes, bracketed paste and default colors across resizing, mode
+switches and reattachment. Direct SSH and ordinary tmux use the font's
+cell dimensions. In control mode, `refresh-client -C` takes only columns
+and rows, so the probe checks tmux's replies against its pane PTY.
 
 `--resize` shrinks and enlarges a cloaked Windows client in 80 steps each
 way and repeats the drag with scrolling output. It compares three panes

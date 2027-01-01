@@ -45,12 +45,27 @@ impl Shell {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PtySize {
+    cols: u32,
+    rows: u32,
+    width: u32,
+    height: u32,
+}
+
+impl PtySize {
+    pub fn new(cols: u16, rows: u16, cell: (u32, u32)) -> Self {
+        let (cols, rows) = (u32::from(cols), u32::from(rows));
+        Self { cols, rows, width: cols * cell.0, height: rows * cell.1 }
+    }
+}
+
 pub enum Command {
-    Open { id: WindowId, size: (u16, u16), shell: Shell, events: mpsc::Sender<Event>, wake: Box<dyn Fn() + Send + Sync> },
+    Open { id: WindowId, size: PtySize, shell: Shell, events: mpsc::Sender<Event>, wake: Box<dyn Fn() + Send + Sync> },
     /// Switching modes replaces all shells and the shared SSH connection.
     Reconnect,
     Data(WindowId, Generation, Vec<u8>),
-    Resize(WindowId, u16, u16),
+    Resize(WindowId, PtySize),
     Upload(WindowId, UploadTarget, Upload),
     /// The window closed: end its shell.
     Close(WindowId),
@@ -69,7 +84,7 @@ pub enum Upload {
 
 enum ShellCommand {
     Data(Generation, Vec<u8>),
-    Resize(u16, u16),
+    Resize(PtySize),
     Upload(UploadTarget, Upload),
 }
 
@@ -449,8 +464,8 @@ pub fn spawn(target: Target, forwards: Forwards, control: bool) -> Ssh {
                         Command::Data(id, generation, d) => {
                             windows.get(&id).map(|w| w.send(ShellCommand::Data(generation, d)));
                         }
-                        Command::Resize(id, c, r) => {
-                            windows.get(&id).map(|w| w.send(ShellCommand::Resize(c, r)));
+                        Command::Resize(id, size) => {
+                            windows.get(&id).map(|w| w.send(ShellCommand::Resize(size)));
                         }
                         Command::Upload(id, target, files) => {
                             windows.get(&id).map(|w| w.send(ShellCommand::Upload(target, files)));
@@ -472,7 +487,7 @@ pub fn spawn(target: Target, forwards: Forwards, control: bool) -> Ssh {
 async fn window_task(
     conn: Arc<Connection>,
     launch: Shell,
-    mut size: (u16, u16),
+    mut size: PtySize,
     mut rx: mpsc::UnboundedReceiver<ShellCommand>,
     events: mpsc::Sender<Event>,
     wake: Arc<dyn Fn() + Send + Sync>,
@@ -491,7 +506,7 @@ async fn window_task(
         let until = tokio::time::Instant::now() + Duration::from_secs(1);
         while let Ok(cmd) = tokio::time::timeout_at(until, rx.recv()).await {
             match cmd {
-                Some(ShellCommand::Resize(c, r)) => size = (c, r),
+                Some(ShellCommand::Resize(s)) => size = s,
                 Some(ShellCommand::Upload(target, _)) => {
                     if events.send(Event::Uploaded(target, Err("not connected".into()))).await.is_err() {
                         return;
@@ -515,7 +530,8 @@ pub const EVENT_CAPACITY: usize = 16;
 async fn recv_for(rx: &mut mpsc::UnboundedReceiver<ShellCommand>, generation: Generation, control: bool) -> Option<ShellCommand> {
     loop {
         match rx.recv().await {
-            // Direct terminal query replies and initial input use generation zero.
+            // Only initial direct input can precede Started. Query replies
+            // belong to the shell that emitted the query.
             Some(ShellCommand::Data(g, _)) if g != generation && (control || g != 0) => continue,
             cmd => return cmd,
         }
@@ -573,7 +589,7 @@ async fn shell(
     conn: &Arc<Connection>,
     launch: &Shell,
     generation: Generation,
-    size: &mut (u16, u16),
+    size: &mut PtySize,
     rx: &mut mpsc::UnboundedReceiver<ShellCommand>,
     events: &mpsc::Sender<Event>,
     wake: &Arc<dyn Fn() + Send + Sync>,
@@ -604,7 +620,7 @@ async fn shell(
     }
     // A control client reads commands and writes lines: no terminal (a pty
     // would echo the commands back).
-    if !control && let Err(e) = ch.request_pty(false, "xterm-256color", size.0 as u32, size.1 as u32, 0, 0, &[]).await {
+    if !control && let Err(e) = ch.request_pty(false, "xterm-256color", size.cols, size.rows, size.width, size.height, &[]).await {
         return Some(format!("ssh: {e}"));
     }
     let started = match launch {
@@ -671,10 +687,10 @@ async fn shell(
                     }
                     crate::presentlog::mark("ssh-written");
                 }
-                Some(ShellCommand::Resize(c, r)) => {
-                    *size = (c, r);
+                Some(ShellCommand::Resize(s)) => {
+                    *size = s;
                     if !control {
-                        let _ = wr.window_change(c as u32, r as u32, 0, 0).await;
+                        let _ = wr.window_change(s.cols, s.rows, s.width, s.height).await;
                     }
                 }
                 Some(ShellCommand::Upload(target, files)) => {

@@ -110,6 +110,7 @@ const CURSOR_TIMER: usize = 8;
 const UPLOAD_ERROR_TIMER: usize = 9;
 const CLIP_COPY_TIMER: usize = 10;
 const PASTE_TIMER: usize = 11;
+const RESIZE_TIMER: usize = 12;
 const UNCLOAK_AFTER_MS: u32 = 500;
 const PREWARM_FIRST_MS: u32 = 1;
 const PREWARM_EVERY_MS: u32 = 10;
@@ -215,7 +216,8 @@ struct App {
     blurred_pane: Option<u32>,
     ssh: ssh::Ssh,
     events: Receiver<ssh::Event>,
-    generation: ssh::Generation,
+    generation: Rc<Cell<ssh::Generation>>,
+    pty: Option<ssh::PtySize>,
     cols: u16,
     rows: u16,
     high_surrogate: Option<u16>,
@@ -242,6 +244,8 @@ struct App {
     // Frame pacing: see request_draw.
     last_draw: Instant,
     draw_at: Option<Instant>,
+    was_restored: bool,
+    resize_pending: bool,
     // A draw waiting for a GPU buffer, and whether it needs the whole frame.
     waiting_for_buffer: Option<bool>,
     minimized: bool,
@@ -381,7 +385,7 @@ impl App {
         let out = self.panes.take_out();
         if !out.is_empty() {
             crate::presentlog::mark("send");
-            self.ssh.send(ssh::Command::Data(self.id, self.generation, out));
+            self.ssh.send(ssh::Command::Data(self.id, self.generation.get(), out));
         }
     }
 
@@ -405,6 +409,10 @@ impl App {
     }
 
     fn draw(&mut self, full: bool) {
+        let full = full || self.resize_pending;
+        if self.resize_pending {
+            self.sync_window(false);
+        }
         if self.minimized {
             return;
         }
@@ -524,6 +532,7 @@ impl App {
     // client area and DPI together, including when only the font changed.
     // Returns whether the window needs repainting.
     fn sync_window(&mut self, settings_changed: bool) -> bool {
+        self.resize_pending = false;
         let mut rc = RECT::default();
         let (monitor, dpi) = unsafe {
             // Only suspend this window's drawing. Keep consuming output,
@@ -557,12 +566,16 @@ impl App {
             return restored; // output may have changed without a resize
         }
         self.renderer.resize(w, h);
-        if (cols, rows) != (self.cols, self.rows) {
-            self.cols = cols;
-            self.rows = rows;
-            self.ssh.send(ssh::Command::Resize(self.id, cols, rows));
+        (self.cols, self.rows) = (cols, rows);
+        let cell = (self.fonts.cell_w as u32, self.fonts.cell_h as u32);
+        if let Some(size) = &mut self.pty {
+            let next = ssh::PtySize::new(cols, rows, cell);
+            if *size != next {
+                *size = next;
+                self.ssh.send(ssh::Command::Resize(self.id, next));
+            }
         }
-        self.panes.resize(cols, rows, (self.fonts.cell_w as u32, self.fonts.cell_h as u32));
+        self.panes.resize(cols, rows, cell);
         self.flush();
         true
     }
@@ -616,7 +629,7 @@ impl App {
                 ssh::Event::Started(generation) => {
                     trace!(mark("started".into()));
                     self.cancel_paste(); // discard anything queued while disconnected
-                    self.generation = generation;
+                    self.generation.set(generation);
                     self.blurred_pane = None;
                     self.panes.started();
                     any = true;
@@ -625,12 +638,12 @@ impl App {
                     self.reset_input();
                     crate::presentlog::mark("shell-ended");
                     trace!(mark(format!("message {reason}")));
-                    self.generation = 0;
+                    self.generation.set(0);
                     self.panes.ended(&reason);
                     any = true;
                 }
                 ssh::Event::Uploaded(target, result) => {
-                    if target.generation != self.generation {
+                    if target.generation != self.generation.get() {
                         self.upload_error("session changed, paths not pasted");
                     } else {
                         match result {
@@ -740,11 +753,11 @@ impl App {
     }
 
     fn upload(&self, upload: ssh::Upload) {
-        let Some(pane) = self.panes.active_pane().filter(|_| self.generation != 0) else {
+        let Some(pane) = self.panes.active_pane().filter(|_| self.generation.get() != 0) else {
             self.upload_error("not connected to a pane");
             return;
         };
-        let target = ssh::UploadTarget { generation: self.generation, pane };
+        let target = ssh::UploadTarget { generation: self.generation.get(), pane };
         self.ssh.send(ssh::Command::Upload(self.id, target, upload));
     }
 
@@ -1282,7 +1295,8 @@ impl App {
         let at = unsafe { attach(&self.ssh, self.id, self.hwnd.0 as isize, shell, self.cols, self.rows, cell) };
         self.panes = at.panes;
         self.events = at.events;
-        self.generation = 0;
+        self.generation = at.generation;
+        self.pty = at.pty;
         self.wake_pending = at.wake_pending;
         self.hold_armed = at.hold_armed;
         #[cfg(feature = "bench")]
@@ -1323,6 +1337,26 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                     SetTimer(Some(hwnd), DISPLAY_TIMER, DISPLAY_SETTLE_MS, None);
                 }
                 with_app(&mut |app| {
+                    if msg == WM_SIZE {
+                        // Collapse a burst of normal-window sizes into the next
+                        // frame. Keep maximize, minimize and restore immediate.
+                        let normal = wp.0 == SIZE_RESTORED as usize;
+                        let was_normal = std::mem::replace(&mut app.was_restored, normal);
+                        if normal && was_normal && !app.minimized && app.waiting_for_buffer.is_none()
+                            && app.last_draw.elapsed() < app.frame
+                        {
+                            // During a drag Windows runs its own message loop.
+                            // Wake it if the mouse stops before our next frame.
+                            if !app.resize_pending {
+                                SetTimer(Some(hwnd), RESIZE_TIMER, app.frame.as_millis() as u32, None);
+                            }
+                            app.resize_pending = true;
+                            app.request_draw();
+                            return;
+                        }
+                    } else if msg == WM_MOVE && app.resize_pending {
+                        return;
+                    }
                     if msg == WM_DISPLAYCHANGE {
                         app.monitor = 0; // the same monitor may have a new rate
                     }
@@ -1331,6 +1365,13 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                     }
                 });
                 DefWindowProcW(hwnd, msg, wp, lp)
+            }
+            WM_TIMER if wp.0 == RESIZE_TIMER => {
+                let _ = KillTimer(Some(hwnd), RESIZE_TIMER);
+                with_app(&mut |app| {
+                    if app.resize_pending { app.draw(true); }
+                });
+                LRESULT(0)
             }
             WM_POWERBROADCAST if matches!(wp.0 as u32, PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND | PBT_APMRESUMECRITICAL) => {
                 SetTimer(Some(hwnd), DISPLAY_TIMER, DISPLAY_SETTLE_MS, None);
@@ -1364,7 +1405,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 BeginPaint(hwnd, &mut ps);
                 let _ = EndPaint(hwnd, &ps);
                 with_app(&mut |app| {
-                    if app.sync_window(false) || app.renderer.needs_paint() {
+                    if !app.resize_pending && (app.sync_window(false) || app.renderer.needs_paint()) {
                         app.draw(true);
                     }
                 });
@@ -1865,6 +1906,8 @@ fn monitor_rect(name: &str, whole: bool) -> Option<RECT> {
 // What a window needs to show a mode: its panes, and the output for them
 // from its shell, opened here on the connection.
 struct Attached {
+    generation: Rc<Cell<ssh::Generation>>,
+    pty: Option<ssh::PtySize>,
     panes: Box<dyn panes::Panes>,
     events: Receiver<ssh::Event>,
     wake_pending: Arc<AtomicBool>,
@@ -1884,9 +1927,11 @@ unsafe fn attach(ssh: &ssh::Ssh, id: ssh::WindowId, h: isize, shell: Shell, cols
     let wake_pending = Arc::new(AtomicBool::new(false));
     let wake_flag = wake_pending.clone();
     let control = shell.control();
+    let size = ssh::PtySize::new(cols, rows, cell);
+    let generation = Rc::new(Cell::new(0));
     ssh.send(ssh::Command::Open {
         id,
-        size: (cols, rows),
+        size,
         shell,
         events: ev_tx,
         wake: Box::new(move || wake_output(h, &wake_flag)),
@@ -1902,11 +1947,18 @@ unsafe fn attach(ssh: &ssh::Ssh, id: ssh::WindowId, h: isize, shell: Shell, cols
     let panes: Box<dyn panes::Panes> = if control {
         Box::new(tmux::Client::new(h, cols, rows, cell, Rc::new(on_hold)))
     } else {
+        let replies = generation.clone();
         let term = ghostty::Terminal::new(
             cols,
             rows,
             ghostty::Effects {
-                reply: Box::new(move |d: &[u8]| reply_ssh.send(ssh::Command::Data(id, 0, d.to_vec()))),
+                // A reply belongs only to the PTY that asked for it.
+                reply: Box::new(move |d: &[u8]| {
+                    let g = replies.get();
+                    if g != 0 {
+                        reply_ssh.send(ssh::Command::Data(id, g, d.to_vec()));
+                    }
+                }),
                 clipboard_write: Box::new(move |text: &str| clipboard::set_text(HWND(h as *mut _), text)),
                 clipboard_read: Box::new(move || clipboard::get_text(HWND(h as *mut _))),
                 render_hold: Box::new(on_hold),
@@ -1916,7 +1968,7 @@ unsafe fn attach(ssh: &ssh::Ssh, id: ssh::WindowId, h: isize, shell: Shell, cols
         );
         Box::new(direct::Direct::new(term, cols, rows, cell))
     };
-    Attached { panes, events: ev_rx, wake_pending, hold_armed }
+    Attached { generation, pty: (!control).then_some(size), panes, events: ev_rx, wake_pending, hold_armed }
 }
 
 // A maximized window with its own terminal and shell on the shared connection.
@@ -1972,7 +2024,8 @@ unsafe fn init_window(hwnd: HWND, ssh: ssh::Ssh, id: ssh::WindowId, shell: Shell
                     blurred_pane: None,
                     ssh,
                     events: at.events,
-                    generation: 0,
+                    generation: at.generation,
+                    pty: at.pty,
                     cols,
                     rows,
                     high_surrogate: None,
@@ -1989,6 +2042,8 @@ unsafe fn init_window(hwnd: HWND, ssh: ssh::Ssh, id: ssh::WindowId, shell: Shell
                     search_posted: false,
                     last_draw: Instant::now(),
                     draw_at: None,
+                    was_restored: false,
+                    resize_pending: false,
                     waiting_for_buffer: None,
                     minimized: IsIconic(hwnd).as_bool(),
                     frame: refresh_interval(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)),
@@ -2197,6 +2252,28 @@ fn delayed_input_stays_with_its_tmux_pane() {
 }
 
 #[test]
+fn terminal_replies_stay_with_the_querying_shell() {
+    unsafe {
+        let hwnd = CreateWindowExW(WS_EX_TOOLWINDOW, w!("STATIC"), w!("SVTEST-report"), WS_POPUP, -32000, -32000, 800, 600, None, None, None, None).unwrap();
+        let (ssh, mut commands) = ssh::Ssh::test_channel();
+        assert!(init_window(hwnd, ssh, 1, Shell::Direct(None)));
+        let ssh::Command::Open { events, .. } = commands.try_recv().unwrap() else { panic!("missing open") };
+        let mut app = APPS.with(|apps| apps.borrow_mut().remove(&(hwnd.0 as isize)).unwrap());
+        app.minimized = true;
+        events.try_send(ssh::Event::Started(7)).unwrap();
+        events.try_send(ssh::Event::Output(b"\x1b[4;9H\x1b[6n".to_vec())).unwrap();
+        events.try_send(ssh::Event::Ended("disconnected".into())).unwrap();
+        events.try_send(ssh::Event::Started(8)).unwrap();
+        events.try_send(ssh::Event::Output(b"\x1b[6n".to_vec())).unwrap();
+        app.on_output(std::time::Duration::from_secs(1));
+        assert!(matches!(commands.try_recv(), Ok(ssh::Command::Data(1, 7, b)) if b == b"\x1b[4;9R"));
+        assert!(matches!(commands.try_recv(), Ok(ssh::Command::Data(1, 8, b)) if b == b"\x1b[1;1R"));
+        assert!(commands.try_recv().is_err());
+        DestroyWindow(hwnd).unwrap();
+    }
+}
+
+#[test]
 fn upload_completion_cannot_cross_a_reconnect() {
     unsafe {
         let hwnd = CreateWindowExW(WS_EX_TOOLWINDOW, w!("STATIC"), w!("SVTEST-upload"), WS_POPUP, -32000, -32000, 800, 600, None, None, None, None).unwrap();
@@ -2340,6 +2417,39 @@ fn minimized_output_waits_for_restore_to_draw() {
 }
 
 #[test]
+fn resize_burst_uses_the_last_client_rect() {
+    unsafe {
+        let hwnd = CreateWindowExW(WS_EX_TOOLWINDOW, w!("STATIC"), w!("SVTEST-burst"), WS_POPUP, -32000, -32000, 800, 600, None, None, None, None).unwrap();
+        let (ssh, mut commands) = ssh::Ssh::test_channel();
+        assert!(init_window(hwnd, ssh, 1, Shell::Direct(None)));
+        assert!(matches!(commands.try_recv(), Ok(ssh::Command::Open { .. })));
+        let key = hwnd.0 as isize;
+        wndproc(hwnd, WM_SIZE, WPARAM(SIZE_RESTORED as usize), LPARAM(0));
+        APPS.with(|apps| {
+            let mut apps = apps.borrow_mut();
+            let app = apps.get_mut(&key).unwrap();
+            app.last_draw = Instant::now();
+            app.frame = std::time::Duration::from_secs(1);
+        });
+        for w in [900, 1000, 1100] {
+            SetWindowPos(hwnd, None, 0, 0, w, 600, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE).unwrap();
+            wndproc(hwnd, WM_SIZE, WPARAM(SIZE_RESTORED as usize), LPARAM(0));
+            wndproc(hwnd, WM_PAINT, WPARAM(0), LPARAM(0));
+        }
+        assert!(commands.try_recv().is_err());
+        // The user pauses with the mouse still down in the modal sizing loop.
+        wndproc(hwnd, WM_TIMER, WPARAM(RESIZE_TIMER), LPARAM(0));
+        let app = APPS.with(|apps| apps.borrow_mut().remove(&key).unwrap());
+        assert_eq!((app.renderer.w, app.renderer.h), (1100, 600));
+        let (cols, rows) = app.fonts.grid_size(1100, 600);
+        let size = ssh::PtySize::new(cols, rows, (app.fonts.cell_w as u32, app.fonts.cell_h as u32));
+        assert!(matches!(commands.try_recv(), Ok(ssh::Command::Resize(1, s)) if s == size));
+        assert!(commands.try_recv().is_err());
+        DestroyWindow(hwnd).unwrap();
+    }
+}
+
+#[test]
 fn resize_after_undocking() {
     // A hidden STATIC window lets us change the real client area without
     // delivering WM_SIZE to the app. No network or physical hotplug needed.
@@ -2380,7 +2490,6 @@ fn resize_after_undocking() {
                 assert_eq!((app.cols, app.rows), (cols, rows));
                 assert_eq!(app.fonts.dpi, GetDpiForWindow(hwnd));
             });
-            assert!(matches!(commands.try_recv(), Ok(ssh::Command::Resize(1, c, r)) if (c, r) == (cols, rows)));
             let ssh::Command::Data(1, 1, data) = commands.try_recv().unwrap() else { panic!("missing tmux resize") };
             assert!(data.starts_with(format!("refresh-client -C {cols}x{}\n", rows - 1).as_bytes()));
             acknowledge(&data);
