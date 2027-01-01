@@ -18,6 +18,7 @@
 // Backends (one per graphics API) only move these to the GPU, draw, and
 // present: see Backend.
 use crate::font::{Fonts, Glyph, IdMap, Lut};
+use windows::Win32::Foundation::HANDLE;
 
 pub mod d3d11;
 mod present11;
@@ -88,6 +89,7 @@ pub trait Backend {
     fn ready(&mut self) -> bool {
         true
     }
+    fn wait_handles(&self, out: &mut Vec<HANDLE>);
     // The rest is for the bench (--bench-render): checking and timing frames.
     /// Bench: keep a copy of each presented frame (see presented).
     #[cfg_attr(not(feature = "bench"), allow(dead_code))]
@@ -515,6 +517,10 @@ impl Grid {
 
     pub fn ready(&mut self) -> bool {
         self.backend.ready()
+    }
+
+    pub fn wait_handles(&self, out: &mut Vec<HANDLE>) {
+        self.backend.wait_handles(out);
     }
 
     #[cfg(feature = "bench")]

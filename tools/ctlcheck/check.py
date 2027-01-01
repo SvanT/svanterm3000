@@ -24,6 +24,7 @@ screen.
     python tools/ctlcheck/check.py --editor
     python tools/ctlcheck/check.py --keyboard
     python tools/ctlcheck/check.py --mouse
+    python tools/ctlcheck/check.py --pacing hidden
     python tools/ctlcheck/check.py --latency idle
     python tools/ctlcheck/check.py --prompts
 
@@ -451,6 +452,84 @@ def second_window(hwnd, title):
             return other
         time.sleep(0.005)
     raise RuntimeError("no second window")
+
+
+def pacing(mode, app, hwnd, other, app_dump, report, out):
+    """Keep a real presentation buffer queued while the other window types."""
+    send = user32.SendMessageW
+    send.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    frame = 0x8009  # WM_APP_TEST_FRAME
+    path = os.path.join(out, "present.log")
+    time.sleep(1)
+    if mode == "visible":
+        rect = wintypes.RECT()
+        user32.GetWindowRect(wintypes.HWND(hwnd), ctypes.byref(rect))
+        if not user32.SetWindowPos(wintypes.HWND(other), None, rect.left-720, rect.top, 0, 0, 0x15):
+            raise ctypes.WinError()
+        time.sleep(.3)
+    with open(path) as log:
+        freq = int(log.readline().split()[1])
+        if sum(line.startswith("M gpu-ready ") for line in log) != 2:
+            raise RuntimeError("pacing test needs two GPU windows")
+
+    rows = app_dump(hwnd)["0"]["grid"][1]
+
+    def run(label, delay, full):
+        cpu = cpu_seconds(app)
+        target = ctypes.c_ulonglong()
+        ctypes.windll.kernelbase.QueryInterruptTimePrecise(ctypes.byref(target))
+        # One buffer on screen, two queued for distinct future refreshes.
+        if delay:
+            send(hwnd, frame, target.value + delay*10000, 0)
+        offset = os.path.getsize(path)
+        send(hwnd, frame, target.value + (delay+50)*10000 if delay else 0, 0)
+        if full:
+            user32.PostMessageW(hwnd, frame, 0, 0)
+            time.sleep(.015)
+        start = time.perf_counter()
+        send(other, 0x200, 0, 10 | (10 << 16))
+        send(other, 0x102, ord("x"), 0)
+        dispatch = (time.perf_counter()-start)*1000
+        time.sleep(.58)
+        used = (cpu_seconds(app) - cpu)*1000
+        frames = {hwnd: [], other: []}
+        redrawn = []
+        drawing = None
+        retries = 0
+        with open(path) as log:
+            log.seek(offset)
+            for line in log:
+                if line.startswith("M app-draw "):
+                    drawing = int(line.split()[3])
+                elif line.startswith("F ") and drawing in frames:
+                    frames[drawing].append(int(line.split()[1]))
+                elif line.startswith("DRAW ") and drawing == hwnd:
+                    redrawn.append(int(line.split()[2]))
+                elif line.startswith("M no-free-buffer"):
+                    retries += 1
+        if len(frames[hwnd]) < 2 or not frames[other]:
+            raise RuntimeError(f"missing frames: {frames}")
+        def ms(t):
+            return (t-frames[hwnd][0])*1000/freq
+        report.append(f"{label}: {retries} busy checks, {used:.1f} ms CPU, input {dispatch:.1f} ms, "
+                      f"other frame {ms(frames[other][0]):.1f} ms, last frame {ms(frames[hwnd][-1]):.1f} ms")
+        print(report[-1], flush=True)
+        if delay:
+            if ms(frames[hwnd][1]) < delay/2:
+                raise RuntimeError("test did not hold the presentation buffers")
+            if frames[other][0] >= frames[hwnd][1]:
+                raise RuntimeError("the second window waited for the first")
+            if full and rows not in redrawn[1:]:
+                raise RuntimeError(f"lost full redraw: {redrawn} rows")
+        report.append("same " + label)
+
+    run("normal", 0, False)
+    run("delayed", 350, False)
+    run("full redraw", 350, True)
+    for window in (hwnd, other):
+        if not show(app_dump(window)["0"]["rows"][0]).startswith("xxx"):
+            raise RuntimeError("input lost during delayed presentation")
+    return 0
 
 
 def multi(name, rdir, small, large, app_dump, report):
@@ -2341,6 +2420,7 @@ def main():
     ap.add_argument("--latency", choices=("idle", "hidden", "split", "second", "normal", "ssh"), help="measure typing in a visible test window")
     ap.add_argument("--resize", action="store_true", help="resize the Windows client with three live panes")
     ap.add_argument("--multi", action="store_true", help="check two differently sized clients on one session")
+    ap.add_argument("--pacing", choices=("hidden", "visible", "covered"), help="test input with GPU buffers busy")
     ap.add_argument("--input", action="store_true", help="check keys, pastes, mouse reports and selection in tmux panes")
     ap.add_argument("--sync", action="store_true", help="compare synchronized panes with native tmux")
     ap.add_argument("--clipboard", action="store_true", help="check tmux buffers, Neovim and OSC 52 with a fake clipboard")
@@ -2407,6 +2487,8 @@ def main():
         mode = "pressure-" + args.pressure
     if args.latency:
         mode = "latency-" + args.latency
+    if args.pacing:
+        mode = "pacing-" + args.pacing
     if args.restore:
         mode = f"restore-{args.restore}"
     if args.soak:
@@ -2436,6 +2518,8 @@ def main():
         if args.latency in ("hidden", "split", "second"):
             create = {"hidden": "new-window -d", "split": "split-window -dv", "second": "new-session -ds load"}[args.latency]
             remote(f"{t} {create} 'while ! test -f {rdir}/go; do sleep .02; done; timeout 18 base64 /dev/urandom; sleep 60'")
+    elif args.pacing:
+        remote(f"{t} -f /dev/null new-session -ds cc 'stty raw -echo; exec cat'")
     elif args.mouse:
         job = tui_program(rdir, "nvim --clean -i NONE -n -c 'set mouse=a nowrap scrolloff=0' mouse.txt")
         remote(f"""awk 'BEGIN {{for (i=1;i<=200;i++) printf "row%03d alpha 漢字 omega\\n",i}}' > {rdir}/mouse.txt &&
@@ -2535,13 +2619,19 @@ def main():
         env["SVSIZE"] = "960x640"
         if args.multi or args.status or args.soak:
             env.update(SVWHOLE="1", SVHIDDEN="1")
-        if args.resize or args.multi or args.drag or args.status or args.soak or args.tui or args.editor or args.latency or args.mouse:
+        if args.resize or args.multi or args.drag or args.status or args.soak or args.tui or args.editor or args.latency or args.mouse or args.pacing:
             user32.SetThreadDpiAwarenessContext(ctypes.c_void_p(-4))
             env["SVPRESENTLOG"] = os.path.join(out, "present.log")
         else:
             env["SVRENDERER"] = "gdi"
         si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
         si.wShowWindow = 4 if args.latency else subprocess.SW_HIDE  # SW_SHOWNOACTIVATE
+        if args.pacing:
+            env.update(SVCOMPBUFS="3", SVSIZE="720x400", SVALLDRAWS="1")
+            if args.pacing == "hidden":
+                env["SVHIDDEN"] = "1"
+            else:
+                si.wShowWindow = 4
     with open(os.path.join(ROOT, "config.json"), encoding="utf-8") as f:
         host = json.load(f)["sshHost"]
     with open(os.path.join(out, "config.json"), "w", encoding="utf-8") as f:
@@ -2592,6 +2682,12 @@ def main():
 
         if args.tui:
             failed = tui_checks(name, rdir, hwnd, app_dump, report)
+        elif args.pacing:
+            other = second_window(hwnd, title)
+            try:
+                failed = pacing(args.pacing, app, hwnd, other, app_dump, report, out)
+            finally:
+                user32.PostMessageW(other, WM_CLOSE, 0, 0)
         elif args.mouse:
             failed = mouse_checks(t, rdir, hwnd, app_dump, report, out)
         elif args.editor:

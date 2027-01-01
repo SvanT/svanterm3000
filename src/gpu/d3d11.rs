@@ -382,7 +382,7 @@ impl Backend for D3d11 {
             return false;
         }
         let Some((rtv, age)) = self.out.target() else {
-            // target() already waited up to a second for a free buffer.
+            // A buffer was available before drawing. The presenter failed.
             self.lost = true;
             return false;
         };
@@ -423,6 +423,10 @@ impl Backend for D3d11 {
 
     fn ready(&mut self) -> bool {
         self.out.ready()
+    }
+
+    fn wait_handles(&self, out: &mut Vec<HANDLE>) {
+        self.out.wait_handles(out);
     }
 
     fn lost(&mut self) -> bool {

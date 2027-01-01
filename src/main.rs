@@ -75,6 +75,8 @@ const WM_APP_DUMP_PANES: u32 = WM_APP + 5;
 const WM_APP_TEST_KEY: u32 = WM_APP + 7;
 #[cfg(feature = "bench")]
 const WM_APP_TRANSLATE_KEY: u32 = WM_APP + 8;
+#[cfg(feature = "bench")]
+const WM_APP_TEST_FRAME: u32 = WM_APP + 9;
 // Not in the windows crate's WindowsAndMessaging module.
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const MOUSE_BUTTONS: [GhosttyMouseButton; 3] = [
@@ -240,6 +242,8 @@ struct App {
     // Frame pacing: see request_draw.
     last_draw: Instant,
     draw_at: Option<Instant>,
+    // A draw waiting for a GPU buffer, and whether it needs the whole frame.
+    waiting_for_buffer: Option<bool>,
     minimized: bool,
     frame: std::time::Duration,
     monitor: isize,
@@ -404,11 +408,12 @@ impl App {
         if self.minimized {
             return;
         }
-        // GPU renderer: no buffer free yet (the last frame waits for its
-        // vblank): try again shortly rather than block in Present, so input
-        // and output keep being handled. Shown at the same vblank either way.
-        if !full && !self.renderer.ready() {
-            let retry = Instant::now() + std::time::Duration::from_micros(500);
+        // Even a full redraw mustn't block input to the other windows.
+        // While busy, check once a frame. When idle, wait for the buffer.
+        let full = self.waiting_for_buffer.take().unwrap_or(false) || full;
+        if !self.renderer.ready() {
+            self.waiting_for_buffer = Some(full);
+            let retry = Instant::now() + self.frame;
             self.draw_at = Some(retry);
             pacer_schedule(retry);
             return;
@@ -489,7 +494,7 @@ impl App {
     // flood, for the same latency (measured on a 60 Hz monitor, where
     // waiting for the next frame would add up to 16.7 ms).
     fn request_draw(&mut self) {
-        if self.minimized {
+        if self.minimized || self.waiting_for_buffer.is_some() {
             return;
         }
         let now = Instant::now();
@@ -526,6 +531,7 @@ impl App {
             if IsIconic(self.hwnd).as_bool() {
                 self.minimized = true;
                 self.draw_at = None;
+                self.waiting_for_buffer = None;
                 if self.renderer.blinking() {
                     let _ = KillTimer(Some(self.hwnd), CURSOR_TIMER);
                     self.renderer.stop_blinking();
@@ -1540,6 +1546,15 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 LRESULT(0)
             }
             #[cfg(feature = "bench")]
+            WM_APP_TEST_FRAME if std::env::var_os("SVNOCLIPBOARD").is_some() => {
+                with_app(&mut |app| {
+                    crate::presentlog::TARGET_TIME.set(wp.0 as u64);
+                    app.draw(true);
+                    crate::presentlog::TARGET_TIME.set(0);
+                });
+                LRESULT(0)
+            }
+            #[cfg(feature = "bench")]
             WM_APP_TEST_KEY if std::env::var_os("SVNOCLIPBOARD").is_some() => {
                 with_app(&mut |app| {
                     app.on_keydown(wp.0 as u16, lp.0 as GhosttyMods, 1);
@@ -1643,16 +1658,49 @@ thread_local! {
 
 fn pacer_schedule(at: Instant) {
     PACER.with(|p| {
-        if p.deadline.get().is_some_and(|d| d <= at) {
-            return;
-        }
-        p.deadline.set(Some(at));
-        // Relative due time, in 100 ns units.
-        let due = -((at.saturating_duration_since(Instant::now()).as_nanos() / 100).max(1) as i64);
-        unsafe {
-            let _ = SetWaitableTimer(p.timer, &due, 0, None, None, false);
+        if p.deadline.get().is_none_or(|d| at < d) {
+            p.deadline.set(Some(at));
         }
     });
+}
+
+// No queued messages. Borrow buffer events only for this wait: a resize
+// or device change can replace them on the next message.
+fn pacer_wait(handles: &mut Vec<HANDLE>) {
+    handles.truncate(1); // the pacing timer
+    // Windows leaves one of the 64 wait slots for the message queue.
+    let mut owners = [0isize; 63];
+    let mut next = None;
+    APPS.with(|apps| {
+        for (&id, app) in apps.borrow().iter() {
+            let Some(at) = app.draw_at else { continue };
+            if app.waiting_for_buffer.is_some() {
+                let before = handles.len();
+                app.renderer.wait_handles(handles);
+                if handles.len() > before && handles.len() <= owners.len() {
+                    owners[before..handles.len()].fill(id);
+                    continue;
+                }
+                // Too many windows waiting: use this one's frame deadline.
+                handles.truncate(before);
+            }
+            next = Some(at.min(next.unwrap_or(at)));
+        }
+    });
+    unsafe {
+        if let Some(at) = next {
+            let due = -((at.saturating_duration_since(Instant::now()).as_nanos() / 100).max(1) as i64);
+            let _ = SetWaitableTimer(handles[0], &due, 0, None, None, false);
+        }
+        let index = MsgWaitForMultipleObjectsEx(Some(handles), INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE).0 as usize;
+        if (1..handles.len()).contains(&index) {
+            APPS.with(|apps| {
+                if let Some(app) = apps.borrow_mut().get_mut(&owners[index]) {
+                    app.draw(false);
+                }
+            });
+        }
+    }
 }
 
 // Draw every window whose paced draw is due.
@@ -1941,6 +1989,7 @@ unsafe fn init_window(hwnd: HWND, ssh: ssh::Ssh, id: ssh::WindowId, shell: Shell
                     search_posted: false,
                     last_draw: Instant::now(),
                     draw_at: None,
+                    waiting_for_buffer: None,
                     minimized: IsIconic(hwnd).as_bool(),
                     frame: refresh_interval(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)),
                     monitor: MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST).0 as isize,
@@ -2256,6 +2305,7 @@ fn minimized_output_waits_for_restore_to_draw() {
             app.draw(true);
             assert!(app.renderer.blinking());
             app.draw_at = Some(Instant::now());
+            app.waiting_for_buffer = Some(true);
             app.last_draw
         });
         let _ = ShowWindow(hwnd, SW_SHOWMINNOACTIVE);
@@ -2268,6 +2318,7 @@ fn minimized_output_waits_for_restore_to_draw() {
             let app = apps.get_mut(&key).unwrap();
             assert_eq!(app.panes.cursor(), (4, 0));
             assert!(app.draw_at.is_none());
+            assert!(app.waiting_for_buffer.is_none());
             app.draw(true);
             assert_eq!(app.last_draw, before);
             assert!(!app.renderer.blinking());
@@ -2498,7 +2549,7 @@ fn main() {
         // keystroke would wait behind output. The key range also takes the
         // WM_CHAR that TranslateMessage just posted for a keystroke.
         let mut msg = MSG::default();
-        let timer = PACER.with(|p| p.timer);
+        let mut handles = vec![PACER.with(|p| p.timer)];
         loop {
             // A flood keeps the queue busy, so a due draw can't wait for the
             // queue to empty: check the deadline every time round.
@@ -2509,11 +2560,7 @@ fn main() {
                 || PeekMessageW(&mut msg, None, WM_KEYFIRST, WM_KEYLAST, PM_REMOVE).as_bool();
             if !input {
                 if !PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
-                    // Nothing queued: sleep until a message or the pacing timer.
-                    let r = MsgWaitForMultipleObjectsEx(Some(&[timer]), INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
-                    if r == WAIT_OBJECT_0 {
-                        pacer_fire();
-                    }
+                    pacer_wait(&mut handles);
                     continue;
                 }
             }

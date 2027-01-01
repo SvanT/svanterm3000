@@ -14,7 +14,7 @@ use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::DirectComposition::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
-use windows::Win32::System::Threading::{WaitForMultipleObjects, WaitForSingleObject};
+use windows::Win32::System::Threading::WaitForSingleObject;
 use windows::core::*;
 
 // COMPOSITIONOBJECT_ALL_ACCESS (read | write).
@@ -33,6 +33,7 @@ pub(super) trait Presenter {
     fn present(&mut self) -> bool;
     /// A buffer is free now: a frame can be drawn and shown without waiting.
     fn ready(&mut self) -> bool;
+    fn wait_handles(&self, out: &mut Vec<HANDLE>);
     /// The presenter can't show anything any more (make it again).
     fn lost(&mut self) -> bool;
     /// Let go of the views into the buffers (before the context's state is
@@ -207,17 +208,18 @@ impl Presenter for Comp {
     }
 
     fn target(&mut self) -> Option<(ID3D11RenderTargetView, Option<u32>)> {
-        // Callers that didn't ask ready() (the bench, a full redraw) wait
-        // here for a buffer.
-        let mut i = self.free();
-        if i.is_none() && !self.bufs.is_empty() {
-            let events: Vec<HANDLE> = std::iter::once(*self.lost_event).chain(self.bufs.iter().map(|b| *b.available)).collect();
-            unsafe { WaitForMultipleObjects(&events, false, 1000) };
+        // Only the synchronous renderer benchmarks bypass ready().
+        let i = self.free();
+        #[cfg(feature = "bench")]
+        let i = if i.is_none() && !self.bufs.is_empty() {
+            let mut events = Vec::new();
+            self.wait_handles(&mut events);
+            unsafe { windows::Win32::System::Threading::WaitForMultipleObjects(&events, false, 1000) };
             if self.lost() {
                 return None;
             }
-            i = self.free();
-        }
+            self.free()
+        } else { i };
         let i = i?;
         self.current = Some(i);
         let age = self.bufs[i].frame.map(|f| (self.frames + 1 - f) as u32);
@@ -238,6 +240,10 @@ impl Presenter for Comp {
             self.ctx.OMSetRenderTargets(None, None);
             self.ctx.Flush();
             let id = crate::presentlog::enabled().then(|| self.mgr.GetNextPresentId());
+            #[cfg(feature = "bench")]
+            if let target @ 1.. = crate::presentlog::TARGET_TIME.get() {
+                let _ = self.mgr.SetTargetTime(SystemInterruptTime { value: target });
+            }
             // Present submits the frame to the driver right here (~0.5 ms).
             let r = self.surf.SetBuffer(&self.bufs[i].buf).and_then(|_| self.mgr.Present());
             if let Some(id) = id && r.is_ok() {
@@ -261,6 +267,11 @@ impl Presenter for Comp {
             crate::presentlog::mark(&format!("no-free-buffer[{}]", state.join(",")));
         }
         free
+    }
+
+    fn wait_handles(&self, out: &mut Vec<HANDLE>) {
+        out.push(*self.lost_event);
+        out.extend(self.bufs.iter().map(|b| *b.available));
     }
 
     fn lost(&mut self) -> bool {

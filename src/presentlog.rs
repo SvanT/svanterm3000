@@ -21,6 +21,9 @@ mod imp {
 
     static LOG: Mutex<Option<std::fs::File>> = Mutex::new(None);
 
+    // The pacing test can queue a frame for a future display time.
+    thread_local! { pub static TARGET_TIME: std::cell::Cell<u64> = const { std::cell::Cell::new(0) }; }
+
     fn qpc() -> i64 {
         let mut t = 0;
         unsafe {

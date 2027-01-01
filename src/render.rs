@@ -399,6 +399,12 @@ impl Renderer {
         self.gpu.as_mut().is_none_or(|g| g.ready() || g.lost())
     }
 
+    pub fn wait_handles(&self, out: &mut Vec<HANDLE>) {
+        if let Some(g) = &self.gpu {
+            g.wait_handles(out);
+        }
+    }
+
     /// Bench: keep a copy of each frame the GPU presents.
     #[cfg(feature = "bench")]
     pub fn capture(&mut self, on: bool) {

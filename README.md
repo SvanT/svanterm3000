@@ -222,6 +222,7 @@ python -I tools\ctlcheck\check.py --tui                # Neovim, less, fzf and h
 python -I tools\ctlcheck\check.py --editor             # profile drawing in Neovim
 python -I tools\ctlcheck\check.py --keyboard           # Windows layout and held keys in both tmux modes
 python -I tools\ctlcheck\check.py --mouse              # Neovim, Shift selection and interrupted drags
+python -I tools\ctlcheck\check.py --pacing hidden      # two windows under GPU buffer pressure
 python -I tools\ctlcheck\check.py --latency idle       # visible Neovim typing probe
 python -I tools\ctlcheck\check.py --latency second     # flood a second SvanTerm window sharing SSH
 python -I tools\ctlcheck\check.py --input              # keys, pastes, mouse reports and selection
@@ -267,6 +268,14 @@ scrolls the editor and checks local Shift selections against the text on
 screen. A 240-move drag reports frames, rows redrawn and drawing time.
 It also checks tmux's copy buffer after double and triple clicks on
 wrapped Unicode text and after losing focus or switching tabs mid-drag.
+
+`--pacing` uses two GPU windows on one tmux session. Use `hidden` for two
+cloaked windows, `visible` for side by side or `covered` for overlapping.
+With one buffer on screen the test queues frames 350 and 400 ms ahead
+in one window to keep all three of its buffers busy. It checks
+that the other window can process input and submit the echo before the
+first window resumes, including when a full redraw is pending. The report
+includes busy buffer checks, process CPU time and frame submission times.
 
 `--latency` opens a visible, topmost test window on DISPLAY1 without
 taking focus. Leave the top left of its client area unobscured. It
