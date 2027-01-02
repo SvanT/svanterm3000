@@ -12,11 +12,26 @@ fn end_char(c: char) -> bool {
 
 use crate::copymode::{Row, Text};
 
-/// Search in terminal columns. Only build a string for the link we hit.
-pub fn url_at(row: &Row, col: u16) -> Option<(String, u16, u16)> {
-    let col = u32::from(col);
+// OSC 8 destinations come from the remote program. Never pass paths or
+// arbitrary protocol handlers to the Windows shell.
+pub fn web_url(uri: &str) -> bool {
+    let Some((scheme, rest)) = uri.split_once("://") else { return false };
+    if !scheme.eq_ignore_ascii_case("https") && !scheme.eq_ignore_ascii_case("http") {
+        return false;
+    }
+    let host = rest.split(['/', '?', '#']).next().unwrap().rsplit('@').next().unwrap();
+    !host.is_empty() && !host.starts_with(':')
+        && !uri.chars().any(|c| c.is_whitespace() || c.is_control() || matches!(c, '\\' | '"'))
+}
+
+pub type Link = (String, u16, u16);
+
+/// Find the URLs on one physical row of a soft-wrapped line. Clip the
+/// inclusive underline columns to that row, keeping the whole destination.
+pub fn urls(row: &Row, span: std::ops::Range<u16>) -> Vec<Link> {
+    let mut links = Vec::new();
     let mut i = 0;
-    while i <= col && i < row.cellsize() {
+    while i < u32::from(span.end) && i < row.cellsize() {
         let schemes = match row.text(i) {
             Text::Char('h') => ["https://", "http://"],
             Text::Char('H') => ["HTTPS://", "HTTP://"],
@@ -35,7 +50,7 @@ pub fn url_at(row: &Row, col: u16) -> Option<(String, u16, u16)> {
         while i < row.cellsize() {
             let c = match row.text(i) {
                 Text::Char(c) => c,
-                Text::Str(s) => s.chars().next()?,
+                Text::Str(s) => s.chars().next().unwrap_or(' '),
                 Text::Pad => {
                     i += 1;
                     continue;
@@ -49,20 +64,36 @@ pub fn url_at(row: &Row, col: u16) -> Option<(String, u16, u16)> {
                 end = Some(i);
             }
         }
-        if let Some(end) = end.filter(|&e| col < e) {
+        if let Some(end) = end.filter(|&e| u32::from(span.start) < e) {
             let mut url = String::new();
             for x in start..end {
                 row.push_text(x, &mut url);
             }
-            return Some((url, start as u16, (end - 1) as u16));
+            if web_url(&url) {
+                links.push((url, (start as u16).saturating_sub(span.start), (end as u16).min(span.end) - span.start - 1));
+            }
         }
     }
-    None
+    links
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn url_at(row: &Row, col: u16) -> Option<Link> {
+        urls(row, 0..row.cellsize() as u16).into_iter().find(|&(_, a, b)| a <= col && col <= b)
+    }
+
+    #[test]
+    fn web_targets() {
+        for uri in ["http://localhost:3000", "HTTPS://[::1]:8000/", "https://例.org/a%20b"] {
+            assert!(web_url(uri), "{uri}");
+        }
+        for uri in ["https://?q", "http://:80", "https://x@/a", "https://a\0b", "http://a\r\nb", r"https://a\b", "https://a\"b"] {
+            assert!(!web_url(uri), "{uri:?}");
+        }
+    }
 
     fn cells(s: &str) -> Row {
         let mut row = Row::new(false);

@@ -201,7 +201,9 @@ loaded, its terminal stays live across switches.
 Plain HTTP and HTTPS links work across soft wraps, including rows in
 loaded scrollback. Hover underlines the part on the current row. A real
 line break ends the URL. Scanning stops at 16,384 cells per logical line
-to bound hover work on large dumps. Explicit OSC 8 links take priority.
+to bound hover work on large dumps. Explicit OSC 8 links take priority
+over their label. Only HTTP and HTTPS destinations open, and the click
+must end on the same cell and destination where it started.
 
 In command and rename prompts, Left, Right, Home and End move the cursor.
 Backspace and Delete edit on either side. Pasting inserts text up to the
@@ -636,6 +638,7 @@ target\release\svanterm3000.exe --bench-widths widths.txt
 target\release\svanterm3000.exe --bench-fonts fonts.txt
 cargo test --release --locked glyph_cache_cost -- --ignored --nocapture
 cargo test --release --locked mouse_pipeline_cost -- --ignored --test-threads=1 --nocapture
+cargo test --release --locked link_hover_cost -- --ignored --nocapture
 ```
 
 `--bench-render` opens a maximized window and times each stage of a frame
@@ -661,6 +664,8 @@ next frame. A full redraw repopulates the CPU cache and GPU atlas together.
 `mouse_pipeline_cost` times pointer movement by pixel and by cell, with
 and without links. It also measures copy-mode scrolling through 10,000
 lines, timing wheel handling separately from CPU rendering into memory.
+`link_hover_cost` measures movement across an unchanged row of ordinary
+text, a long wrapped log or URL, and an OSC 8 label.
 
 `--bench-present` times the pieces of showing a frame: copying it to the
 window on one or several threads, scrolling the window, moving the DIB.

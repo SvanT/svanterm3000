@@ -226,7 +226,7 @@ struct App {
     mouse: ghostty::MouseEncoder,
     // Fractional wheel deltas belong to one pane and one Shift state.
     wheel: Option<(u32, bool, i32)>,
-    last_hover_cell: Option<(u16, u16)>,
+    mouse_inside: bool,
     mouse_point: (i32, i32),
     // Mouse buttons down: bit 0 left, 1 middle, 2 right.
     buttons: u8,
@@ -261,10 +261,8 @@ struct App {
     // split, where it redraws every row), and puts it back at the end.
     settled: (u16, u16),
     started: Instant,
-    // Where the left button went down, and whether a double/triple click
-    // made a selection there: a plain click opens a link on release.
-    press_cell: Option<(u16, u16)>,
-    press_selected: bool,
+    // A click must end on the same cell and destination it started on.
+    pressed_link: Option<(u16, u16, String)>,
     // Control mode: the left button's press for copy mode, and the last
     // press (when, the pane, its cell, the click count) to count clicks.
     copy_press: Option<CopyPress>,
@@ -294,7 +292,14 @@ fn pane_point(p: panes::Place, x: i32, y: i32, cw: i32, ch: i32) -> (u16, u16, i
     ((px / cw) as u16, (py / ch) as u16, px, py)
 }
 
+#[cfg(test)]
+thread_local! { static OPENED_LINKS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) }; }
+
 fn open_link(uri: &str) {
+    if !links::web_url(uri) { return; }
+    #[cfg(test)]
+    OPENED_LINKS.with(|links| links.borrow_mut().push(uri.to_owned()));
+    #[cfg(not(test))]
     unsafe {
         windows::Win32::UI::Shell::ShellExecuteW(None, w!("open"), &HSTRING::from(uri), None, None, SW_SHOWNORMAL);
     }
@@ -430,16 +435,17 @@ impl App {
         crate::presentlog::mark_n("app-draw", self.hwnd.0 as u64);
         self.last_draw = Instant::now();
         self.draw_at = None;
-        self.last_hover_cell = None;
         #[cfg(feature = "bench")]
         let t0 = Instant::now();
         #[cfg(feature = "bench")]
         let (s0, m0) = (self.renderer.stats, self.fonts.misses);
-        let mut scene = self.panes.scene();
+        let hand = self.panes.hover();
+        let mut scene = self.panes.scene_with_mouse(self.hover_cell());
         let blinking = self.renderer.blinking();
         self.renderer.draw_scene(&mut scene, &mut self.fonts, full);
         trace!(drawn());
         drop(scene);
+        self.refresh_link_cursor(hand);
         // Only a visible, focused cursor that requested blinking needs a timer.
         if self.renderer.blinking() != blinking {
             unsafe {
@@ -879,7 +885,7 @@ impl App {
         {
             self.on_move(x, y);
         }
-        self.mouse_point = (x, y);
+        self.track_mouse(x, y);
         let (col, row) = self.cell_at(x, y);
         let (cw, ch) = (self.fonts.cell_w, self.fonts.cell_h);
         // Outside the panes (control mode: tabs, borders, pane titles).
@@ -930,6 +936,7 @@ impl App {
                 let _ = unsafe { ReleaseCapture() };
             }
         }
+        self.update_hover();
         let Some((id, _)) = self.mouse_pane else {
             self.after_input();
             return;
@@ -951,6 +958,12 @@ impl App {
             return;
         };
         let (pc, pr, px, py) = pane_point(r, x, y, cw, ch);
+        let clicked = if down {
+            self.pressed_link = self.link_under_mouse(id);
+            None
+        } else {
+            self.pressed_link.take().filter(|link| self.link_under_mouse(id).as_ref() == Some(link)).map(|l| l.2)
+        };
         // Control mode: the left button works tmux's copy mode, as tmux's
         // default mouse bindings (Shift: the local selection, as always).
         if down && self.buttons == 1 && !shift && self.panes.has_copy_mode() {
@@ -982,7 +995,7 @@ impl App {
                     self.copy_timer();
                 } else if cp.clicks == 1 {
                     // A plain click on a link opens it, as without copy mode.
-                    if let Some(uri) = self.panes.term(id).and_then(|t| t.link_at(pc, pr, r.w)) {
+                    if let Some(uri) = clicked {
                         open_link(&uri);
                     }
                 }
@@ -1002,13 +1015,14 @@ impl App {
             let sel = gesture.event(term, kind, pc, pr, px as f64, py as f64, now, repeat, geo);
             if down {
                 // A single click clears; a double or triple click selects.
-                self.press_cell = Some((pc, pr));
-                self.press_selected = sel.is_some();
+                if sel.is_some() {
+                    self.pressed_link = None;
+                }
                 term.set_selection(sel.as_ref());
                 redraw = true;
-            } else if self.press_cell == Some((pc, pr)) && !self.press_selected && !term.has_selection() {
+            } else if !term.has_selection() {
                 // A plain click on a link opens it, like xterm.js.
-                if let Some(uri) = term.link_at(pc, pr, r.w) {
+                if let Some(uri) = clicked {
                     open_link(&uri);
                 }
             }
@@ -1055,7 +1069,8 @@ impl App {
         self.mouse_pane = None;
         self.last_motion = None;
         self.last_click = None;
-        self.press_cell = None;
+        self.pressed_link = None;
+        self.update_hover();
         self.after_input();
     }
 
@@ -1081,45 +1096,75 @@ impl App {
         self.panes.send_bytes(id, &bytes);
     }
 
-    // Underline the link under the mouse, as xterm.js does, when a click
-    // would open it (not while a program has the mouse, not mid-drag).
-    fn update_hover(&mut self, x: i32, y: i32) {
-        let (col, row) = self.cell_at(x, y);
-        let cell = (self.buttons == 0 && x >= 0 && y >= 0).then_some((col, row));
-        if cell.is_some() && self.last_hover_cell == cell && !self.panes.changed() {
-            return;
+    fn grid_cell(&self) -> Option<(u16, u16)> {
+        let (x, y) = self.mouse_point;
+        (x >= 0 && y >= 0 && x < self.cols as i32 * self.fonts.cell_w && y < self.rows as i32 * self.fonts.cell_h)
+            .then(|| self.cell_at(x, y))
+    }
+
+    fn hover_cell(&self) -> Option<(u16, u16)> {
+        if self.mouse_inside && self.buttons == 0 { self.grid_cell() } else { None }
+    }
+
+    fn track_mouse(&mut self, x: i32, y: i32) {
+        self.mouse_point = (x, y);
+        if !self.mouse_inside {
+            let mut tme = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: self.hwnd, dwHoverTime: 0 };
+            let _ = unsafe { TrackMouseEvent(&mut tme) };
+            self.mouse_inside = true;
         }
-        self.last_hover_cell = cell;
-        let hover = if cell.is_some() {
-            self.panes.pane_at(col, row).and_then(|(id, r)| {
-                let t = self.panes.term(id)?;
-                if t.mouse_tracking() {
-                    return None;
+    }
+
+    // Selection clamps to the pane edge. Link clicks must actually hit it.
+    fn link_under_mouse(&self, pane: u32) -> Option<(u16, u16, String)> {
+        let (col, row) = self.grid_cell()?;
+        let (id, r) = self.panes.pane_at(col, row)?;
+        if id != pane { return None; }
+        let (pc, pr) = r.cell(col, row);
+        Some((pc, pr, self.panes.term(id)?.link_at(pc, pr, r.w)?))
+    }
+
+    // WM_SETCURSOR precedes mouse motion and doesn't fire on output.
+    fn refresh_link_cursor(&self, was_hand: bool) {
+        if was_hand != self.panes.hover() && self.mouse_inside && self.buttons == 0 {
+            self.set_mouse_cursor(true);
+        }
+    }
+
+    fn set_mouse_cursor(&self, check_window: bool) {
+        unsafe {
+            let mut pt = POINT::default();
+            if GetCursorPos(&mut pt).is_err() || (check_window && WindowFromPoint(pt) != self.hwnd)
+                || !ScreenToClient(self.hwnd, &mut pt).as_bool() { return; }
+            let (col, row) = self.cell_at(pt.x, pt.y);
+            let cursor = if self.chrome_drag || self.panes.pane_at(col, row).is_none() {
+                match self.panes.chrome_cursor(col, row) {
+                    Some(panes::ChromeCursor::Hand) => IDC_HAND,
+                    Some(panes::ChromeCursor::SizeWE) => IDC_SIZEWE,
+                    Some(panes::ChromeCursor::SizeNS) => IDC_SIZENS,
+                    Some(panes::ChromeCursor::SizeAll) => IDC_SIZEALL,
+                    None => IDC_IBEAM,
                 }
-                let (pc, pr) = r.cell(col, row);
-                t.link_span(pc, pr, r.w).map(|(_, a, b)| (id, pr, a, b))
-            })
-        } else {
-            None
-        };
-        self.panes.set_hover(hover);
+            } else if self.panes.hover() { IDC_HAND } else { IDC_IBEAM };
+            SetCursor(Some(LoadCursorW(None, cursor).unwrap_or_default()));
+        }
+    }
+
+    fn update_hover(&mut self) {
+        let hand = self.panes.hover();
+        self.panes.update_hover(self.hover_cell());
+        self.refresh_link_cursor(hand);
         if self.panes.changed() {
             self.request_draw();
         }
-        if hover.is_some() {
-            self.track_leave();
-        }
-    }
-
-    // Hear about the mouse leaving, to drop a link's underline.
-    fn track_leave(&self) {
-        let mut tme = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: self.hwnd, dwHoverTime: 0 };
-        let _ = unsafe { TrackMouseEvent(&mut tme) };
     }
 
     fn on_move(&mut self, x: i32, y: i32) {
-        self.mouse_point = (x, y);
-        self.update_hover(x, y);
+        let old = self.hover_cell();
+        self.track_mouse(x, y);
+        if self.hover_cell() != old {
+            self.update_hover();
+        }
         let (col, row) = self.cell_at(x, y);
         if self.chrome_drag {
             if self.last_chrome != Some((col, row)) {
@@ -1279,15 +1324,13 @@ impl App {
         }
         self.chrome_drag = false;
         self.wheel = None;
-        self.last_hover_cell = None;
         self.high_surrogate = None;
         self.suppress_char = false;
         self.buttons = 0;
         self.reporting = false;
         self.mouse_pane = None;
         self.last_motion = None;
-        self.press_cell = None;
-        self.press_selected = false;
+        self.pressed_link = None;
         self.copy_press = None;
         self.last_click = None;
         self.echo_from = None;
@@ -1453,30 +1496,14 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 DefWindowProcW(hwnd, msg, wp, lp)
             }
             WM_MOUSELEAVE => {
-                with_app(&mut |app| app.update_hover(-1, -1));
+                with_app(&mut |app| {
+                    app.mouse_inside = false;
+                    app.update_hover();
+                });
                 LRESULT(0)
             }
             WM_SETCURSOR if (lp.0 & 0xffff) as u32 == HTCLIENT => {
-                let mut cursor = IDC_IBEAM;
-                with_app(&mut |app| {
-                    // Outside the panes: what a click or drag there does.
-                    let mut pt = POINT::default();
-                    let chrome = if GetCursorPos(&mut pt).is_ok() && ScreenToClient(app.hwnd, &mut pt).as_bool() {
-                        let (col, row) = app.cell_at(pt.x, pt.y);
-                        if app.chrome_drag || app.panes.pane_at(col, row).is_none() { app.panes.chrome_cursor(col, row) } else { None }
-                    } else {
-                        None
-                    };
-                    cursor = match chrome {
-                        Some(panes::ChromeCursor::Hand) => IDC_HAND,
-                        Some(panes::ChromeCursor::SizeWE) => IDC_SIZEWE,
-                        Some(panes::ChromeCursor::SizeNS) => IDC_SIZENS,
-                        Some(panes::ChromeCursor::SizeAll) => IDC_SIZEALL,
-                        None if app.panes.hover() => IDC_HAND,
-                        None => IDC_IBEAM,
-                    };
-                });
-                SetCursor(Some(LoadCursorW(None, cursor).unwrap_or_default()));
+                with_app(&mut |app| app.set_mouse_cursor(false));
                 LRESULT(1)
             }
             WM_MOUSEMOVE => {
@@ -2037,7 +2064,7 @@ unsafe fn init_window(hwnd: HWND, ssh: ssh::Ssh, id: ssh::WindowId, shell: Shell
                     pending_paste: None,
                     mouse: ghostty::MouseEncoder::new(),
                     wheel: None,
-                    last_hover_cell: None,
+                    mouse_inside: false,
                     mouse_point: (0, 0),
                     buttons: 0,
                     reporting: false,
@@ -2057,12 +2084,11 @@ unsafe fn init_window(hwnd: HWND, ssh: ssh::Ssh, id: ssh::WindowId, shell: Shell
                     echo_from: None,
                     settled: (0, 0),
                     started: Instant::now(),
-                    press_cell: None,
+                    pressed_link: None,
                     mouse_pane: None,
                     last_motion: None,
                     #[cfg(feature = "bench")]
                     switched: None,
-                    press_selected: false,
                     copy_press: None,
                     last_click: None,
                     chrome_drag: false,
@@ -2076,6 +2102,50 @@ unsafe fn init_window(hwnd: HWND, ssh: ssh::Ssh, id: ssh::WindowId, shell: Shell
         SetTimer(Some(hwnd), UNCLOAK_TIMER, UNCLOAK_AFTER_MS, None);
     }
     true
+}
+
+#[test]
+fn link_clicks_follow_the_visible_destination() {
+    for shell in [Shell::Direct(None), Shell::Control("tmux -C".into())] {
+        unsafe {
+            let hwnd = CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!("SVTEST-links"), WS_POPUP, 0, 0, 800, 600, None, None, None, None).unwrap();
+            let (ssh, _commands) = ssh::Ssh::test_channel();
+            assert!(init_window(hwnd, ssh, 1, shell));
+            let mut app = APPS.with(|apps| apps.borrow_mut().remove(&(hwnd.0 as isize)).unwrap());
+            app.minimized = true;
+            if app.panes.has_copy_mode() {
+                app.panes.feed(b"%session-changed $0 cc\n%layout-change @0 - abcd,40x6,0,0,1 *\n%session-window-changed $0 @0\n%window-pane-changed @0 %1\n");
+            }
+            let id = app.panes.active_pane().unwrap();
+            let r = app.panes.pane_rect(id).unwrap();
+            let (x, y) = (r.x * app.fonts.cell_w + 1, r.y * app.fonts.cell_h + 1);
+            let write = |app: &mut App, s: &[u8]| app.panes.pane(id).unwrap().0.write(s);
+            let hovered = |app: &mut App| app.panes.scene_with_mouse(app.hover_cell()).panes.iter().any(|p| p.hover.is_some());
+            app.on_move(x, y);
+            assert!(!hovered(&mut app));
+            write(&mut app, b"\x1b]8;;https://a.org\x1b\\label\x1b]8;;\x1b\\");
+            assert!(hovered(&mut app));
+            app.on_button(0, true, x, y, false);
+            app.on_button(0, false, x, y, false);
+            assert_eq!(OPENED_LINKS.take(), ["https://a.org"]);
+            let x2 = x + app.fonts.cell_w;
+            app.on_button(0, true, x2, y, false);
+            write(&mut app, b"\r\x1b[2Khttps://b.org");
+            app.on_button(0, false, x2, y, false);
+            assert!(OPENED_LINKS.take().is_empty());
+            assert!(hovered(&mut app));
+            write(&mut app, b"\r\x1b[2Kno link");
+            assert!(!hovered(&mut app));
+            write(&mut app, b"\rhttps://c.org");
+            app.on_button(0, true, x, y, false);
+            app.on_button(0, false, x - 2, y, false);
+            assert!(OPENED_LINKS.take().is_empty());
+            app.mouse_inside = false;
+            assert!(!hovered(&mut app));
+            drop(app);
+            DestroyWindow(hwnd).unwrap();
+        }
+    }
 }
 
 #[test]
@@ -2131,13 +2201,13 @@ fn mouse_pipeline_cost() {
         println!("{}x{} cells, {} pixels per column", app.cols, app.rows, cw);
         for line in ["plain text with no link", "see https://example.com/abc for details"] {
             app.panes.feed(format!("\r{line}\x1b[K").as_bytes());
-            drop(app.panes.scene());
+            drop(app.panes.scene_with_mouse(app.hover_cell()));
             for step in [1, cw] {
                 let start = Instant::now();
                 for i in 0..20000 {
                     app.on_move(i * step % (app.cols as i32 * cw), 1);
                     if app.panes.changed() {
-                        drop(app.panes.scene());
+                        drop(app.panes.scene_with_mouse(app.hover_cell()));
                     }
                 }
                 println!("{line}, step {step}px: {:?} per move", start.elapsed() / 20000);

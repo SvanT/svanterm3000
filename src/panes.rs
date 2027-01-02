@@ -92,7 +92,11 @@ pub trait Panes {
     /// The window is now `cols` x `rows` cells of `cell` pixels.
     fn resize(&mut self, cols: u16, rows: u16, cell: (u32, u32));
     /// What to draw.
-    fn scene(&mut self) -> Scene<'_>;
+    fn scene_with_mouse(&mut self, cell: Option<(u16, u16)>) -> Scene<'_>;
+    #[cfg(test)]
+    fn scene(&mut self) -> Scene<'_> {
+        self.scene_with_mouse(None)
+    }
     /// The window's cursor (the active pane's), in window cells.
     fn cursor(&self) -> (u16, u16);
 
@@ -174,6 +178,19 @@ pub trait Panes {
     fn expire_holds(&mut self, now: std::time::Instant) -> (bool, Option<std::time::Instant>);
 
     /// The link under the mouse, to underline.
+    fn update_hover(&mut self, cell: Option<(u16, u16)>) {
+        let hover = cell.and_then(|(col, row)| {
+            let (id, r) = self.pane_at(col, row)?;
+            let t = self.term(id)?;
+            if t.mouse_tracking() && !self.in_copy(id) {
+                return None;
+            }
+            let (pc, pr) = r.cell(col, row);
+            t.link_span(pc, pr, r.w).map(|(_, a, b)| (id, pr, a, b))
+        });
+        self.set_hover(hover);
+    }
+
     fn set_hover(&mut self, hover: Option<Hover>);
     fn hover(&self) -> bool;
 

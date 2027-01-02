@@ -1022,6 +1022,22 @@ mod tests {
     }
 
     #[test]
+    fn link_hover_follows_panning_and_window_switches() {
+        let mut c = client();
+        c.resize(5, 4, (8, 16));
+        c.feed(b"%session-changed $0 cc\n%layout-change @0 - abcd,10x6,0,0,1 *\n%session-window-changed $0 @0\n%window-pane-changed @0 %1\n");
+        c.feed(b"%output %1 \\033[6;1Hhttp://abc\\033[H\n");
+        let mouse = Some((1, 2));
+        assert_eq!(c.scene_with_mouse(mouse).panes[0].hover, None);
+        c.feed(b"%output %1 \\033[6;9H\n");
+        assert_eq!(c.scene_with_mouse(mouse).panes[0].hover, Some((2, 0, 9)));
+        c.feed(b"%layout-change @1 - abcd,10x6,0,0,2 *\n%session-window-changed $0 @1\n%window-pane-changed @1 %2\n");
+        assert_eq!(c.scene_with_mouse(mouse).panes[0].hover, None);
+        c.feed(b"%session-window-changed $0 @0\n");
+        assert_eq!(c.scene_with_mouse(mouse).panes[0].hover, Some((2, 0, 9)));
+    }
+
+    #[test]
     fn smaller_client_pans_to_cursor_without_exposing_blank_edges() {
         let mut c = client();
         c.resize(5, 4, (8, 16)); // 5x3 cells plus the status line

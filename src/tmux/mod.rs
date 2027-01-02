@@ -1324,7 +1324,7 @@ impl Panes for Client {
     }
 
     /// What to draw: the current window's panes, the decoration.
-    fn scene(&mut self) -> Scene<'_> {
+    fn scene_with_mouse(&mut self, cell: Option<(u16, u16)>) -> Scene<'_> {
         // Scroll positions move with output (and switching windows).
         self.update_positions();
         // A layout bigger than the window follows the cursor.
@@ -1334,6 +1334,8 @@ impl Panes for Client {
             self.moved = true;
             self.rebuild_decor();
         }
+        // A stationary pointer can now be over different content.
+        self.update_hover(cell);
         let (window, window_active) = (self.styles.window, self.styles.window_active);
         let resolve_bg = |s: &Style| match s.bg {
             Color::Default => None,

@@ -4,6 +4,8 @@
 pub mod bindings;
 
 use bindings::*;
+use crate::links::{self, Link};
+use std::cell::RefCell;
 use std::ffi::c_void;
 use std::ptr::null_mut;
 use std::time::Instant;
@@ -47,8 +49,17 @@ pub struct Effects {
 
 pub struct Terminal {
     raw: GhosttyTerminal,
+    links: RefCell<Option<LinkRow>>,
     // Boxed so the pointer handed to C stays put.
     callbacks: Box<Callbacks>,
+}
+
+// Keep only the last hovered row. Never retain grid references across writes.
+struct LinkRow {
+    row: u16,
+    cols: u16,
+    plain: Option<Vec<Link>>,
+    explicit: Option<Link>,
 }
 
 struct Callbacks {
@@ -174,7 +185,7 @@ impl Terminal {
             // the widths disagree with tmux and lines after such emoji shift.
             let grapheme = GhosttyTerminalModeConfig { mode: 2027, value: true }; // DEC private mode 2027
             set(GhosttyTerminalOption_GHOSTTY_TERMINAL_OPT_MODE_DEFAULT, &grapheme as *const GhosttyTerminalModeConfig as *const c_void);
-            let t = Terminal { raw, callbacks };
+            let t = Terminal { raw, callbacks, links: RefCell::default() };
             t.set_xterm_js_colors();
             t
         }
@@ -338,7 +349,9 @@ impl Terminal {
             if ghostty_grid_ref_hyperlink_uri(&r, null_mut(), 0, &mut len) == GhosttyResult_GHOSTTY_OUT_OF_SPACE && len > 0 {
                 let mut buf = vec![0u8; len];
                 if ghostty_grid_ref_hyperlink_uri(&r, buf.as_mut_ptr(), len, &mut len) == GhosttyResult_GHOSTTY_SUCCESS {
-                    return Some(String::from_utf8_lossy(&buf[..len]).into_owned());
+                    buf.truncate(len);
+                    // A malformed destination still overrides the label.
+                    return Some(String::from_utf8(buf).unwrap_or_default());
                 }
             }
             None
@@ -347,10 +360,21 @@ impl Terminal {
 
     /// The link at a cell (an OSC 8 hyperlink, or a URL in the text) and the
     /// columns it covers on that row, inclusive.
-    pub fn link_span(&self, col: u16, row: u16, cols: u16) -> Option<(String, u16, u16)> {
+    pub fn link_span(&self, col: u16, row: u16, cols: u16) -> Option<Link> {
         let cols = cols.min(self.size().0);
         if col >= cols { return None; }
+        let mut cache = self.links.borrow_mut();
+        if cache.as_ref().is_none_or(|l| (l.row, l.cols) != (row, cols)) {
+            *cache = Some(LinkRow { row, cols, plain: None, explicit: None });
+        }
+        let cached = cache.as_mut().unwrap();
+        let covers = |&(_, a, b): &Link| a <= col && col <= b;
+        if cached.explicit.as_ref().is_some_and(covers) {
+            return cached.explicit.clone();
+        }
+        // Check the label before consulting plain text, even on a cache hit.
         if let Some(uri) = self.hyperlink(col, row) {
+            if !links::web_url(&uri) { return None; }
             let (mut a, mut b) = (col, col);
             while a > 0 && self.hyperlink(a - 1, row).as_ref() == Some(&uri) {
                 a -= 1;
@@ -358,8 +382,14 @@ impl Terminal {
             while b + 1 < cols && self.hyperlink(b + 1, row).as_ref() == Some(&uri) {
                 b += 1;
             }
-            return Some((uri, a, b));
+            cached.explicit = Some((uri, a, b));
+            return cached.explicit.clone();
         }
+        let plain = cached.plain.get_or_insert_with(|| self.plain_links(row, cols).unwrap_or_default());
+        plain.iter().find(|link| covers(link)).cloned()
+    }
+
+    fn plain_links(&self, row: u16, cols: u16) -> Option<Vec<Link>> {
         // A soft wrap can split even the scheme. Follow it through scrollback
         // and below the viewport, then clip the underline to the hovered row.
         // Bound mouse work on very long lines (e.g. a base64 dump).
@@ -386,11 +416,7 @@ impl Terminal {
             y += 1;
             base = self.screen_row(y)?;
         }
-        let span = span?;
-        let x = span.start + col;
-        if x >= span.end { return None; } // wide character wrapped before this cell
-        let (url, a, b) = crate::links::url_at(&line, x)?;
-        Some((url, a.saturating_sub(span.start), b.min(span.end - 1) - span.start))
+        Some(links::urls(&line, span?))
     }
 
     /// Clipboard text as the terminal wants it pasted: bracketed when the
@@ -424,6 +450,7 @@ impl Terminal {
     }
 
     pub fn write(&mut self, data: &[u8]) {
+        self.links.get_mut().take();
         unsafe { ghostty_terminal_vt_write(self.raw, data.as_ptr(), data.len()) }
     }
 
@@ -463,6 +490,7 @@ impl Terminal {
     }
 
     pub fn resize(&mut self, cols: u16, rows: u16, cell_w: u32, cell_h: u32) {
+        self.links.get_mut().take();
         self.callbacks.size = GhosttySizeReportSize { rows, columns: cols, cell_width: cell_w, cell_height: cell_h };
         unsafe {
             ghostty_terminal_resize(self.raw, cols, rows, cell_w, cell_h);
@@ -476,6 +504,7 @@ impl Terminal {
     /// Keep up to `lines` of scrollback (roughly: whole pages are kept);
     /// 0 keeps none and drops what's kept.
     pub fn set_scrollback(&self, lines: usize) {
+        self.links.take();
         let (bytes, lines) = if lines == 0 { (0, usize::MAX) } else { (usize::MAX, lines) };
         unsafe {
             ghostty_terminal_set(self.raw, GhosttyTerminalOption_GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_BYTES, &bytes as *const usize as *const c_void);
@@ -485,11 +514,13 @@ impl Terminal {
 
     /// Move the view into the scrollback by `delta` rows (up is negative).
     pub fn scroll(&mut self, delta: isize) {
+        self.links.get_mut().take();
         let s = GhosttyTerminalScrollViewport { tag: GhosttyTerminalScrollViewportTag_GHOSTTY_TERMINAL_SCROLL_VIEWPORT_DELTA, value: GhosttyTerminalScrollViewportValue { delta } };
         unsafe { ghostty_terminal_scroll_viewport(self.raw, s) };
     }
 
     pub fn scroll_to_bottom(&mut self) {
+        self.links.get_mut().take();
         let s = GhosttyTerminalScrollViewport { tag: GhosttyTerminalScrollViewportTag_GHOSTTY_TERMINAL_SCROLL_VIEWPORT_BOTTOM, value: GhosttyTerminalScrollViewportValue { delta: 0 } };
         unsafe { ghostty_terminal_scroll_viewport(self.raw, s) };
     }
@@ -1015,6 +1046,57 @@ mod tests {
         t.write(format!("https://example.org/{}", "a".repeat(17000)).as_bytes());
         assert_eq!(t.link_at(1, 0, 200), None);
         assert_eq!(t.link_at(1, 84, 200), None);
+    }
+
+    #[test]
+    fn link_row_follows_edits_scroll_and_reset() {
+        let mut t = term(50, 2);
+        t.set_scrollback(100);
+        assert_eq!(t.link_at(1, 0, 50), None);
+        t.write(b"http://a \x1b]8;;https://b\x1b\\label\x1b]8;;\x1b\\ http://c");
+        for (x, url) in [(1, "http://a"), (10, "https://b"), (17, "http://c"), (12, "https://b")] {
+            assert_eq!(t.link_at(x, 0, 50).as_deref(), Some(url));
+        }
+        t.write(b"\r\nhttp://d\r\n");
+        assert_eq!(t.link_at(1, 0, 50).as_deref(), Some("http://d"));
+        t.scroll(-1);
+        assert_eq!(t.link_at(1, 0, 50).as_deref(), Some("http://a"));
+        t.scroll_to_bottom();
+        assert_eq!(t.link_at(1, 0, 50).as_deref(), Some("http://d"));
+        t.reset();
+        assert_eq!(t.link_at(1, 0, 50), None);
+    }
+
+    #[test]
+    fn explicit_links_only_open_web_targets() {
+        let mut t = term(40, 2);
+        for uri in ["file:///tmp/test", "custom:target", "https:///empty", r"C:\test", "https://bad host/", "https://"] {
+            t.write(format!("\r\x1b]8;;{uri}\x1b\\https://visible.example/\x1b]8;;\x1b\\").as_bytes());
+            assert_eq!(t.link_span(3, 0, 40), None, "{uri}");
+        }
+        let uri = "HtTpS://example.org/a%20b";
+        t.write(format!("\r\x1b]8;;{uri}\x1b\\visible\x1b]8;;\x1b\\").as_bytes());
+        assert_eq!(t.link_at(2, 0, 40).as_deref(), Some(uri));
+    }
+
+    #[test]
+    #[ignore = "timing horizontal pointer movement on a stable screen"]
+    fn link_hover_cost() {
+        for (case, line, row) in [
+            ("ordinary", "x".repeat(190), 0),
+            ("wrapped log", "x".repeat(16000), 40),
+            ("wrapped URL", format!("https://example.org/{}", "a".repeat(15970)), 40),
+            ("OSC 8", format!("\x1b]8;;https://example.org/\x1b\\{}\x1b]8;;\x1b\\", "a".repeat(200)), 0),
+        ] {
+            let mut t = term(200, 85);
+            t.write(line.as_bytes());
+            let start = Instant::now();
+            let mut hits = 0;
+            for i in 0..1000 {
+                hits += t.link_span(i % 200, row, 200).is_some() as usize;
+            }
+            println!("{case}: {:?} per cell ({hits} hits)", start.elapsed() / 1000);
+        }
     }
 
     #[test]
